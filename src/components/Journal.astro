@@ -1,0 +1,109 @@
+---
+import '../styles/journal.css';
+import { site } from '../data/site';
+import { formatDate, getListedPosts } from '../data/posts';
+
+interface Props {
+  archive?: boolean;
+}
+
+const { archive = false } = Astro.props;
+const posts = await getListedPosts();
+const entries = posts.map(({ id, data }) => ({ ...data, id, date: formatDate(data.date) }));
+// The front page shows primary topics. The archive also exposes secondary tags.
+const topics = [...new Set(entries.flatMap(({ tags }) => (archive ? tags : tags.slice(0, 1))))];
+const groups = new Map<string, typeof entries>();
+for (const entry of entries) {
+  const key = archive ? entry.date.year : '';
+  if (!groups.has(key)) groups.set(key, []);
+  groups.get(key)!.push(entry);
+}
+---
+
+<div class="hero">
+  <div>
+    <h1>{site.title}<span>.</span></h1>
+    <p>{site.description}</p>
+  </div>
+  <div class="cover">
+    <img
+      src="/reading.webp"
+      alt="戴红帽子的匹诺曹趴着读书，一旁的书堆上放着热咖啡"
+      width="1400"
+      height="597"
+      fetchpriority="high"
+    />
+    <svg viewBox="0 0 900 383" class="vapor" aria-hidden="true">
+      <path pathLength="100" d="M153 184 C165 161 131 154 150 128 S142 99 149 78" />
+      <path pathLength="100" d="M172 184 C190 159 152 147 172 118 S160 83 184 49" />
+      <path pathLength="100" d="M189 182 C204 165 175 154 193 133 S198 103 199 93" />
+    </svg>
+  </div>
+</div>
+<div class="filters">
+  <div id="topics" role="group" aria-label="按主题筛选">
+    <a href={archive ? '/archive/' : '/'} data-topic="" aria-current="true">
+      全部
+    </a>
+    {topics.map((topic) => (
+      <a href={'/tags/' + topic + '/'} data-topic={topic}>
+        {topic}
+      </a>
+    ))}
+  </div>
+  <div class="meta">
+    <span id="total" role="status">
+      {entries.length} 篇
+    </span>
+    <button hidden class="switch" id="layout" title="切换杂志和精简版式">
+      <svg viewBox="0 0 20 20" aria-hidden="true">
+        <path d="M3 4h14M3 10h14M3 16h14" />
+      </svg>
+      <span id="layoutLabel">精简</span>
+    </button>
+  </div>
+</div>
+<div role="search" id="searchbar" hidden>
+  <svg viewBox="0 0 24 24" aria-hidden="true">
+    <circle cx="10.5" cy="10.5" r="7.5" />
+    <path d="m16 16 5 5" />
+  </svg>
+  <input
+    type="search"
+    id="query"
+    autocomplete="off"
+    placeholder="搜索标题、摘要或标签"
+    aria-label="搜索标题、摘要或标签"
+  />
+  <button type="button" id="close">
+    关闭
+  </button>
+</div>
+<div id="feed" class:list={{ archive }}>
+  {Array.from(groups, ([year, items]) => (
+    <section class="group">
+      {year && <h2 class="year">{year}</h2>}
+      <ol>
+        {items.map(({ id, title, description, date, tags }) => (
+          <li data-tags={JSON.stringify(tags)}>
+            <a class="entry" href={'/posts/' + id + '/'}>
+              <time datetime={date.iso}>
+                {archive ? date.monthDay : date.iso.replaceAll('-', '.')}
+              </time>
+              <div class="text">
+                <h2>{title}</h2>
+                <p>{description}</p>
+              </div>
+              {tags[0] && <span class="tag">{tags[0]}</span>}
+            </a>
+          </li>
+        ))}
+      </ol>
+    </section>
+  ))}
+</div>
+{entries.length === 0 && <p>还没有文章。</p>}
+<div id="empty" hidden>
+  没有找到匹配的文章<button id="reset">查看全部文章</button>
+</div>
+<script is:inline type="module" src="/journal.js"></script>
