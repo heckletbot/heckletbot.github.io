@@ -7,6 +7,11 @@ export async function getPosts(): Promise<Post[]> {
   return posts.sort((a, b) => b.data.date.valueOf() - a.data.date.valueOf());
 }
 
+export async function getListedPosts(): Promise<Post[]> {
+  const posts = await getPosts();
+  return posts.filter((post) => post.data.listed);
+}
+
 export function formatDate(date: Date) {
   const parts = new Intl.DateTimeFormat('en-US', {
     timeZone: 'Asia/Shanghai',

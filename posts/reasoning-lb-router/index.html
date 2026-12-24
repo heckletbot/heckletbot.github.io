@@ -1,0 +1,546 @@
+<!DOCTYPE html><html lang="zh-CN"> <head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>推理框架负载均衡路由器 · Pinocchio</title><meta name="description" content="对照混合模式和 PD 分离下，负载均衡路由器如何把请求送到 Worker。"><meta name="author" content="caocheng"><meta name="theme-color" content="#f4f0e8"><link rel="canonical" href="https://heckletbot.github.io/posts/reasoning-lb-router/"><link rel="icon" href="/favicon.svg" type="image/svg+xml"><meta property="og:type" content="article"><meta property="og:title" content="推理框架负载均衡路由器 · Pinocchio"><meta property="og:description" content="对照混合模式和 PD 分离下，负载均衡路由器如何把请求送到 Worker。"><meta property="og:url" content="https://heckletbot.github.io/posts/reasoning-lb-router/"><meta property="og:site_name" content="Pinocchio"><meta property="og:locale" content="zh_CN"><script>
+      (function () {
+        var stored = localStorage.getItem('theme');
+        var theme = stored === 'light' || stored === 'dark'
+          ? stored
+          : (window.matchMedia('(prefers-color-scheme: dark)').matches ? 'dark' : 'light');
+        document.documentElement.dataset.theme = theme;
+        var meta = document.querySelector('meta[name="theme-color"]');
+        if (meta) meta.setAttribute('content', theme === 'dark' ? '#141210' : '#f4f0e8');
+      })();
+    </script><link rel="stylesheet" href="/_astro/about.D8P7ObAV.css"></head> <body> <a class="skip" href="#content">跳到正文</a> <div class="shell"> <header class="site-header"> <a class="brand" href="/"> <span class="brand-mark">P</span> <span class="brand-name">Pinocchio</span> </a> <nav class="nav" aria-label="站内"> <a href="/">文章</a><a href="/archive/">归档</a> <button id="theme-toggle" class="theme-toggle" type="button" aria-label="切换浅色或深色外观" aria-pressed="false"> <svg class="icon-moon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" aria-hidden="true"> <path d="M21 14.5A8.5 8.5 0 1 1 9.5 3 7 7 0 0 0 21 14.5z" stroke-linejoin="round"></path> </svg> <svg class="icon-sun" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" aria-hidden="true"> <circle cx="12" cy="12" r="4"></circle> <path d="M12 3v1.5M12 19.5V21M4.9 4.9l1.1 1.1M18 18l1.1 1.1M3 12h1.5M19.5 12H21M4.9 19.1 6 18M18 6l1.1-1.1" stroke-linecap="round"></path> </svg> </button> </nav> </header> <main id="content">  <article> <header class="post-header"> <p class="post-kicker"> <time datetime="2026-07-07">2026年07月07日</time>  ·   <a href="/tags/推理/">推理</a>  </p> <h1 class="post-title">推理框架负载均衡路由器</h1> </header> <nav class="toc" aria-label="目录"> <p>目录</p> <ol> <li> <a href="#1-两种模式">1. 两种模式</a> </li><li> <a href="#2-接口设计">2. 接口设计</a> </li><li class="toc-sub"> <a href="#21-request-input">2.1 Request Input</a> </li><li class="toc-sub"> <a href="#22-worker-status">2.2 Worker Status</a> </li><li class="toc-sub"> <a href="#23-route-result">2.3 Route Result</a> </li><li> <a href="#3-router-状态表">3. Router 状态表</a> </li><li> <a href="#4-优先级队列--wspt">4. 优先级队列 + WSPT</a> </li><li class="toc-sub"> <a href="#准入">准入</a> </li><li class="toc-sub"> <a href="#wspt">WSPT</a> </li><li class="toc-sub"> <a href="#priority-透传">Priority 透传</a> </li><li class="toc-sub"> <a href="#队列拆分">队列拆分</a> </li><li> <a href="#5-渐变选-worker">5. 渐变选 Worker</a> </li><li> <a href="#6-混合模式">6. 混合模式</a> </li><li class="toc-sub"> <a href="#架构">架构</a> </li><li class="toc-sub"> <a href="#process-map">Process Map</a> </li><li class="toc-sub"> <a href="#data-flow">Data Flow</a> </li><li> <a href="#7-pd-分离模式">7. PD 分离模式</a> </li><li class="toc-sub"> <a href="#架构-1">架构</a> </li><li class="toc-sub"> <a href="#process-map-1">Process Map</a> </li><li class="toc-sub"> <a href="#p-选路">P 选路</a> </li><li class="toc-sub"> <a href="#kvtransferparams">kvTransferParams</a> </li><li class="toc-sub"> <a href="#d-选路接口预留">D 选路（接口预留）</a> </li><li class="toc-sub"> <a href="#data-flow-1">Data Flow</a> </li><li> <a href="#8-接口汇总">8. 接口汇总</a> </li><li> <a href="#9-对照">9. 对照</a> </li> </ol> </nav> <div class="prose"> <blockquote>
+<p>PPT 素材：Mermaid + 图下要点</p>
+</blockquote>
+<hr>
+<h2 id="1-两种模式">1. 两种模式</h2>
+<pre class="mermaid">flowchart TB
+    R["Load Balance Router"]
+    R --> M["混合模式 · 1 hop"]
+    R --> PD["PD 分离 · 2 hop"]
+    M --> W["Worker\nPrefill+Decode"]
+    PD --> P["P Worker"] -->|"kvTransferParams"| D["D Worker"]</pre>
+<table>
+<thead>
+<tr>
+<th></th>
+<th>混合</th>
+<th>PD 分离</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>Worker</td>
+<td>同质</td>
+<td>P + D</td>
+</tr>
+<tr>
+<td>路由</td>
+<td>1 次</td>
+<td>P 选路 + D 选路</td>
+</tr>
+<tr>
+<td>KV 跨节点</td>
+<td>否</td>
+<td>是</td>
+</tr>
+<tr>
+<td>队列</td>
+<td><code>queue</code></td>
+<td><code>queue_P</code> + <code>queue_D</code></td>
+</tr>
+</tbody>
+</table>
+<hr>
+<h2 id="2-接口设计">2. 接口设计</h2>
+<p>三类 JSON 接口：Request Input → Worker Status → Route Result。</p>
+<h3 id="21-request-input">2.1 Request Input</h3>
+<p>Agent 发往 Router 的请求扩展。对齐 Dynamo <code>nvext.agent_hints</code>：必填 <code>priority</code>、<code>session_id</code>、<code>output_length</code>。</p>
+<p><strong>不传 <code>prefix_hash</code></strong>：prefix / KV 命中由 Router 内部闭环（Worker Status 回写 <code>kv_preset</code>，按 <code>session_id</code> 关联）。</p>
+<pre class="astro-code astro-code-themes github-light github-dark-dimmed" style="background-color:#fff;--shiki-dark-bg:#22272e;color:#24292e;--shiki-dark:#adbac7; overflow-x: auto;" tabindex="0" data-language="json"><code><span class="line"><span style="color:#24292E;--shiki-dark:#ADBAC7">{</span></span>
+<span class="line"><span style="color:#005CC5;--shiki-dark:#8DDB8C">  "request_id"</span><span style="color:#24292E;--shiki-dark:#ADBAC7">: </span><span style="color:#032F62;--shiki-dark:#96D0FF">"req-1001"</span><span style="color:#24292E;--shiki-dark:#ADBAC7">,</span></span>
+<span class="line"><span style="color:#005CC5;--shiki-dark:#8DDB8C">  "model"</span><span style="color:#24292E;--shiki-dark:#ADBAC7">: </span><span style="color:#032F62;--shiki-dark:#96D0FF">"qwen3-80b"</span><span style="color:#24292E;--shiki-dark:#ADBAC7">,</span></span>
+<span class="line"><span style="color:#005CC5;--shiki-dark:#8DDB8C">  "messages"</span><span style="color:#24292E;--shiki-dark:#ADBAC7">: [</span></span>
+<span class="line"><span style="color:#24292E;--shiki-dark:#ADBAC7">    { </span><span style="color:#005CC5;--shiki-dark:#8DDB8C">"role"</span><span style="color:#24292E;--shiki-dark:#ADBAC7">: </span><span style="color:#032F62;--shiki-dark:#96D0FF">"user"</span><span style="color:#24292E;--shiki-dark:#ADBAC7">, </span><span style="color:#005CC5;--shiki-dark:#8DDB8C">"content"</span><span style="color:#24292E;--shiki-dark:#ADBAC7">: </span><span style="color:#032F62;--shiki-dark:#96D0FF">"..."</span><span style="color:#24292E;--shiki-dark:#ADBAC7"> }</span></span>
+<span class="line"><span style="color:#24292E;--shiki-dark:#ADBAC7">  ],</span></span>
+<span class="line"><span style="color:#005CC5;--shiki-dark:#8DDB8C">  "priority"</span><span style="color:#24292E;--shiki-dark:#ADBAC7">: </span><span style="color:#005CC5;--shiki-dark:#6CB6FF">5</span><span style="color:#24292E;--shiki-dark:#ADBAC7">,</span></span>
+<span class="line"><span style="color:#005CC5;--shiki-dark:#8DDB8C">  "session_id"</span><span style="color:#24292E;--shiki-dark:#ADBAC7">: </span><span style="color:#032F62;--shiki-dark:#96D0FF">"run-42"</span><span style="color:#24292E;--shiki-dark:#ADBAC7">,</span></span>
+<span class="line"><span style="color:#005CC5;--shiki-dark:#8DDB8C">  "output_length"</span><span style="color:#24292E;--shiki-dark:#ADBAC7">: </span><span style="color:#005CC5;--shiki-dark:#6CB6FF">1024</span><span style="color:#24292E;--shiki-dark:#ADBAC7">,</span></span>
+<span class="line"><span style="color:#005CC5;--shiki-dark:#8DDB8C">  "mode"</span><span style="color:#24292E;--shiki-dark:#ADBAC7">: </span><span style="color:#032F62;--shiki-dark:#96D0FF">"mixed"</span></span>
+<span class="line"><span style="color:#24292E;--shiki-dark:#ADBAC7">}</span></span></code></pre>
+<p><strong>字段说明</strong></p>
+<ul>
+<li><code>request_id</code>：请求唯一 ID；可省略，由 Router 生成。</li>
+<li><code>priority</code>：调度优先级，数值越大越优先；入队时用于 WSPT，并透传 vLLM/SGLang。</li>
+<li><code>session_id</code>：Agent 会话 ID，用于多轮关联与 session-aware 调度。</li>
+<li><code>output_length</code>：预估输出 token 数（Dynamo 中的 <code>osl</code>），用于 cost 估算与负载预测。</li>
+<li><code>mode</code>：<code>mixed</code> 或 <code>pd</code>；可省略，跟随集群配置。</li>
+</ul>
+<p>Dynamo 风格等价写法：</p>
+<pre class="astro-code astro-code-themes github-light github-dark-dimmed" style="background-color:#fff;--shiki-dark-bg:#22272e;color:#24292e;--shiki-dark:#adbac7; overflow-x: auto;" tabindex="0" data-language="json"><code><span class="line"><span style="color:#24292E;--shiki-dark:#ADBAC7">{</span></span>
+<span class="line"><span style="color:#005CC5;--shiki-dark:#8DDB8C">  "model"</span><span style="color:#24292E;--shiki-dark:#ADBAC7">: </span><span style="color:#032F62;--shiki-dark:#96D0FF">"qwen3-80b"</span><span style="color:#24292E;--shiki-dark:#ADBAC7">,</span></span>
+<span class="line"><span style="color:#005CC5;--shiki-dark:#8DDB8C">  "messages"</span><span style="color:#24292E;--shiki-dark:#ADBAC7">: [{ </span><span style="color:#005CC5;--shiki-dark:#8DDB8C">"role"</span><span style="color:#24292E;--shiki-dark:#ADBAC7">: </span><span style="color:#032F62;--shiki-dark:#96D0FF">"user"</span><span style="color:#24292E;--shiki-dark:#ADBAC7">, </span><span style="color:#005CC5;--shiki-dark:#8DDB8C">"content"</span><span style="color:#24292E;--shiki-dark:#ADBAC7">: </span><span style="color:#032F62;--shiki-dark:#96D0FF">"..."</span><span style="color:#24292E;--shiki-dark:#ADBAC7"> }],</span></span>
+<span class="line"><span style="color:#005CC5;--shiki-dark:#8DDB8C">  "nvext"</span><span style="color:#24292E;--shiki-dark:#ADBAC7">: {</span></span>
+<span class="line"><span style="color:#005CC5;--shiki-dark:#8DDB8C">    "agent_hints"</span><span style="color:#24292E;--shiki-dark:#ADBAC7">: {</span></span>
+<span class="line"><span style="color:#005CC5;--shiki-dark:#8DDB8C">      "priority"</span><span style="color:#24292E;--shiki-dark:#ADBAC7">: </span><span style="color:#005CC5;--shiki-dark:#6CB6FF">5</span><span style="color:#24292E;--shiki-dark:#ADBAC7">,</span></span>
+<span class="line"><span style="color:#005CC5;--shiki-dark:#8DDB8C">      "osl"</span><span style="color:#24292E;--shiki-dark:#ADBAC7">: </span><span style="color:#005CC5;--shiki-dark:#6CB6FF">1024</span></span>
+<span class="line"><span style="color:#24292E;--shiki-dark:#ADBAC7">    },</span></span>
+<span class="line"><span style="color:#005CC5;--shiki-dark:#8DDB8C">    "agent_context"</span><span style="color:#24292E;--shiki-dark:#ADBAC7">: {</span></span>
+<span class="line"><span style="color:#005CC5;--shiki-dark:#8DDB8C">      "session_id"</span><span style="color:#24292E;--shiki-dark:#ADBAC7">: </span><span style="color:#032F62;--shiki-dark:#96D0FF">"run-42"</span></span>
+<span class="line"><span style="color:#24292E;--shiki-dark:#ADBAC7">    }</span></span>
+<span class="line"><span style="color:#24292E;--shiki-dark:#ADBAC7">  }</span></span>
+<span class="line"><span style="color:#24292E;--shiki-dark:#ADBAC7">}</span></span></code></pre>
+<p>缺 <code>priority</code> / <code>session_id</code> / <code>output_length</code> 返回 400。<code>osl</code> 与 <code>output_length</code> 同义。</p>
+<h3 id="22-worker-status">2.2 Worker Status</h3>
+<p>Worker 向 Router 上报的状态，或 <code>GET /workers</code> 查询结果。Router 据此做 load-aware / kv-aware 决策。</p>
+<pre class="astro-code astro-code-themes github-light github-dark-dimmed" style="background-color:#fff;--shiki-dark-bg:#22272e;color:#24292e;--shiki-dark:#adbac7; overflow-x: auto;" tabindex="0" data-language="json"><code><span class="line"><span style="color:#24292E;--shiki-dark:#ADBAC7">{</span></span>
+<span class="line"><span style="color:#005CC5;--shiki-dark:#8DDB8C">  "worker_id"</span><span style="color:#24292E;--shiki-dark:#ADBAC7">: </span><span style="color:#032F62;--shiki-dark:#96D0FF">"worker-3"</span><span style="color:#24292E;--shiki-dark:#ADBAC7">,</span></span>
+<span class="line"><span style="color:#005CC5;--shiki-dark:#8DDB8C">  "role"</span><span style="color:#24292E;--shiki-dark:#ADBAC7">: </span><span style="color:#032F62;--shiki-dark:#96D0FF">"mixed"</span><span style="color:#24292E;--shiki-dark:#ADBAC7">,</span></span>
+<span class="line"><span style="color:#005CC5;--shiki-dark:#8DDB8C">  "in_flight"</span><span style="color:#24292E;--shiki-dark:#ADBAC7">: </span><span style="color:#005CC5;--shiki-dark:#6CB6FF">2</span><span style="color:#24292E;--shiki-dark:#ADBAC7">,</span></span>
+<span class="line"><span style="color:#005CC5;--shiki-dark:#8DDB8C">  "kv_cache"</span><span style="color:#24292E;--shiki-dark:#ADBAC7">: {</span></span>
+<span class="line"><span style="color:#005CC5;--shiki-dark:#8DDB8C">    "used_tokens"</span><span style="color:#24292E;--shiki-dark:#ADBAC7">: </span><span style="color:#005CC5;--shiki-dark:#6CB6FF">12000</span><span style="color:#24292E;--shiki-dark:#ADBAC7">,</span></span>
+<span class="line"><span style="color:#005CC5;--shiki-dark:#8DDB8C">    "total_tokens"</span><span style="color:#24292E;--shiki-dark:#ADBAC7">: </span><span style="color:#005CC5;--shiki-dark:#6CB6FF">32000</span><span style="color:#24292E;--shiki-dark:#ADBAC7">,</span></span>
+<span class="line"><span style="color:#005CC5;--shiki-dark:#8DDB8C">    "usage"</span><span style="color:#24292E;--shiki-dark:#ADBAC7">: </span><span style="color:#005CC5;--shiki-dark:#6CB6FF">0.375</span><span style="color:#24292E;--shiki-dark:#ADBAC7">,</span></span>
+<span class="line"><span style="color:#005CC5;--shiki-dark:#8DDB8C">    "prefix_hashes"</span><span style="color:#24292E;--shiki-dark:#ADBAC7">: [</span><span style="color:#032F62;--shiki-dark:#96D0FF">"sha256:abc"</span><span style="color:#24292E;--shiki-dark:#ADBAC7">, </span><span style="color:#032F62;--shiki-dark:#96D0FF">"sha256:def"</span><span style="color:#24292E;--shiki-dark:#ADBAC7">]</span></span>
+<span class="line"><span style="color:#24292E;--shiki-dark:#ADBAC7">  },</span></span>
+<span class="line"><span style="color:#005CC5;--shiki-dark:#8DDB8C">  "available"</span><span style="color:#24292E;--shiki-dark:#ADBAC7">: </span><span style="color:#005CC5;--shiki-dark:#6CB6FF">true</span><span style="color:#24292E;--shiki-dark:#ADBAC7">,</span></span>
+<span class="line"><span style="color:#005CC5;--shiki-dark:#8DDB8C">  "healthy"</span><span style="color:#24292E;--shiki-dark:#ADBAC7">: </span><span style="color:#005CC5;--shiki-dark:#6CB6FF">true</span><span style="color:#24292E;--shiki-dark:#ADBAC7">,</span></span>
+<span class="line"><span style="color:#005CC5;--shiki-dark:#8DDB8C">  "updated_at"</span><span style="color:#24292E;--shiki-dark:#ADBAC7">: </span><span style="color:#032F62;--shiki-dark:#96D0FF">"2026-07-09T07:00:00Z"</span></span>
+<span class="line"><span style="color:#24292E;--shiki-dark:#ADBAC7">}</span></span></code></pre>
+<p><strong>字段说明</strong></p>
+<ul>
+<li><code>worker_id</code>：Worker 唯一标识。</li>
+<li><code>role</code>：<code>mixed</code> / <code>prefill</code> / <code>decode</code>，区分混合与 PD 角色。</li>
+<li><code>in_flight</code>：当前承载的请求数；到达 +1，离开 -1。</li>
+<li><code>kv_cache.used_tokens</code>：KVCache 已占用 token 数。</li>
+<li><code>kv_cache.total_tokens</code>：KVCache 总容量。</li>
+<li><code>kv_cache.usage</code>：使用率，<code>used / total</code>，范围 0~1。</li>
+<li><code>kv_cache.prefix_hashes</code>：Worker 上报的缓存前缀；Router 内部维护，请求侧不传。</li>
+<li><code>available</code>：是否可被调度；<code>false</code> 时不参与选路。</li>
+<li><code>healthy</code>：健康状态；<code>false</code> 时不参与选路。</li>
+<li><code>updated_at</code>：状态更新时间。</li>
+</ul>
+<p>列表接口：</p>
+<pre class="astro-code astro-code-themes github-light github-dark-dimmed" style="background-color:#fff;--shiki-dark-bg:#22272e;color:#24292e;--shiki-dark:#adbac7; overflow-x: auto;" tabindex="0" data-language="json"><code><span class="line"><span style="color:#24292E;--shiki-dark:#ADBAC7">{</span></span>
+<span class="line"><span style="color:#005CC5;--shiki-dark:#8DDB8C">  "workers"</span><span style="color:#24292E;--shiki-dark:#ADBAC7">: [</span></span>
+<span class="line"><span style="color:#24292E;--shiki-dark:#ADBAC7">    {</span></span>
+<span class="line"><span style="color:#005CC5;--shiki-dark:#8DDB8C">      "worker_id"</span><span style="color:#24292E;--shiki-dark:#ADBAC7">: </span><span style="color:#032F62;--shiki-dark:#96D0FF">"worker-1"</span><span style="color:#24292E;--shiki-dark:#ADBAC7">,</span></span>
+<span class="line"><span style="color:#005CC5;--shiki-dark:#8DDB8C">      "role"</span><span style="color:#24292E;--shiki-dark:#ADBAC7">: </span><span style="color:#032F62;--shiki-dark:#96D0FF">"mixed"</span><span style="color:#24292E;--shiki-dark:#ADBAC7">,</span></span>
+<span class="line"><span style="color:#005CC5;--shiki-dark:#8DDB8C">      "in_flight"</span><span style="color:#24292E;--shiki-dark:#ADBAC7">: </span><span style="color:#005CC5;--shiki-dark:#6CB6FF">0</span><span style="color:#24292E;--shiki-dark:#ADBAC7">,</span></span>
+<span class="line"><span style="color:#005CC5;--shiki-dark:#8DDB8C">      "kv_cache"</span><span style="color:#24292E;--shiki-dark:#ADBAC7">: {</span></span>
+<span class="line"><span style="color:#005CC5;--shiki-dark:#8DDB8C">        "used_tokens"</span><span style="color:#24292E;--shiki-dark:#ADBAC7">: </span><span style="color:#005CC5;--shiki-dark:#6CB6FF">0</span><span style="color:#24292E;--shiki-dark:#ADBAC7">,</span></span>
+<span class="line"><span style="color:#005CC5;--shiki-dark:#8DDB8C">        "total_tokens"</span><span style="color:#24292E;--shiki-dark:#ADBAC7">: </span><span style="color:#005CC5;--shiki-dark:#6CB6FF">32000</span><span style="color:#24292E;--shiki-dark:#ADBAC7">,</span></span>
+<span class="line"><span style="color:#005CC5;--shiki-dark:#8DDB8C">        "usage"</span><span style="color:#24292E;--shiki-dark:#ADBAC7">: </span><span style="color:#005CC5;--shiki-dark:#6CB6FF">0.0</span><span style="color:#24292E;--shiki-dark:#ADBAC7">,</span></span>
+<span class="line"><span style="color:#005CC5;--shiki-dark:#8DDB8C">        "prefix_hashes"</span><span style="color:#24292E;--shiki-dark:#ADBAC7">: []</span></span>
+<span class="line"><span style="color:#24292E;--shiki-dark:#ADBAC7">      },</span></span>
+<span class="line"><span style="color:#005CC5;--shiki-dark:#8DDB8C">      "available"</span><span style="color:#24292E;--shiki-dark:#ADBAC7">: </span><span style="color:#005CC5;--shiki-dark:#6CB6FF">true</span><span style="color:#24292E;--shiki-dark:#ADBAC7">,</span></span>
+<span class="line"><span style="color:#005CC5;--shiki-dark:#8DDB8C">      "healthy"</span><span style="color:#24292E;--shiki-dark:#ADBAC7">: </span><span style="color:#005CC5;--shiki-dark:#6CB6FF">true</span><span style="color:#24292E;--shiki-dark:#ADBAC7">,</span></span>
+<span class="line"><span style="color:#005CC5;--shiki-dark:#8DDB8C">      "updated_at"</span><span style="color:#24292E;--shiki-dark:#ADBAC7">: </span><span style="color:#032F62;--shiki-dark:#96D0FF">"2026-07-09T07:00:00Z"</span></span>
+<span class="line"><span style="color:#24292E;--shiki-dark:#ADBAC7">    }</span></span>
+<span class="line"><span style="color:#24292E;--shiki-dark:#ADBAC7">  ]</span></span>
+<span class="line"><span style="color:#24292E;--shiki-dark:#ADBAC7">}</span></span></code></pre>
+<h3 id="23-route-result">2.3 Route Result</h3>
+<p>Router 完成选路后的结果，可挂在响应扩展或内部事件中。</p>
+<pre class="astro-code astro-code-themes github-light github-dark-dimmed" style="background-color:#fff;--shiki-dark-bg:#22272e;color:#24292e;--shiki-dark:#adbac7; overflow-x: auto;" tabindex="0" data-language="json"><code><span class="line"><span style="color:#24292E;--shiki-dark:#ADBAC7">{</span></span>
+<span class="line"><span style="color:#005CC5;--shiki-dark:#8DDB8C">  "request_id"</span><span style="color:#24292E;--shiki-dark:#ADBAC7">: </span><span style="color:#032F62;--shiki-dark:#96D0FF">"req-1001"</span><span style="color:#24292E;--shiki-dark:#ADBAC7">,</span></span>
+<span class="line"><span style="color:#005CC5;--shiki-dark:#8DDB8C">  "target_worker"</span><span style="color:#24292E;--shiki-dark:#ADBAC7">: </span><span style="color:#032F62;--shiki-dark:#96D0FF">"worker-3"</span><span style="color:#24292E;--shiki-dark:#ADBAC7">,</span></span>
+<span class="line"><span style="color:#005CC5;--shiki-dark:#8DDB8C">  "score"</span><span style="color:#24292E;--shiki-dark:#ADBAC7">: </span><span style="color:#005CC5;--shiki-dark:#6CB6FF">0.86</span><span style="color:#24292E;--shiki-dark:#ADBAC7">,</span></span>
+<span class="line"><span style="color:#005CC5;--shiki-dark:#8DDB8C">  "score_detail"</span><span style="color:#24292E;--shiki-dark:#ADBAC7">: {</span></span>
+<span class="line"><span style="color:#005CC5;--shiki-dark:#8DDB8C">    "kv"</span><span style="color:#24292E;--shiki-dark:#ADBAC7">: </span><span style="color:#005CC5;--shiki-dark:#6CB6FF">1.0</span><span style="color:#24292E;--shiki-dark:#ADBAC7">,</span></span>
+<span class="line"><span style="color:#005CC5;--shiki-dark:#8DDB8C">    "load"</span><span style="color:#24292E;--shiki-dark:#ADBAC7">: </span><span style="color:#005CC5;--shiki-dark:#6CB6FF">0.72</span></span>
+<span class="line"><span style="color:#24292E;--shiki-dark:#ADBAC7">  },</span></span>
+<span class="line"><span style="color:#005CC5;--shiki-dark:#8DDB8C">  "routing_reason"</span><span style="color:#24292E;--shiki-dark:#ADBAC7">: </span><span style="color:#032F62;--shiki-dark:#96D0FF">"kv_hit"</span><span style="color:#24292E;--shiki-dark:#ADBAC7">,</span></span>
+<span class="line"><span style="color:#005CC5;--shiki-dark:#8DDB8C">  "queued"</span><span style="color:#24292E;--shiki-dark:#ADBAC7">: </span><span style="color:#005CC5;--shiki-dark:#6CB6FF">false</span><span style="color:#24292E;--shiki-dark:#ADBAC7">,</span></span>
+<span class="line"><span style="color:#005CC5;--shiki-dark:#8DDB8C">  "mode"</span><span style="color:#24292E;--shiki-dark:#ADBAC7">: </span><span style="color:#032F62;--shiki-dark:#96D0FF">"mixed"</span></span>
+<span class="line"><span style="color:#24292E;--shiki-dark:#ADBAC7">}</span></span></code></pre>
+<p><strong>字段说明</strong></p>
+<ul>
+<li><code>request_id</code>：对应请求 ID。</li>
+<li><code>target_worker</code>：最终选中的 Worker。</li>
+<li><code>score</code>：算法对目标 Worker 的综合得分，越高越优。</li>
+<li><code>score_detail.kv</code>：KV-aware 分项（前缀命中等）。</li>
+<li><code>score_detail.load</code>：Load-aware 分项（in_flight / 负载）。</li>
+<li><code>routing_reason</code>：选路原因，如 <code>kv_hit</code>、<code>least_load</code>、<code>waiting</code>、<code>fallback</code>。</li>
+<li><code>queued</code>：是否曾进入 Waiting List。</li>
+<li><code>mode</code>：实际路由模式，<code>mixed</code> 或 <code>pd</code>。</li>
+</ul>
+<p>PD 模式结果：</p>
+<pre class="astro-code astro-code-themes github-light github-dark-dimmed" style="background-color:#fff;--shiki-dark-bg:#22272e;color:#24292e;--shiki-dark:#adbac7; overflow-x: auto;" tabindex="0" data-language="json"><code><span class="line"><span style="color:#24292E;--shiki-dark:#ADBAC7">{</span></span>
+<span class="line"><span style="color:#005CC5;--shiki-dark:#8DDB8C">  "request_id"</span><span style="color:#24292E;--shiki-dark:#ADBAC7">: </span><span style="color:#032F62;--shiki-dark:#96D0FF">"req-1002"</span><span style="color:#24292E;--shiki-dark:#ADBAC7">,</span></span>
+<span class="line"><span style="color:#005CC5;--shiki-dark:#8DDB8C">  "mode"</span><span style="color:#24292E;--shiki-dark:#ADBAC7">: </span><span style="color:#032F62;--shiki-dark:#96D0FF">"pd"</span><span style="color:#24292E;--shiki-dark:#ADBAC7">,</span></span>
+<span class="line"><span style="color:#005CC5;--shiki-dark:#8DDB8C">  "prefill_worker"</span><span style="color:#24292E;--shiki-dark:#ADBAC7">: </span><span style="color:#032F62;--shiki-dark:#96D0FF">"p-1"</span><span style="color:#24292E;--shiki-dark:#ADBAC7">,</span></span>
+<span class="line"><span style="color:#005CC5;--shiki-dark:#8DDB8C">  "decode_worker"</span><span style="color:#24292E;--shiki-dark:#ADBAC7">: </span><span style="color:#032F62;--shiki-dark:#96D0FF">"d-2"</span><span style="color:#24292E;--shiki-dark:#ADBAC7">,</span></span>
+<span class="line"><span style="color:#005CC5;--shiki-dark:#8DDB8C">  "target_worker"</span><span style="color:#24292E;--shiki-dark:#ADBAC7">: </span><span style="color:#032F62;--shiki-dark:#96D0FF">"d-2"</span><span style="color:#24292E;--shiki-dark:#ADBAC7">,</span></span>
+<span class="line"><span style="color:#005CC5;--shiki-dark:#8DDB8C">  "score"</span><span style="color:#24292E;--shiki-dark:#ADBAC7">: </span><span style="color:#005CC5;--shiki-dark:#6CB6FF">0.79</span><span style="color:#24292E;--shiki-dark:#ADBAC7">,</span></span>
+<span class="line"><span style="color:#005CC5;--shiki-dark:#8DDB8C">  "score_detail"</span><span style="color:#24292E;--shiki-dark:#ADBAC7">: {</span></span>
+<span class="line"><span style="color:#005CC5;--shiki-dark:#8DDB8C">    "kv"</span><span style="color:#24292E;--shiki-dark:#ADBAC7">: </span><span style="color:#005CC5;--shiki-dark:#6CB6FF">0.9</span><span style="color:#24292E;--shiki-dark:#ADBAC7">,</span></span>
+<span class="line"><span style="color:#005CC5;--shiki-dark:#8DDB8C">    "load"</span><span style="color:#24292E;--shiki-dark:#ADBAC7">: </span><span style="color:#005CC5;--shiki-dark:#6CB6FF">0.68</span></span>
+<span class="line"><span style="color:#24292E;--shiki-dark:#ADBAC7">  },</span></span>
+<span class="line"><span style="color:#005CC5;--shiki-dark:#8DDB8C">  "routing_reason"</span><span style="color:#24292E;--shiki-dark:#ADBAC7">: </span><span style="color:#032F62;--shiki-dark:#96D0FF">"kv_hit"</span><span style="color:#24292E;--shiki-dark:#ADBAC7">,</span></span>
+<span class="line"><span style="color:#005CC5;--shiki-dark:#8DDB8C">  "queued"</span><span style="color:#24292E;--shiki-dark:#ADBAC7">: </span><span style="color:#005CC5;--shiki-dark:#6CB6FF">true</span></span>
+<span class="line"><span style="color:#24292E;--shiki-dark:#ADBAC7">}</span></span></code></pre>
+<ul>
+<li><code>prefill_worker</code>：PD 下 Prefill 节点。</li>
+<li><code>decode_worker</code>：PD 下 Decode 节点；<code>target_worker</code> 通常等于 <code>decode_worker</code>。</li>
+</ul>
+<hr>
+<h2 id="3-router-状态表">3. Router 状态表</h2>
+<table>
+<thead>
+<tr>
+<th>表</th>
+<th>内容</th>
+<th>更新</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td><code>in_flight</code></td>
+<td><code>worker_id → count</code></td>
+<td>到达 +1，离开 -1</td>
+</tr>
+<tr>
+<td><code>kv_preset</code></td>
+<td>Worker 上 PrefixHash 快照</td>
+<td>Prefill/Decode 完成 Upsert</td>
+</tr>
+<tr>
+<td><code>worker_status</code></td>
+<td>§2.2 全量状态</td>
+<td>heartbeat / metrics</td>
+</tr>
+</tbody>
+</table>
+<pre class="astro-code astro-code-themes github-light github-dark-dimmed" style="background-color:#fff;--shiki-dark-bg:#22272e;color:#24292e;--shiki-dark:#adbac7; overflow-x: auto;" tabindex="0" data-language="text"><code><span class="line"><span>L = Σ in_flight[w]    // 总在途，上限 32</span></span></code></pre>
+<hr>
+<h2 id="4-优先级队列--wspt">4. 优先级队列 + WSPT</h2>
+<h3 id="准入">准入</h3>
+<pre class="mermaid">flowchart TD
+    Req["新请求"] --> Q{"有 Worker\n负载适宜?"}
+    Q -->|是| Go["直发"]
+    Q -->|全池过载| Enq["入队 WSPT"]
+    Enq --> Wait["等待"]
+    Wait --> Deq["出队"]
+    Deq --> Go
+    Go --> W["Worker"]
+    W --> Idle["in_flight -= 1"]
+    Idle --> Wait</pre>
+<table>
+<thead>
+<tr>
+<th>路径</th>
+<th>条件</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>直发</td>
+<td>∃ Worker：<code>in_flight ≤ T_low</code></td>
+</tr>
+<tr>
+<td>入队</td>
+<td>∀ Worker：<code>in_flight > T_low</code></td>
+</tr>
+<tr>
+<td>出队</td>
+<td>某 Worker 回落 → WSPT pop</td>
+</tr>
+</tbody>
+</table>
+<h3 id="wspt">WSPT</h3>
+<pre class="astro-code astro-code-themes github-light github-dark-dimmed" style="background-color:#fff;--shiki-dark-bg:#22272e;color:#24292e;--shiki-dark:#adbac7; overflow-x: auto;" tabindex="0" data-language="text"><code><span class="line"><span>wspt_key = (1 + priority) / f(isl_tokens, output_length)</span></span></code></pre>
+<ul>
+<li>出队结合 <strong>最低 load Worker</strong> + <strong>WSPT 序</strong></li>
+<li><code>priority</code> 入队读一次；dispatch 透传后端（vLLM 需极性转换）</li>
+</ul>
+<pre class="mermaid">sequenceDiagram
+    participant A as Agent
+    participant R as Router
+    participant Q as queue
+    participant W as vLLM/SGLang
+    A->>R: priority + output_length + session_id
+    R->>R: wspt_key（一次）
+    R->>Q: Enqueue
+    Q->>R: Dequeue
+    R->>W: forward(priority, output_length, session_id)</pre>
+<h3 id="priority-透传">Priority 透传</h3>
+<table>
+<thead>
+<tr>
+<th>层</th>
+<th>职责</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>Router</td>
+<td>准入 + WSPT</td>
+</tr>
+<tr>
+<td>vLLM / SGLang</td>
+<td>引擎排队 + KV eviction</td>
+</tr>
+</tbody>
+</table>
+<ul>
+<li>PD：P、D 各透传一次，D 不重算 WSPT</li>
+<li>后端需开启 priority-aware 调度</li>
+</ul>
+<h3 id="队列拆分">队列拆分</h3>
+<table>
+<thead>
+<tr>
+<th>模式</th>
+<th>队列</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>混合</td>
+<td><code>queue</code></td>
+</tr>
+<tr>
+<td>PD</td>
+<td><code>queue_P</code>（Prefill 前）· <code>queue_D</code>（Decode 前）</td>
+</tr>
+</tbody>
+</table>
+<hr>
+<h2 id="5-渐变选-worker">5. 渐变选 Worker</h2>
+<pre class="astro-code astro-code-themes github-light github-dark-dimmed" style="background-color:#fff;--shiki-dark-bg:#22272e;color:#24292e;--shiki-dark:#adbac7; overflow-x: auto;" tabindex="0" data-language="text"><code><span class="line"><span>w_prefix(L) = 1 - L/32</span></span>
+<span class="line"><span>w_load(L)   = L/32</span></span>
+<span class="line"><span></span></span>
+<span class="line"><span>// H 由 Router 内部闭环：session_id → kv_preset（Worker 上报），请求不传 prefix</span></span>
+<span class="line"><span>score(w) = w_prefix × hash_hit(w, session_id) + w_load × load_norm(w)</span></span>
+<span class="line"><span>hash_hit = kv_preset.HasSession(w, session_id)</span></span></code></pre>
+<table>
+<thead>
+<tr>
+<th>L</th>
+<th>倾向</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>0~16</td>
+<td>优先 KV 命中；无命中 → 最低 load</td>
+</tr>
+<tr>
+<td>17~32</td>
+<td>load 权重上升，少选热点</td>
+</tr>
+</tbody>
+</table>
+<pre class="mermaid">flowchart TD
+    S0["session_id"] --> L["L = Σ in_flight"]
+    L --> S["score 最大 Worker"]
+    S --> Inc["in_flight += 1"]
+    Inc --> Fwd["转发"]</pre>
+<ul>
+<li>队列决定 <strong>何时</strong>；渐变决定 <strong>发给谁</strong></li>
+<li>prefix / KV 状态仅来自 Worker Status 回写，请求侧闭环外不可见</li>
+</ul>
+<hr>
+<h2 id="6-混合模式">6. 混合模式</h2>
+<h3 id="架构">架构</h3>
+<pre class="mermaid">flowchart TB
+    A["Agent"] --> E["入口"]
+    E --> Ad["准入"]
+    Ad --> Q["queue"]
+    Ad --> Sel["渐变选 Worker"]
+    Q --> Sel
+    Sel --> IF["in_flight"]
+    Sel --> KV["kv_preset"]
+    Sel --> W1["Worker"]
+    Sel --> W2["Worker"]
+    W1 --> D["drain"]
+    D --> Q</pre>
+<h3 id="process-map">Process Map</h3>
+<pre class="mermaid">flowchart LR
+    S1["收请求"] --> S2["准入"]
+    S2 --> S3["渐变选 Worker"]
+    S3 --> S4["in_flight += 1"]
+    S4 --> S5["推理"]
+    S5 --> S6["-= 1 · drain"]</pre>
+<pre class="mermaid">sequenceDiagram
+    participant A as Agent
+    participant R as Router
+    participant W as Worker
+    A->>R: priority + output_length + session_id
+    R->>R: WSPT or 直发
+    R->>R: 渐变选 Worker（内部 kv_preset）
+    R->>W: 转发
+    W-->>R: 完成 + Worker Status
+    R->>R: 更新 kv_preset · drain queue</pre>
+<h3 id="data-flow">Data Flow</h3>
+<pre class="mermaid">flowchart LR
+    IN["priority · session_id · osl"] --> R["Router"]
+    IF["in_flight"] --> R
+    KV["kv_preset 内部"] --> R
+    R --> W["Worker"]
+    W -->|"status 回写"| KV
+    W --> OUT["响应"]</pre>
+<hr>
+<h2 id="7-pd-分离模式">7. PD 分离模式</h2>
+<h3 id="架构-1">架构</h3>
+<pre class="mermaid">flowchart TB
+    A["Agent"] --> R["Router"]
+    R --> QP["P 准入 / queue_P"]
+    QP --> P["P Prefill"]
+    P --> KVT["kvTransferParams"]
+    KVT --> QD["D 准入 / queue_D"]
+    QD --> D["D Decode"]
+    D --> A</pre>
+<h3 id="process-map-1">Process Map</h3>
+<pre class="mermaid">flowchart LR
+    S1["收请求"] --> S2["P 准入"]
+    S2 --> S3["选 P"]
+    S3 --> S4["Prefill"]
+    S4 --> S5["kvTransferParams"]
+    S5 --> S6["D 准入"]
+    S6 --> S7["选 D"]
+    S7 --> S8["Decode · drain"]</pre>
+<pre class="mermaid">sequenceDiagram
+    participant A as Agent
+    participant R as Router
+    participant P as P Worker
+    participant D as D Worker
+    A->>R: priority + output_length + session_id
+    R->>P: Prefill
+    P-->>R: kvTransferParams + status
+    R->>D: Decode + kvTransferParams
+    D-->>R: 完成 + status
+    R-->>A: 响应</pre>
+<h3 id="p-选路">P 选路</h3>
+<ul>
+<li>公式同 §5，<code>L</code> 仅统计 <strong>P 池</strong></li>
+<li><code>in_flight_P</code>：进 P +1，Prefill 完成 -1</li>
+<li><code>kv_preset_P</code>：P 侧 KV 状态（Worker 回写，请求不传）</li>
+</ul>
+<h3 id="kvtransferparams">kvTransferParams</h3>
+<table>
+<thead>
+<tr>
+<th>字段</th>
+<th>说明</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td><code>source_p_worker</code></td>
+<td>来源 P</td>
+</tr>
+<tr>
+<td><code>kv_block_handles</code></td>
+<td>KV 传输句柄</td>
+</tr>
+<tr>
+<td><code>token_count</code></td>
+<td>Prefill tokens</td>
+</tr>
+</tbody>
+</table>
+<h3 id="d-选路接口预留">D 选路（接口预留）</h3>
+<pre class="astro-code astro-code-themes github-light github-dark-dimmed" style="background-color:#fff;--shiki-dark-bg:#22272e;color:#24292e;--shiki-dark:#adbac7; overflow-x: auto;" tabindex="0" data-language="text"><code><span class="line"><span>SelectDWorker(session_id, kvTransferParams, in_flight_D, kv_preset_D) → d_id</span></span>
+<span class="line"><span>// TODO: KV Decode + load 惩罚渐变（结构同 P 池）</span></span>
+<span class="line"><span>// v0 fallback: argmin in_flight_D</span></span></code></pre>
+<table>
+<thead>
+<tr>
+<th>表</th>
+<th>更新</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td><code>in_flight_D</code></td>
+<td>进 D +1，Decode 完成 -1</td>
+</tr>
+<tr>
+<td><code>kv_preset_D</code></td>
+<td>D 侧 KV 状态（Worker 回写，预留）</td>
+</tr>
+</tbody>
+</table>
+<h3 id="data-flow-1">Data Flow</h3>
+<pre class="mermaid">flowchart LR
+    IN["请求"] --> R["Router"]
+    IFP["in_flight_P"] --> R
+    KVP["kv_preset_P"] --> R
+    R --> P["P"]
+    P --> KVT["kvTransferParams"] --> R
+    IFD["in_flight_D"] --> R
+    KVD["kv_preset_D"] --> R
+    R --> D["D"]
+    D --> OUT["响应"]</pre>
+<hr>
+<h2 id="8-接口汇总">8. 接口汇总</h2>
+<pre class="astro-code astro-code-themes github-light github-dark-dimmed" style="background-color:#fff;--shiki-dark-bg:#22272e;color:#24292e;--shiki-dark:#adbac7; overflow-x: auto;" tabindex="0" data-language="text"><code><span class="line"><span>// Request Input（无 prefix_hash）</span></span>
+<span class="line"><span>ParseRequest(req) → {request_id, priority, session_id, output_length}</span></span>
+<span class="line"><span></span></span>
+<span class="line"><span>// Worker Status → Router 内部闭环维护 kv_preset</span></span>
+<span class="line"><span>ListWorkers() / GetWorker(id) / Heartbeat(status)</span></span>
+<span class="line"><span>in_flight[worker] += 1 / -= 1</span></span>
+<span class="line"><span>HasSession(worker, session_id) / UpsertPreset(...)</span></span>
+<span class="line"><span></span></span>
+<span class="line"><span>// Route Result</span></span>
+<span class="line"><span>SelectWorker(session_id, in_flight, kv_preset) → RouteResult</span></span>
+<span class="line"><span>SelectDWorker(...) → RouteResult   // PD · TODO</span></span>
+<span class="line"><span></span></span>
+<span class="line"><span>// Queue</span></span>
+<span class="line"><span>ShouldBypassQueue(pool) → bool</span></span>
+<span class="line"><span>Enqueue(pool, req) / DequeueWSPT(pool) → req</span></span></code></pre>
+<hr>
+<h2 id="9-对照">9. 对照</h2>
+<table>
+<thead>
+<tr>
+<th></th>
+<th>混合</th>
+<th>P 池</th>
+<th>D 池</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>渐变选路</td>
+<td>✓</td>
+<td>✓</td>
+<td>预留</td>
+</tr>
+<tr>
+<td>WSPT 队列</td>
+<td><code>queue</code></td>
+<td><code>queue_P</code></td>
+<td><code>queue_D</code></td>
+</tr>
+<tr>
+<td>kv_preset</td>
+<td>✓</td>
+<td>✓</td>
+<td>预留</td>
+</tr>
+<tr>
+<td>priority 透传</td>
+<td>引擎</td>
+<td>P 引擎</td>
+<td>D 引擎</td>
+</tr>
+</tbody>
+</table> </div> </article>  </main> <footer class="site-footer">© 2026 caocheng</footer> </div> <script>
+      (function () {
+        var button = document.getElementById('theme-toggle');
+        if (!button) return;
+        var colors = { light: '#f4f0e8', dark: '#141210' };
+        var sync = function (theme) {
+          document.documentElement.dataset.theme = theme;
+          localStorage.setItem('theme', theme);
+          button.setAttribute('aria-pressed', theme === 'dark' ? 'true' : 'false');
+          var meta = document.querySelector('meta[name="theme-color"]');
+          if (meta) meta.setAttribute('content', colors[theme]);
+        };
+        button.addEventListener('click', function () {
+          var next = document.documentElement.dataset.theme === 'dark' ? 'light' : 'dark';
+          sync(next);
+        });
+      })();
+    </script> </body> </html> <script type="module" src="/_astro/_slug_.astro_astro_type_script_index_0_lang.Dj5ilyM3.js"></script>

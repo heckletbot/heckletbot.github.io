@@ -1,0 +1,130 @@
+<!DOCTYPE html><html lang="zh-CN"> <head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>KV event：上报和接收 · Pinocchio</title><meta name="description" content="代码版本：vLLM e80b6c6。"><meta name="author" content="caocheng"><meta name="theme-color" content="#f4f0e8"><link rel="canonical" href="https://heckletbot.github.io/posts/vllm-framework-learning-kv-cache-03-kv-events/"><link rel="icon" href="/favicon.svg" type="image/svg+xml"><meta property="og:type" content="article"><meta property="og:title" content="KV event：上报和接收 · Pinocchio"><meta property="og:description" content="代码版本：vLLM e80b6c6。"><meta property="og:url" content="https://heckletbot.github.io/posts/vllm-framework-learning-kv-cache-03-kv-events/"><meta property="og:site_name" content="Pinocchio"><meta property="og:locale" content="zh_CN"><script>
+      (function () {
+        var stored = localStorage.getItem('theme');
+        var theme = stored === 'light' || stored === 'dark'
+          ? stored
+          : (window.matchMedia('(prefers-color-scheme: dark)').matches ? 'dark' : 'light');
+        document.documentElement.dataset.theme = theme;
+        var meta = document.querySelector('meta[name="theme-color"]');
+        if (meta) meta.setAttribute('content', theme === 'dark' ? '#141210' : '#f4f0e8');
+      })();
+    </script><link rel="stylesheet" href="/_astro/about.D8P7ObAV.css"></head> <body> <a class="skip" href="#content">跳到正文</a> <div class="shell"> <header class="site-header"> <a class="brand" href="/"> <span class="brand-mark">P</span> <span class="brand-name">Pinocchio</span> </a> <nav class="nav" aria-label="站内"> <a href="/">文章</a><a href="/archive/">归档</a> <button id="theme-toggle" class="theme-toggle" type="button" aria-label="切换浅色或深色外观" aria-pressed="false"> <svg class="icon-moon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" aria-hidden="true"> <path d="M21 14.5A8.5 8.5 0 1 1 9.5 3 7 7 0 0 0 21 14.5z" stroke-linejoin="round"></path> </svg> <svg class="icon-sun" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" aria-hidden="true"> <circle cx="12" cy="12" r="4"></circle> <path d="M12 3v1.5M12 19.5V21M4.9 4.9l1.1 1.1M18 18l1.1 1.1M3 12h1.5M19.5 12H21M4.9 19.1 6 18M18 6l1.1-1.1" stroke-linecap="round"></path> </svg> </button> </nav> </header> <main id="content">  <article> <header class="post-header"> <p class="post-kicker"> <time datetime="2026-12-23">2026年12月23日</time>  ·   <a href="/tags/vLLM/">vLLM</a>  </p> <h1 class="post-title">KV event：上报和接收</h1> </header> <nav class="toc" aria-label="目录"> <p>目录</p> <ol> <li> <a href="#事件在哪产生">事件在哪产生</a> </li><li> <a href="#每个-step-结束时发出去">每个 step 结束时发出去</a> </li><li> <a href="#上报格式">上报格式</a> </li><li> <a href="#接收端怎么订">接收端怎么订</a> </li><li> <a href="#过程中的线程">过程中的线程</a> </li> </ol> </nav> <div class="prose"> <p>代码版本：<a href="https://github.com/vllm-project/vllm/commit/e80b6c642f21fd5b24439825592f5b9ced36add8">vLLM <code>e80b6c6</code></a>。</p>
+<p>KV event 把缓存状态变化主动发出去。外部路由或网关可以据此知道哪些前缀现在可复用。</p>
+<h2 id="事件在哪产生">事件在哪产生</h2>
+<pre class="astro-code astro-code-themes github-light github-dark-dimmed" style="background-color:#fff;--shiki-dark-bg:#22272e;color:#24292e;--shiki-dark:#adbac7; overflow-x: auto;" tabindex="0" data-language="text"><code><span class="line"><span>KVCacheManager.allocate_slots</span></span>
+<span class="line"><span>└─ KVCacheCoordinator.cache_blocks</span></span>
+<span class="line"><span>   └─ 每个 group 的 SingleTypeKVCacheManager.cache_blocks</span></span>
+<span class="line"><span>      └─ BlockPool.cache_full_blocks</span></span>
+<span class="line"><span>         └─ kv_event_queue 追加一条 BlockStored</span></span></code></pre>
+<p><a href="https://github.com/vllm-project/vllm/blob/e80b6c642f21fd5b24439825592f5b9ced36add8/vllm/v1/core/block_pool.py#L226-L344"><code>cache_full_blocks</code></a> 先确定要处理的块，再给可复用的块建立索引，也就是往 <code>cached_block_hash_to_block</code> 里填。完成后记录 <code>BlockStored</code>：本次登记的 hash、起始边界前一个块的 <code>parent_block_hash</code>、逐块的 <code>extra_keys</code>，放入 <code>kv_event_queue</code>。</p>
+<p>淘汰一块已缓存的 block 时，<a href="https://github.com/vllm-project/vllm/blob/e80b6c642f21fd5b24439825592f5b9ced36add8/vllm/v1/core/block_pool.py#L611-L624"><code>_emit_block_removed_events</code></a> 追加 <code>BlockRemoved</code>。整池清空时追加 <code>AllBlocksCleared</code>。</p>
+<h2 id="每个-step-结束时发出去">每个 step 结束时发出去</h2>
+<p><a href="https://github.com/vllm-project/vllm/blob/e80b6c642f21fd5b24439825592f5b9ced36add8/vllm/v1/core/sched/scheduler.py#L2457-L2472"><code>Scheduler.update_from_output</code></a> 调用 <code>kv_cache_manager.take_events()</code>，清空 pool 队列。每条 <code>BlockStored</code> 按 <code>group_idx</code> 补上 <code>kv_cache_spec_kind</code> 和 <code>kv_cache_spec_sliding_window</code>（<a href="https://github.com/vllm-project/vllm/blob/e80b6c642f21fd5b24439825592f5b9ced36add8/vllm/v1/core/kv_cache_manager.py#L696-L721"><code>take_events</code></a>）。若配了 KV connector，再 <code>connector.take_events()</code>，把 CPU、磁盘、远端那一侧的事件接到同一份列表后面。不同 connector 的实现不同，接到列表后面这件事相同。</p>
+<p>列表非空时构建 <code>KVEventBatch(ts=time.time(), events=events)</code>，调用 <code>kv_event_publisher.publish()</code>。<code>publish</code> 写上 <code>data_parallel_rank</code>，把 batch 放进进程内队列。名为 <code>zmq-publisher</code> 的后台线程取出后做封装发送。</p>
+<pre class="astro-code astro-code-themes github-light github-dark-dimmed" style="background-color:#fff;--shiki-dark-bg:#22272e;color:#24292e;--shiki-dark:#adbac7; overflow-x: auto;" tabindex="0" data-language="text"><code><span class="line"><span>每个 step 结束</span></span>
+<span class="line"><span>Scheduler.update_from_output</span></span>
+<span class="line"><span>├─ kv_cache_manager.take_events()</span></span>
+<span class="line"><span>│  └─ 按 group_idx 补 kv_cache_spec_kind、kv_cache_spec_sliding_window</span></span>
+<span class="line"><span>├─ connector.take_events()</span></span>
+<span class="line"><span>│  └─ CPU、磁盘、远端事件接到同一份列表后面</span></span>
+<span class="line"><span>└─ 列表非空</span></span>
+<span class="line"><span>   └─ KVEventBatch(ts, events)</span></span>
+<span class="line"><span>      └─ kv_event_publisher.publish()</span></span>
+<span class="line"><span>         ├─ 写上 data_parallel_rank</span></span>
+<span class="line"><span>         └─ 放进进程内队列</span></span>
+<span class="line"><span>            └─ zmq-publisher 线程取出后 msgpack</span></span>
+<span class="line"><span>               └─ PUB 三帧</span></span>
+<span class="line"><span>                  ├─ topic</span></span>
+<span class="line"><span>                  ├─ 8 字节序号</span></span>
+<span class="line"><span>                  └─ payload</span></span></code></pre>
+<p>发送在 <a href="https://github.com/vllm-project/vllm/blob/e80b6c642f21fd5b24439825592f5b9ced36add8/vllm/distributed/kv_events.py#L306-L499"><code>ZmqEventPublisher</code></a>。编码用的是 <code>msgspec.msgpack.Encoder</code>。</p>
+<h2 id="上报格式">上报格式</h2>
+<table>
+<thead>
+<tr>
+<th>帧</th>
+<th>类型</th>
+<th>内容</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>0</td>
+<td>bytes</td>
+<td>topic，默认空字节串</td>
+</tr>
+<tr>
+<td>1</td>
+<td>8 字节大端无符号整数</td>
+<td>本 publisher 从 0 递增的序号</td>
+</tr>
+<tr>
+<td>2</td>
+<td>msgpack</td>
+<td>下面的 batch</td>
+</tr>
+</tbody>
+</table>
+<p>一次上报的 msgpack 里可以有多条 event。每个调度步结束时发出。</p>
+<pre class="astro-code astro-code-themes github-light github-dark-dimmed" style="background-color:#fff;--shiki-dark-bg:#22272e;color:#24292e;--shiki-dark:#adbac7; overflow-x: auto;" tabindex="0" data-language="python"><code><span class="line"><span style="color:#D73A49;--shiki-dark:#F47067">class</span><span style="color:#6F42C1;--shiki-dark:#F69D50"> BlockStored</span><span style="color:#24292E;--shiki-dark:#ADBAC7">(</span><span style="color:#6F42C1;--shiki-dark:#6CB6FF">KVCacheEvent</span><span style="color:#24292E;--shiki-dark:#ADBAC7">):</span></span>
+<span class="line"><span style="color:#24292E;--shiki-dark:#ADBAC7">    block_hashes: list[ExternalBlockHash]</span></span>
+<span class="line"><span style="color:#24292E;--shiki-dark:#ADBAC7">    parent_block_hash: ExternalBlockHash </span><span style="color:#D73A49;--shiki-dark:#F47067">|</span><span style="color:#005CC5;--shiki-dark:#6CB6FF"> None</span></span>
+<span class="line"><span style="color:#24292E;--shiki-dark:#ADBAC7">    token_ids: list[</span><span style="color:#005CC5;--shiki-dark:#6CB6FF">int</span><span style="color:#24292E;--shiki-dark:#ADBAC7">]</span></span>
+<span class="line"><span style="color:#24292E;--shiki-dark:#ADBAC7">    block_size: </span><span style="color:#005CC5;--shiki-dark:#6CB6FF">int</span></span>
+<span class="line"><span style="color:#24292E;--shiki-dark:#ADBAC7">    extra_keys: list[tuple[Any, </span><span style="color:#005CC5;--shiki-dark:#6CB6FF">...</span><span style="color:#24292E;--shiki-dark:#ADBAC7">] </span><span style="color:#D73A49;--shiki-dark:#F47067">|</span><span style="color:#005CC5;--shiki-dark:#6CB6FF"> None</span><span style="color:#24292E;--shiki-dark:#ADBAC7">] </span><span style="color:#D73A49;--shiki-dark:#F47067">|</span><span style="color:#005CC5;--shiki-dark:#6CB6FF"> None</span><span style="color:#D73A49;--shiki-dark:#F47067"> =</span><span style="color:#005CC5;--shiki-dark:#6CB6FF"> None</span></span>
+<span class="line"><span style="color:#24292E;--shiki-dark:#ADBAC7">    group_idx: </span><span style="color:#005CC5;--shiki-dark:#6CB6FF">int</span><span style="color:#D73A49;--shiki-dark:#F47067"> |</span><span style="color:#005CC5;--shiki-dark:#6CB6FF"> None</span><span style="color:#D73A49;--shiki-dark:#F47067"> =</span><span style="color:#005CC5;--shiki-dark:#6CB6FF"> None</span></span>
+<span class="line"><span style="color:#24292E;--shiki-dark:#ADBAC7">    kv_cache_spec_kind: </span><span style="color:#005CC5;--shiki-dark:#6CB6FF">str</span><span style="color:#D73A49;--shiki-dark:#F47067"> |</span><span style="color:#005CC5;--shiki-dark:#6CB6FF"> None</span><span style="color:#D73A49;--shiki-dark:#F47067"> =</span><span style="color:#005CC5;--shiki-dark:#6CB6FF"> None</span></span>
+<span class="line"><span style="color:#24292E;--shiki-dark:#ADBAC7">    kv_cache_spec_sliding_window: </span><span style="color:#005CC5;--shiki-dark:#6CB6FF">int</span><span style="color:#D73A49;--shiki-dark:#F47067"> |</span><span style="color:#005CC5;--shiki-dark:#6CB6FF"> None</span><span style="color:#D73A49;--shiki-dark:#F47067"> =</span><span style="color:#005CC5;--shiki-dark:#6CB6FF"> None</span></span>
+<span class="line"></span>
+<span class="line"><span style="color:#D73A49;--shiki-dark:#F47067">class</span><span style="color:#6F42C1;--shiki-dark:#F69D50"> BlockRemoved</span><span style="color:#24292E;--shiki-dark:#ADBAC7">(</span><span style="color:#6F42C1;--shiki-dark:#6CB6FF">KVCacheEvent</span><span style="color:#24292E;--shiki-dark:#ADBAC7">):</span></span>
+<span class="line"><span style="color:#24292E;--shiki-dark:#ADBAC7">    block_hashes: list[ExternalBlockHash]</span></span>
+<span class="line"><span style="color:#24292E;--shiki-dark:#ADBAC7">    medium: </span><span style="color:#005CC5;--shiki-dark:#6CB6FF">str</span><span style="color:#D73A49;--shiki-dark:#F47067"> |</span><span style="color:#005CC5;--shiki-dark:#6CB6FF"> None</span></span>
+<span class="line"><span style="color:#24292E;--shiki-dark:#ADBAC7">    group_idx: </span><span style="color:#005CC5;--shiki-dark:#6CB6FF">int</span><span style="color:#D73A49;--shiki-dark:#F47067"> |</span><span style="color:#005CC5;--shiki-dark:#6CB6FF"> None</span><span style="color:#D73A49;--shiki-dark:#F47067"> =</span><span style="color:#005CC5;--shiki-dark:#6CB6FF"> None</span></span>
+<span class="line"></span>
+<span class="line"><span style="color:#D73A49;--shiki-dark:#F47067">class</span><span style="color:#6F42C1;--shiki-dark:#F69D50"> AllBlocksCleared</span><span style="color:#24292E;--shiki-dark:#ADBAC7">(</span><span style="color:#6F42C1;--shiki-dark:#6CB6FF">KVCacheEvent</span><span style="color:#24292E;--shiki-dark:#ADBAC7">):</span></span>
+<span class="line"><span style="color:#D73A49;--shiki-dark:#F47067">    pass</span></span>
+<span class="line"></span>
+<span class="line"><span style="color:#D73A49;--shiki-dark:#F47067">class</span><span style="color:#6F42C1;--shiki-dark:#F69D50"> KVEventBatch</span><span style="color:#24292E;--shiki-dark:#ADBAC7">(</span><span style="color:#6F42C1;--shiki-dark:#6CB6FF">EventBatch</span><span style="color:#24292E;--shiki-dark:#ADBAC7">):</span></span>
+<span class="line"><span style="color:#24292E;--shiki-dark:#ADBAC7">    events: list[BlockStored </span><span style="color:#D73A49;--shiki-dark:#F47067">|</span><span style="color:#24292E;--shiki-dark:#ADBAC7"> BlockRemoved </span><span style="color:#D73A49;--shiki-dark:#F47067">|</span><span style="color:#24292E;--shiki-dark:#ADBAC7"> AllBlocksCleared]</span></span></code></pre>
+<p>完整字段在 <a href="https://github.com/vllm-project/vllm/blob/e80b6c642f21fd5b24439825592f5b9ced36add8/vllm/distributed/kv_events.py#L56-L142"><code>kv_events.py</code></a>。</p>
+<h2 id="接收端怎么订">接收端怎么订</h2>
+<p>常见接法是：SUB 连 <code>tcp://localhost:5557</code>，REQ 连 <code>tcp://localhost:5558</code> 做补洞。服务端 topic 要和订阅一致。配置里 topic 默认是空字符串，空 topic 的订阅方要 <code>SUBSCRIBE ""</code> 才能收到全部消息。配了 <code>replay_endpoint</code> 时，同一条 <code>zmq-publisher</code> 线程用 ROUTER 按序号补发缓冲里的 batch。</p>
+<p>端口会按 <code>data_parallel_rank</code> 偏移，rank 0 用配置里的原端口。</p>
+<h2 id="过程中的线程">过程中的线程</h2>
+<pre class="astro-code astro-code-themes github-light github-dark-dimmed" style="background-color:#fff;--shiki-dark-bg:#22272e;color:#24292e;--shiki-dark:#adbac7; overflow-x: auto;" tabindex="0" data-language="text"><code><span class="line"><span>EngineCore 进程</span></span>
+<span class="line"><span>├─ 主线程</span></span>
+<span class="line"><span>│  run_engine_core → run_busy_loop → step</span></span>
+<span class="line"><span>│  ├─ scheduler.schedule</span></span>
+<span class="line"><span>│  ├─ model executor</span></span>
+<span class="line"><span>│  └─ scheduler.update_from_output</span></span>
+<span class="line"><span>│     ├─ kv_cache_manager.take_events()</span></span>
+<span class="line"><span>│     ├─ connector.take_events()（配了 KV connector 才有）</span></span>
+<span class="line"><span>│     └─ kv_event_publisher.publish()</span></span>
+<span class="line"><span>│        只把 KVEventBatch 放进进程内队列，写上 data_parallel_rank</span></span>
+<span class="line"><span>│</span></span>
+<span class="line"><span>├─ zmq-publisher 后台线程</span></span>
+<span class="line"><span>│  取出 batch → msgpack → PUB 三帧：topic、8 字节序号、payload</span></span>
+<span class="line"><span>│  配了 replay_endpoint 时，同一线程用 ROUTER 补序号空洞</span></span>
+<span class="line"><span>│</span></span>
+<span class="line"><span>├─ input_thread</span></span>
+<span class="line"><span>│  process_input_sockets，收请求，不碰 KV event</span></span>
+<span class="line"><span>└─ output_thread</span></span>
+<span class="line"><span>   process_output_sockets，回结果，不碰 KV event</span></span></code></pre>
+<p>主线程只入队。真正的 msgpack 和 ZMQ 发送在 <code>zmq-publisher</code> 上。</p> </div> </article>  </main> <footer class="site-footer">© 2026 caocheng</footer> </div> <script>
+      (function () {
+        var button = document.getElementById('theme-toggle');
+        if (!button) return;
+        var colors = { light: '#f4f0e8', dark: '#141210' };
+        var sync = function (theme) {
+          document.documentElement.dataset.theme = theme;
+          localStorage.setItem('theme', theme);
+          button.setAttribute('aria-pressed', theme === 'dark' ? 'true' : 'false');
+          var meta = document.querySelector('meta[name="theme-color"]');
+          if (meta) meta.setAttribute('content', colors[theme]);
+        };
+        button.addEventListener('click', function () {
+          var next = document.documentElement.dataset.theme === 'dark' ? 'light' : 'dark';
+          sync(next);
+        });
+      })();
+    </script> </body> </html> <script type="module" src="/_astro/_slug_.astro_astro_type_script_index_0_lang.Dj5ilyM3.js"></script>

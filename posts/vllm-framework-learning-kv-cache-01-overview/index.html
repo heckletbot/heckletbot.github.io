@@ -1,0 +1,56 @@
+<!DOCTYPE html><html lang="zh-CN"> <head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>一次请求里，cache 经过哪几步 · Pinocchio</title><meta name="description" content="代码版本：vLLM e80b6c6。"><meta name="author" content="caocheng"><meta name="theme-color" content="#f4f0e8"><link rel="canonical" href="https://heckletbot.github.io/posts/vllm-framework-learning-kv-cache-01-overview/"><link rel="icon" href="/favicon.svg" type="image/svg+xml"><meta property="og:type" content="article"><meta property="og:title" content="一次请求里，cache 经过哪几步 · Pinocchio"><meta property="og:description" content="代码版本：vLLM e80b6c6。"><meta property="og:url" content="https://heckletbot.github.io/posts/vllm-framework-learning-kv-cache-01-overview/"><meta property="og:site_name" content="Pinocchio"><meta property="og:locale" content="zh_CN"><script>
+      (function () {
+        var stored = localStorage.getItem('theme');
+        var theme = stored === 'light' || stored === 'dark'
+          ? stored
+          : (window.matchMedia('(prefers-color-scheme: dark)').matches ? 'dark' : 'light');
+        document.documentElement.dataset.theme = theme;
+        var meta = document.querySelector('meta[name="theme-color"]');
+        if (meta) meta.setAttribute('content', theme === 'dark' ? '#141210' : '#f4f0e8');
+      })();
+    </script><link rel="stylesheet" href="/_astro/about.D8P7ObAV.css"></head> <body> <a class="skip" href="#content">跳到正文</a> <div class="shell"> <header class="site-header"> <a class="brand" href="/"> <span class="brand-mark">P</span> <span class="brand-name">Pinocchio</span> </a> <nav class="nav" aria-label="站内"> <a href="/">文章</a><a href="/archive/">归档</a> <button id="theme-toggle" class="theme-toggle" type="button" aria-label="切换浅色或深色外观" aria-pressed="false"> <svg class="icon-moon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" aria-hidden="true"> <path d="M21 14.5A8.5 8.5 0 1 1 9.5 3 7 7 0 0 0 21 14.5z" stroke-linejoin="round"></path> </svg> <svg class="icon-sun" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" aria-hidden="true"> <circle cx="12" cy="12" r="4"></circle> <path d="M12 3v1.5M12 19.5V21M4.9 4.9l1.1 1.1M18 18l1.1 1.1M3 12h1.5M19.5 12H21M4.9 19.1 6 18M18 6l1.1-1.1" stroke-linecap="round"></path> </svg> </button> </nav> </header> <main id="content">  <article> <header class="post-header"> <p class="post-kicker"> <time datetime="2026-12-23">2026年12月23日</time>  ·   <a href="/tags/vLLM/">vLLM</a>  </p> <h1 class="post-title">一次请求里，cache 经过哪几步</h1> </header>  <div class="prose"> <p>代码版本：<a href="https://github.com/vllm-project/vllm/commit/e80b6c642f21fd5b24439825592f5b9ced36add8">vLLM <code>e80b6c6</code></a>。</p>
+<p><code>KVCacheManager</code> 提供块的分配、释放和查询。APC 用查询结果跳过已经算过的前缀。KV event 把缓存状态变化发出去。KV connector 把 KV 搬出本机 block pool。</p>
+<pre class="astro-code astro-code-themes github-light github-dark-dimmed" style="background-color:#fff;--shiki-dark-bg:#22272e;color:#24292e;--shiki-dark:#adbac7; overflow-x: auto;" tabindex="0" data-language="text"><code><span class="line"><span>请求到达</span></span>
+<span class="line"><span>  request.block_hashes = hash(父块 hash, 本块 token, extra_keys)</span></span>
+<span class="line"><span>        │</span></span>
+<span class="line"><span>        ▼</span></span>
+<span class="line"><span>scheduler 调 KVCacheManager.get_computed_blocks</span></span>
+<span class="line"><span>  └─ coordinator.find_longest_cache_hit</span></span>
+<span class="line"><span>        │ 命中长度、各 group 的块返回 scheduler</span></span>
+<span class="line"><span>        ▼</span></span>
+<span class="line"><span>若配了 KV connector</span></span>
+<span class="line"><span>  └─ get_num_new_matched_tokens：本地命中之外，外部还能补多少 token</span></span>
+<span class="line"><span>        │</span></span>
+<span class="line"><span>        ▼</span></span>
+<span class="line"><span>allocate_slots</span></span>
+<span class="line"><span>  ├─ 本地已有 KV：touch，ref_cnt += 1</span></span>
+<span class="line"><span>  ├─ 外部 KV：popleft 空槽，connector 随后写入</span></span>
+<span class="line"><span>  └─ 本步要算的 token + lookahead：popleft 空槽</span></span>
+<span class="line"><span>        │</span></span>
+<span class="line"><span>        ▼</span></span>
+<span class="line"><span>Worker forward，把新 K/V 写入 kv_cache[block_id]</span></span>
+<span class="line"><span>        │</span></span>
+<span class="line"><span>        ▼</span></span>
+<span class="line"><span>step 结束，Scheduler.update_from_output</span></span>
+<span class="line"><span>  ├─ cache_blocks：写满的块登记进 cached_block_hash_to_block</span></span>
+<span class="line"><span>  ├─ take_events：BlockStored 等事件</span></span>
+<span class="line"><span>  └─ 请求结束：free，ref_cnt 减到 0 后挂回 free queue</span></span></code></pre>
+<p><code>get_computed_blocks</code> 在 <a href="https://github.com/vllm-project/vllm/blob/e80b6c642f21fd5b24439825592f5b9ced36add8/vllm/v1/core/kv_cache_manager.py#L264-L321"><code>kv_cache_manager.py</code></a>。全部 token 都命中时，仍要重算最后一个 token 才能得到 logits，所以最长命中是 <code>num_tokens - 1</code>。</p>
+<p>分配细节见 <a href="/posts/vllm-framework-learning-kv-cache-02-block-lifecycle/">02</a>。多 group 的命中长度见 <a href="/posts/vllm-framework-learning-kv-cache-04-hybrid-restore/">04</a>。事件见 <a href="/posts/vllm-framework-learning-kv-cache-03-kv-events/">03</a>。Connector 见 <a href="/posts/vllm-framework-learning-kv-cache-06-connector/">06</a>。</p> </div> </article>  </main> <footer class="site-footer">© 2026 caocheng</footer> </div> <script>
+      (function () {
+        var button = document.getElementById('theme-toggle');
+        if (!button) return;
+        var colors = { light: '#f4f0e8', dark: '#141210' };
+        var sync = function (theme) {
+          document.documentElement.dataset.theme = theme;
+          localStorage.setItem('theme', theme);
+          button.setAttribute('aria-pressed', theme === 'dark' ? 'true' : 'false');
+          var meta = document.querySelector('meta[name="theme-color"]');
+          if (meta) meta.setAttribute('content', colors[theme]);
+        };
+        button.addEventListener('click', function () {
+          var next = document.documentElement.dataset.theme === 'dark' ? 'light' : 'dark';
+          sync(next);
+        });
+      })();
+    </script> </body> </html> <script type="module" src="/_astro/_slug_.astro_astro_type_script_index_0_lang.Dj5ilyM3.js"></script>

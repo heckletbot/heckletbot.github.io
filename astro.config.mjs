@@ -1,5 +1,30 @@
 import { defineConfig } from 'astro/config';
 import sitemap from '@astrojs/sitemap';
+import remarkMath from 'remark-math';
+import rehypeKatex from 'rehype-katex';
+
+function remarkMermaid() {
+  return (tree) => {
+    const walk = (node) => {
+      if (!node?.children) return;
+      for (const child of node.children) {
+        if (child.type === 'code' && child.lang === 'mermaid') {
+          const escaped = child.value
+            .replaceAll('&', '&amp;')
+            .replaceAll('<', '&lt;')
+            .replaceAll('>', '&gt;');
+          child.type = 'html';
+          child.value = `<pre class="mermaid">${escaped}</pre>`;
+          delete child.lang;
+          delete child.meta;
+        } else {
+          walk(child);
+        }
+      }
+    };
+    walk(tree);
+  };
+}
 
 export default defineConfig({
   site: 'https://heckletbot.github.io',
@@ -11,6 +36,8 @@ export default defineConfig({
     }),
   ],
   markdown: {
+    remarkPlugins: [[remarkMath, { singleDollarTextMath: true }], remarkMermaid],
+    rehypePlugins: [rehypeKatex],
     shikiConfig: {
       themes: {
         light: 'github-light',

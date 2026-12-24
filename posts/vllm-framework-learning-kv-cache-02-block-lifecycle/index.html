@@ -1,0 +1,90 @@
+<!DOCTYPE html><html lang="zh-CN"> <head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>KvCacheBlock 的分配、释放、查询和淘汰 · Pinocchio</title><meta name="description" content="代码版本：vLLM e80b6c6。"><meta name="author" content="caocheng"><meta name="theme-color" content="#f4f0e8"><link rel="canonical" href="https://heckletbot.github.io/posts/vllm-framework-learning-kv-cache-02-block-lifecycle/"><link rel="icon" href="/favicon.svg" type="image/svg+xml"><meta property="og:type" content="article"><meta property="og:title" content="KvCacheBlock 的分配、释放、查询和淘汰 · Pinocchio"><meta property="og:description" content="代码版本：vLLM e80b6c6。"><meta property="og:url" content="https://heckletbot.github.io/posts/vllm-framework-learning-kv-cache-02-block-lifecycle/"><meta property="og:site_name" content="Pinocchio"><meta property="og:locale" content="zh_CN"><script>
+      (function () {
+        var stored = localStorage.getItem('theme');
+        var theme = stored === 'light' || stored === 'dark'
+          ? stored
+          : (window.matchMedia('(prefers-color-scheme: dark)').matches ? 'dark' : 'light');
+        document.documentElement.dataset.theme = theme;
+        var meta = document.querySelector('meta[name="theme-color"]');
+        if (meta) meta.setAttribute('content', theme === 'dark' ? '#141210' : '#f4f0e8');
+      })();
+    </script><link rel="stylesheet" href="/_astro/about.D8P7ObAV.css"></head> <body> <a class="skip" href="#content">跳到正文</a> <div class="shell"> <header class="site-header"> <a class="brand" href="/"> <span class="brand-mark">P</span> <span class="brand-name">Pinocchio</span> </a> <nav class="nav" aria-label="站内"> <a href="/">文章</a><a href="/archive/">归档</a> <button id="theme-toggle" class="theme-toggle" type="button" aria-label="切换浅色或深色外观" aria-pressed="false"> <svg class="icon-moon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" aria-hidden="true"> <path d="M21 14.5A8.5 8.5 0 1 1 9.5 3 7 7 0 0 0 21 14.5z" stroke-linejoin="round"></path> </svg> <svg class="icon-sun" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" aria-hidden="true"> <circle cx="12" cy="12" r="4"></circle> <path d="M12 3v1.5M12 19.5V21M4.9 4.9l1.1 1.1M18 18l1.1 1.1M3 12h1.5M19.5 12H21M4.9 19.1 6 18M18 6l1.1-1.1" stroke-linecap="round"></path> </svg> </button> </nav> </header> <main id="content">  <article> <header class="post-header"> <p class="post-kicker"> <time datetime="2026-12-23">2026年12月23日</time>  ·   <a href="/tags/vLLM/">vLLM</a>  </p> <h1 class="post-title">KvCacheBlock 的分配、释放、查询和淘汰</h1> </header> <nav class="toc" aria-label="目录"> <p>目录</p> <ol> <li> <a href="#一次分配">一次分配</a> </li><li> <a href="#touchget_new_blocksfree_blocks">touch、get_new_blocks、free_blocks</a> </li><li> <a href="#写满之后才登记">写满之后才登记</a> </li> </ol> </nav> <div class="prose"> <p>代码版本：<a href="https://github.com/vllm-project/vllm/commit/e80b6c642f21fd5b24439825592f5b9ced36add8">vLLM <code>e80b6c6</code></a>。</p>
+<p>请求到达后，先算本请求的 block hash，存进 <code>request.block_hashes</code>。Scheduler 用 <code>get_computed_blocks()</code> 让 <code>KVCacheManager</code> 调用 <code>find_longest_cache_hit()</code> 查命中。命中信息回到 Scheduler 后，再调用 <code>allocate_slots()</code>。</p>
+<p>块 hash 由 <a href="https://github.com/vllm-project/vllm/blob/e80b6c642f21fd5b24439825592f5b9ced36add8/vllm/v1/core/kv_cache_utils.py#L707-L737"><code>hash_block_tokens</code></a> 计算：父块 hash、本块 token、<code>extra_keys</code> 一起哈希。<code>extra_keys</code> 里可以有 LoRA、多模态特征、<code>cache_salt</code>。</p>
+<h2 id="一次分配">一次分配</h2>
+<p><a href="https://github.com/vllm-project/vllm/blob/e80b6c642f21fd5b24439825592f5b9ced36add8/vllm/v1/core/kv_cache_manager.py#L371-L617"><code>allocate_slots</code></a> 先让 coordinator 接上已经算过的块，再为本步要算的 token 和投机 lookahead 分配新块。</p>
+<pre class="astro-code astro-code-themes github-light github-dark-dimmed" style="background-color:#fff;--shiki-dark-bg:#22272e;color:#24292e;--shiki-dark:#adbac7; overflow-x: auto;" tabindex="0" data-language="text"><code><span class="line"><span>请求到达</span></span>
+<span class="line"><span>  request.block_hashes = hash(父块 hash, 本块 token, extra_keys)</span></span>
+<span class="line"><span>        │</span></span>
+<span class="line"><span>        ▼</span></span>
+<span class="line"><span>scheduler.get_computed_blocks</span></span>
+<span class="line"><span>  └─ find_longest_cache_hit：用这些 hash 查 cached_block_hash_to_block</span></span>
+<span class="line"><span>        │ 命中长度、块对象返回 scheduler</span></span>
+<span class="line"><span>        ▼</span></span>
+<span class="line"><span>allocate_slots</span></span>
+<span class="line"><span>  │</span></span>
+<span class="line"><span>  ├─ 本地已有 KV</span></span>
+<span class="line"><span>  │    add_local_computed_blocks</span></span>
+<span class="line"><span>  │    touch()：ref_cnt += 1，若当时在 free queue 里则摘出</span></span>
+<span class="line"><span>  │    原块追加进 req_to_blocks</span></span>
+<span class="line"><span>  │</span></span>
+<span class="line"><span>  ├─ KV 在远端</span></span>
+<span class="line"><span>  │    allocate_external_computed_blocks</span></span>
+<span class="line"><span>  │    popleft 空槽位，ref_cnt = 1，追加进 req_to_blocks</span></span>
+<span class="line"><span>  │    connector 随后把远端 KV 写入这些槽位</span></span>
+<span class="line"><span>  │</span></span>
+<span class="line"><span>  └─ 本步要算的 token + lookahead</span></span>
+<span class="line"><span>       allocate_new_blocks</span></span>
+<span class="line"><span>       popleft 空槽位，ref_cnt = 1，追加进 req_to_blocks</span></span>
+<span class="line"><span>        │</span></span>
+<span class="line"><span>        ▼</span></span>
+<span class="line"><span>同一步 forward 把新 K/V 写入 kv_cache[block_id]</span></span>
+<span class="line"><span>cache_blocks → cache_full_blocks</span></span>
+<span class="line"><span>  新 hash 插入 cached_block_hash_to_block</span></span>
+<span class="line"><span>        │</span></span>
+<span class="line"><span>        ▼</span></span>
+<span class="line"><span>请求结束，free_blocks</span></span>
+<span class="line"><span>  ref_cnt -= 1</span></span>
+<span class="line"><span>  ref_cnt > 0：还有请求共享，不动</span></span>
+<span class="line"><span>  ref_cnt = 0：挂回 free queue 的头或尾</span></span>
+<span class="line"><span>               哈希图里的旧记录保留，所以还能再命中</span></span>
+<span class="line"><span>        │</span></span>
+<span class="line"><span>        ▼</span></span>
+<span class="line"><span>以后某个请求 miss，popleft 取到这块</span></span>
+<span class="line"><span>  先从哈希图删除旧 hash，block.block_hash = None</span></span>
+<span class="line"><span>  再 ref_cnt = 1，交给新请求</span></span>
+<span class="line"><span>  forward 覆盖 kv_cache[block_id]</span></span>
+<span class="line"><span>  写满后用新 hash 重新插入哈希图</span></span></code></pre>
+<p><a href="https://github.com/vllm-project/vllm/blob/e80b6c642f21fd5b24439825592f5b9ced36add8/vllm/v1/core/kv_cache_coordinator.py#L261-L309"><code>allocate_new_computed_blocks</code></a> 分两段：先对每个 group 做 <code>add_local_computed_blocks</code>，再对每个 group 做 <code>allocate_external_computed_blocks</code>。先 <code>touch</code> 本地命中块，后面某个 group 的 <code>get_new_blocks</code> 就不会把另一个 group 还没接上的命中块淘汰掉。</p>
+<p>本地命中在 <a href="https://github.com/vllm-project/vllm/blob/e80b6c642f21fd5b24439825592f5b9ced36add8/vllm/v1/core/single_type_kv_cache_manager.py#L280-L325"><code>add_local_computed_blocks</code></a>：<code>touch</code> 之后把原块追加进 <code>req_to_blocks</code>。滑出窗口的前缀用 null block 占位。</p>
+<p>外部命中在 <a href="https://github.com/vllm-project/vllm/blob/e80b6c642f21fd5b24439825592f5b9ced36add8/vllm/v1/core/single_type_kv_cache_manager.py#L327-L368"><code>allocate_external_computed_blocks</code></a>：<code>get_new_blocks</code> 取出空槽，追加进 <code>req_to_blocks</code>。这些槽里还没有 KV，等 connector 写入。</p>
+<p>本步新算的块在 <a href="https://github.com/vllm-project/vllm/blob/e80b6c642f21fd5b24439825592f5b9ced36add8/vllm/v1/core/single_type_kv_cache_manager.py#L370-L410"><code>allocate_new_blocks</code></a>。</p>
+<h2 id="touchget_new_blocksfree_blocks"><code>touch</code>、<code>get_new_blocks</code>、<code>free_blocks</code></h2>
+<p><a href="https://github.com/vllm-project/vllm/blob/e80b6c642f21fd5b24439825592f5b9ced36add8/vllm/v1/core/block_pool.py#L752-L770"><code>touch</code></a>：<code>ref_cnt += 1</code>。若 <code>ref_cnt</code> 当时是 0，这块还在 free queue 里，先摘出来。</p>
+<p><a href="https://github.com/vllm-project/vllm/blob/e80b6c642f21fd5b24439825592f5b9ced36add8/vllm/v1/core/block_pool.py#L666-L700"><code>get_new_blocks</code></a>：从 free queue 队头 <code>popleft_n</code>。开了 prefix cache 时，若这块还挂着旧 hash，先 <a href="https://github.com/vllm-project/vllm/blob/e80b6c642f21fd5b24439825592f5b9ced36add8/vllm/v1/core/block_pool.py#L729-L750"><code>_maybe_evict_cached_block</code></a>，从 <code>cached_block_hash_to_block</code> 删掉旧记录，并发 <code>BlockRemoved</code>。然后 <code>ref_cnt = 1</code>。</p>
+<p><a href="https://github.com/vllm-project/vllm/blob/e80b6c642f21fd5b24439825592f5b9ced36add8/vllm/v1/core/block_pool.py#L776-L807"><code>free_blocks</code></a>：<code>ref_cnt -= 1</code>。大于 0 就还有请求在用。等于 0 时：</p>
+<ul>
+<li>没有 hash，或没开 caching：挂回 free queue 队头，尽快再被拿走，利于局部性</li>
+<li>有 hash：挂回 free queue 队尾，哈希图里的键值对留着，之后还能命中</li>
+</ul>
+<p>所以请求结束后，缓存块并没有立刻从哈希图消失。真正删掉旧 hash 的时机，是这块后来被 <code>popleft</code> 拿去给新请求。</p>
+<h2 id="写满之后才登记">写满之后才登记</h2>
+<p><a href="https://github.com/vllm-project/vllm/blob/e80b6c642f21fd5b24439825592f5b9ced36add8/vllm/v1/core/block_pool.py#L226-L344"><code>cache_full_blocks</code></a> 只处理已经写满的块。null block、以及 <code>block_mask</code> 标成不可命中的块会跳过。登记进 <code>cached_block_hash_to_block</code> 之后，若开了 KV event，再往 <code>kv_event_queue</code> 追加一条 <code>BlockStored</code>。见 <a href="/posts/vllm-framework-learning-kv-cache-03-kv-events/">03</a>。</p>
+<p>PD 场景下 <code>allocate_slots(..., delay_cache_blocks=True)</code> 会先返回，等远端 KV 写完再登记。否则 Decode 侧可能把还没写完的槽标成可命中。</p> </div> </article>  </main> <footer class="site-footer">© 2026 caocheng</footer> </div> <script>
+      (function () {
+        var button = document.getElementById('theme-toggle');
+        if (!button) return;
+        var colors = { light: '#f4f0e8', dark: '#141210' };
+        var sync = function (theme) {
+          document.documentElement.dataset.theme = theme;
+          localStorage.setItem('theme', theme);
+          button.setAttribute('aria-pressed', theme === 'dark' ? 'true' : 'false');
+          var meta = document.querySelector('meta[name="theme-color"]');
+          if (meta) meta.setAttribute('content', colors[theme]);
+        };
+        button.addEventListener('click', function () {
+          var next = document.documentElement.dataset.theme === 'dark' ? 'light' : 'dark';
+          sync(next);
+        });
+      })();
+    </script> </body> </html> <script type="module" src="/_astro/_slug_.astro_astro_type_script_index_0_lang.Dj5ilyM3.js"></script>

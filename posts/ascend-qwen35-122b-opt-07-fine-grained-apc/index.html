@@ -1,0 +1,71 @@
+<!DOCTYPE html><html lang="zh-CN"> <head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>细粒度 APC（混合架构页对齐） · Pinocchio</title><meta name="description" content="APC 能命中的最小前缀长度 ≈ blocksize。Hybrid 架构里这件事被物理页对齐锁死："><meta name="author" content="caocheng"><meta name="theme-color" content="#f4f0e8"><link rel="canonical" href="https://heckletbot.github.io/posts/ascend-qwen35-122b-opt-07-fine-grained-apc/"><link rel="icon" href="/favicon.svg" type="image/svg+xml"><meta property="og:type" content="article"><meta property="og:title" content="细粒度 APC（混合架构页对齐） · Pinocchio"><meta property="og:description" content="APC 能命中的最小前缀长度 ≈ blocksize。Hybrid 架构里这件事被物理页对齐锁死："><meta property="og:url" content="https://heckletbot.github.io/posts/ascend-qwen35-122b-opt-07-fine-grained-apc/"><meta property="og:site_name" content="Pinocchio"><meta property="og:locale" content="zh_CN"><script>
+      (function () {
+        var stored = localStorage.getItem('theme');
+        var theme = stored === 'light' || stored === 'dark'
+          ? stored
+          : (window.matchMedia('(prefers-color-scheme: dark)').matches ? 'dark' : 'light');
+        document.documentElement.dataset.theme = theme;
+        var meta = document.querySelector('meta[name="theme-color"]');
+        if (meta) meta.setAttribute('content', theme === 'dark' ? '#141210' : '#f4f0e8');
+      })();
+    </script><link rel="stylesheet" href="/_astro/about.D8P7ObAV.css"></head> <body> <a class="skip" href="#content">跳到正文</a> <div class="shell"> <header class="site-header"> <a class="brand" href="/"> <span class="brand-mark">P</span> <span class="brand-name">Pinocchio</span> </a> <nav class="nav" aria-label="站内"> <a href="/">文章</a><a href="/archive/">归档</a> <button id="theme-toggle" class="theme-toggle" type="button" aria-label="切换浅色或深色外观" aria-pressed="false"> <svg class="icon-moon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" aria-hidden="true"> <path d="M21 14.5A8.5 8.5 0 1 1 9.5 3 7 7 0 0 0 21 14.5z" stroke-linejoin="round"></path> </svg> <svg class="icon-sun" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" aria-hidden="true"> <circle cx="12" cy="12" r="4"></circle> <path d="M12 3v1.5M12 19.5V21M4.9 4.9l1.1 1.1M18 18l1.1 1.1M3 12h1.5M19.5 12H21M4.9 19.1 6 18M18 6l1.1-1.1" stroke-linecap="round"></path> </svg> </button> </nav> </header> <main id="content">  <article> <header class="post-header"> <p class="post-kicker"> <time datetime="2026-08-26">2026年08月26日</time>  ·   <a href="/tags/昇腾/">昇腾</a> 、 <a href="/tags/推理/">推理</a>  </p> <h1 class="post-title">细粒度 APC（混合架构页对齐）</h1> </header> <nav class="toc" aria-label="目录"> <p>目录</p> <ol> <li> <a href="#问题怎么识别">问题怎么识别</a> </li><li> <a href="#具体怎么改实现">具体怎么改实现</a> </li><li> <a href="#学习要点">学习要点</a> </li> </ol> </nav> <div class="prose"> <ul>
+<li>链路：Prefill 前缀缓存（Automatic Prefix Caching）</li>
+<li>收益：TTFT ↓ 10ms+（TP4，前缀命中 1k）</li>
+<li>开关：<code>VLLM_ASCEND_KV_CACHE_PAD_FACTOR</code>，默认 1；N=2 时 block 减半、粒度加倍</li>
+<li>代价：PAD_FACTOR=2 时 KV 显存大约浪费一半</li>
+<li>通用：所有 Hybrid（Attention + Mamba/GDN）模型</li>
+</ul>
+<h2 id="问题怎么识别">问题怎么识别</h2>
+<p>APC 能命中的最小前缀长度 ≈ <code>block_size</code>。Hybrid 架构里这件事被物理页对齐锁死：</p>
+<ul>
+<li>Full Attention：KV 按 token 分页</li>
+<li>GDN/Mamba：SSM 状态（conv state + recurrent state）也按页</li>
+<li><strong>两类 block 必须落在相同物理页大小上</strong></li>
+</ul>
+<p>公式：</p>
+<pre class="astro-code astro-code-themes github-light github-dark-dimmed" style="background-color:#fff;--shiki-dark-bg:#22272e;color:#24292e;--shiki-dark:#adbac7; overflow-x: auto;" tabindex="0" data-language="text"><code><span class="line"><span>attn_single_token_k_page_size × attn_block_size == ssm_block_page_size</span></span>
+<span class="line"><span></span></span>
+<span class="line"><span>block_size = cdiv(ssm_block_page_size,</span></span>
+<span class="line"><span>                  kernel_block_size × attn_single_token_k_page_size)</span></span></code></pre>
+<p><code>attn_single_token_k_page_size</code> 由模型参数决定，不能改。</p>
+<p>部署从 <strong>TP8 改到 TP4</strong> 之后：</p>
+<ul>
+<li>单卡上的 SSM/KV 布局变了</li>
+<li>Qwen3.5 TP=4 算出 <code>block_size = 2048</code></li>
+<li>前缀必须攒到 2048 token 才可能命中 → APC 形同虚设</li>
+<li>原 TP8 上还能用的 APC，在 TP4 上直接不适配</li>
+</ul>
+<p>这是第二阶段「客户要更高 QPS → 改 TP」连带打出来的，不是一开始就设计细粒度 APC。</p>
+<h2 id="具体怎么改实现">具体怎么改实现</h2>
+<p>不能改 SSM 页，也不能改模型算出来的单 token K 页真实大小。做法是 <strong>人为把 attn 侧单 token 页算大</strong>：padding <code>attn_single_token_k_page_size</code>，同样物理页下 <code>attn_block_size</code> 按比例变小。</p>
+<pre class="astro-code astro-code-themes github-light github-dark-dimmed" style="background-color:#fff;--shiki-dark-bg:#22272e;color:#24292e;--shiki-dark:#adbac7; overflow-x: auto;" tabindex="0" data-language="text"><code><span class="line"><span>原始:</span></span>
+<span class="line"><span>  block_size = cdiv(ssm_page, kernel_block × attn_single_token_k_page_size)</span></span>
+<span class="line"><span></span></span>
+<span class="line"><span>引入 pad_factor = N:</span></span>
+<span class="line"><span>  attn_single_token_k_page_size' = attn_single_token_k_page_size × N</span></span>
+<span class="line"><span>  block_size' = block_size / N</span></span></code></pre>
+<p>N=2 → block 2048→1024，前缀共享最小 token 数减半，命中率上去。实现上就是多分配「空洞」KV 页：以显存换粒度。</p>
+<p>环境变量 <code>VLLM_ASCEND_KV_CACHE_PAD_FACTOR</code> 注入这个 N，默认 1（行为与改前一致）。</p>
+<h2 id="学习要点">学习要点</h2>
+<ul>
+<li>识别链路：SLO/QPS 压力 → TP8→TP4 → 代入页对齐公式 → <code>block_size=2048</code> → APC 命中崩。</li>
+<li>实现不改注意力算法，只改 <strong>页大小记账</strong>：把 attn 单 token 页乘 N，逼 block 变细。</li>
+<li>必须同时保证 Attention block 与 Mamba block 仍对齐到同一物理页，否则 Hybrid 无法 APC。</li>
+</ul> </div> </article>  </main> <footer class="site-footer">© 2026 caocheng</footer> </div> <script>
+      (function () {
+        var button = document.getElementById('theme-toggle');
+        if (!button) return;
+        var colors = { light: '#f4f0e8', dark: '#141210' };
+        var sync = function (theme) {
+          document.documentElement.dataset.theme = theme;
+          localStorage.setItem('theme', theme);
+          button.setAttribute('aria-pressed', theme === 'dark' ? 'true' : 'false');
+          var meta = document.querySelector('meta[name="theme-color"]');
+          if (meta) meta.setAttribute('content', colors[theme]);
+        };
+        button.addEventListener('click', function () {
+          var next = document.documentElement.dataset.theme === 'dark' ? 'light' : 'dark';
+          sync(next);
+        });
+      })();
+    </script> </body> </html> <script type="module" src="/_astro/_slug_.astro_astro_type_script_index_0_lang.Dj5ilyM3.js"></script>

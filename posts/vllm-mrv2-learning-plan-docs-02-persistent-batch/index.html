@@ -1,0 +1,262 @@
+<!DOCTYPE html><html lang="zh-CN"> <head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>Persistent batch 和 input preparation · Pinocchio</title><meta name="description" content="代码版本：vLLM e80b6c6。"><meta name="author" content="caocheng"><meta name="theme-color" content="#f4f0e8"><link rel="canonical" href="https://heckletbot.github.io/posts/vllm-mrv2-learning-plan-docs-02-persistent-batch/"><link rel="icon" href="/favicon.svg" type="image/svg+xml"><meta property="og:type" content="article"><meta property="og:title" content="Persistent batch 和 input preparation · Pinocchio"><meta property="og:description" content="代码版本：vLLM e80b6c6。"><meta property="og:url" content="https://heckletbot.github.io/posts/vllm-mrv2-learning-plan-docs-02-persistent-batch/"><meta property="og:site_name" content="Pinocchio"><meta property="og:locale" content="zh_CN"><script>
+      (function () {
+        var stored = localStorage.getItem('theme');
+        var theme = stored === 'light' || stored === 'dark'
+          ? stored
+          : (window.matchMedia('(prefers-color-scheme: dark)').matches ? 'dark' : 'light');
+        document.documentElement.dataset.theme = theme;
+        var meta = document.querySelector('meta[name="theme-color"]');
+        if (meta) meta.setAttribute('content', theme === 'dark' ? '#141210' : '#f4f0e8');
+      })();
+    </script><link rel="stylesheet" href="/_astro/about.D8P7ObAV.css"></head> <body> <a class="skip" href="#content">跳到正文</a> <div class="shell"> <header class="site-header"> <a class="brand" href="/"> <span class="brand-mark">P</span> <span class="brand-name">Pinocchio</span> </a> <nav class="nav" aria-label="站内"> <a href="/">文章</a><a href="/archive/">归档</a> <button id="theme-toggle" class="theme-toggle" type="button" aria-label="切换浅色或深色外观" aria-pressed="false"> <svg class="icon-moon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" aria-hidden="true"> <path d="M21 14.5A8.5 8.5 0 1 1 9.5 3 7 7 0 0 0 21 14.5z" stroke-linejoin="round"></path> </svg> <svg class="icon-sun" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" aria-hidden="true"> <circle cx="12" cy="12" r="4"></circle> <path d="M12 3v1.5M12 19.5V21M4.9 4.9l1.1 1.1M18 18l1.1 1.1M3 12h1.5M19.5 12H21M4.9 19.1 6 18M18 6l1.1-1.1" stroke-linecap="round"></path> </svg> </button> </nav> </header> <main id="content">  <article> <header class="post-header"> <p class="post-kicker"> <time datetime="2026-10-18">2026年10月18日</time>  ·   <a href="/tags/vLLM/">vLLM</a>  </p> <h1 class="post-title">Persistent batch 和 input preparation</h1> </header> <nav class="toc" aria-label="目录"> <p>目录</p> <ol> <li> <a href="#为什么-v1-要-condense">为什么 V1 要 condense</a> </li><li> <a href="#四个请求走一遍">四个请求走一遍</a> </li><li class="toc-sub"> <a href="#v1挖洞再把行搬紧">V1：挖洞，再把行搬紧</a> </li><li class="toc-sub"> <a href="#v2slot-不动idx_mapping-指出这一-step-读哪一行">V2：slot 不动，idx_mapping 指出这一 step 读哪一行</a> </li><li> <a href="#attention-的信息怎么写到-gpu">Attention 的信息怎么写到 GPU</a> </li><li> <a href="#长度信息">长度信息</a> </li><li> <a href="#这一-step-的-input_ids-从哪来">这一 step 的 input_ids 从哪来</a> </li><li class="toc-sub"> <a href="#v1cpu-拼-token异步时再在-gpu-上回填">V1：CPU 拼 token，异步时再在 GPU 上回填</a> </li><li class="toc-sub"> <a href="#v2idx_mapping-查出-slotkernel-填-token">V2：idx_mapping 查出 slot，kernel 填 token</a> </li> </ol> </nav> <div class="prose"> <p>代码版本：<a href="https://github.com/vllm-project/vllm/commit/e80b6c642f21fd5b24439825592f5b9ced36add8">vLLM <code>e80b6c6</code></a>。</p>
+<p>Persistent batch 用于跨 step 保存和复用请求状态，减少重复构建输入的开销。</p>
+<p>V1 直接将这些持久化 tensor 用作当前 step 的模型输入，因此它们的行必须保持紧凑，并与本轮 batch 的请求顺序一致；请求加入、退出或顺序变化时，往往需要搬动和重排数据。</p>
+<p>V2 将状态存储与输入组织分开：每个活跃请求在 <code>RequestState</code> 中占用固定槽位，每一步再通过 <code>idx_mapping</code>，按本轮 batch 的顺序提取所需数据，组装成 <code>InputBatch</code>。这样，batch 顺序可以变化，请求状态的存储位置无需跟着调整。</p>
+<h2 id="为什么-v1-要-condense">为什么 V1 要 <code>condense</code></h2>
+<p>Attention 读的就是 persistent batch 里 block table 的前 <code>num_reqs</code> 行。中间一个 request 结束，这一行空了，后面的 request 还停在原下标，和 model input 对不上。所以要把后面的 row 往前挪。</p>
+<p><a href="https://github.com/vllm-project/vllm/blob/e80b6c642f21fd5b24439825592f5b9ced36add8/vllm/v1/worker/gpu_input_batch.py#L523-L532"><code>remove_request</code></a> 的 docstring 要求调用后必须再调 <code>condense()</code>。<a href="https://github.com/vllm-project/vllm/blob/e80b6c642f21fd5b24439825592f5b9ced36add8/vllm/v1/worker/gpu_input_batch.py#L698-L730"><code>condense</code></a> 做的事：从高位找非空 request，填进低位的空槽。跟着搬的有：</p>
+<ul>
+<li><a href="https://github.com/vllm-project/vllm/blob/e80b6c642f21fd5b24439825592f5b9ced36add8/vllm/v1/worker/gpu_input_batch.py#L580-L587"><code>swap_states</code></a>：交换两个下标上的 token 前缀</li>
+<li>同一次 <code>condense</code> 里把 <code>generators[旧下标]</code> 改挂到新下标（<a href="https://github.com/vllm-project/vllm/blob/e80b6c642f21fd5b24439825592f5b9ced36add8/vllm/v1/worker/gpu_input_batch.py#L809-L811">第 809–811 行</a>）</li>
+<li><a href="https://github.com/vllm-project/vllm/blob/e80b6c642f21fd5b24439825592f5b9ced36add8/vllm/v1/worker/block_table.py#L137-L146"><code>BlockTable.move_row</code></a>：在 numpy 上把一行 block id 拷到目标 row，源 row 清零</li>
+</ul>
+<p>Row 会被别的 request 盖掉，所以 V1 另存一份 <a href="https://github.com/vllm-project/vllm/blob/e80b6c642f21fd5b24439825592f5b9ced36add8/vllm/v1/worker/gpu_input_batch.py#L35-L74"><code>CachedRequestState</code></a>。</p>
+<h2 id="四个请求走一遍">四个请求走一遍</h2>
+<p><code>max_num_reqs = 4</code>。A、B、C、D 都在 batch 里，这一 step B 结束，还要跑 A、C、D。三步都是同样长度的 decode，没有 draft token。</p>
+<p>V1 的 <code>add_request</code> 从低位空槽往上填，所以开始时行号就是加入顺序。V2 的 <code>free_indices</code> 初始是 <code>[0, 1, 2, 3]</code>，<code>pop()</code> 从尾部拿，所以 A 拿到 slot 3，B 拿到 2，C 拿到 1，D 拿到 0。</p>
+<table>
+<thead>
+<tr>
+<th>请求</th>
+<th>V1 开始</th>
+<th>V1 <code>condense</code> 之后</th>
+<th>V2 slot</th>
+<th>V2 这一 step gather</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>A</td>
+<td>行 0</td>
+<td>行 0</td>
+<td>slot 3</td>
+<td>batch 0 ← slot 3</td>
+</tr>
+<tr>
+<td>B</td>
+<td>行 1</td>
+<td>删除</td>
+<td>slot 2 还回 <code>free_indices</code></td>
+<td>不在这一 step</td>
+</tr>
+<tr>
+<td>C</td>
+<td>行 2</td>
+<td>行 2</td>
+<td>slot 1</td>
+<td>batch 1 ← slot 1</td>
+</tr>
+<tr>
+<td>D</td>
+<td>行 3</td>
+<td>行 1</td>
+<td>slot 0</td>
+<td>batch 2 ← slot 0</td>
+</tr>
+</tbody>
+</table>
+<p>V1 这一 step 读到的三行是 A、D、C。D 从行 3 搬到行 1，token、temperature、<code>Generator</code>、block table 跟着行号走。V2 的 slot 不动，batch 顺序只写在 <code>idx_mapping = [3, 1, 0]</code> 里。</p>
+<pre class="mermaid">flowchart TD
+  sched["scheduler: B finished, 这一 step 跑 A C D"]
+  sched --> v1r["V1 remove_request"]
+  sched --> v2r["V2 remove_request"]
+  v1r --> hole["行 1 = None"]
+  hole --> cond["condense: D 从行 3 搬到行 1"]
+  cond --> mv["move_row, Generator 改下标"]
+  mv --> prep["index_select token_ids_cpu 的前 3 行"]
+  prep --> gpu["copy_to_gpu, attention 读 gpu 前 3 行"]
+  v2r --> free["free_indices.append, A C D 的 slot 不动"]
+  free --> sort["sort_batch_req_ids 得到 A, C, D"]
+  sort --> idx["idx_mapping = 3, 1, 0"]
+  idx --> ker["kernel: slot = idx_mapping 的 batch 行"]</pre>
+<h3 id="v1挖洞再把行搬紧">V1：挖洞，再把行搬紧</h3>
+<p><a href="https://github.com/vllm-project/vllm/blob/e80b6c642f21fd5b24439825592f5b9ced36add8/vllm/v1/worker/gpu_input_batch.py#L523-L541"><code>remove_request</code></a> 只把这一行标空：</p>
+<pre class="astro-code astro-code-themes github-light github-dark-dimmed" style="background-color:#fff;--shiki-dark-bg:#22272e;color:#24292e;--shiki-dark:#adbac7; overflow-x: auto;" tabindex="0" data-language="python"><code><span class="line"><span style="color:#D73A49;--shiki-dark:#F47067">def</span><span style="color:#6F42C1;--shiki-dark:#DCBDFB"> remove_request</span><span style="color:#24292E;--shiki-dark:#ADBAC7">(self, req_id: </span><span style="color:#005CC5;--shiki-dark:#6CB6FF">str</span><span style="color:#24292E;--shiki-dark:#ADBAC7">) -> </span><span style="color:#005CC5;--shiki-dark:#6CB6FF">int</span><span style="color:#D73A49;--shiki-dark:#F47067"> |</span><span style="color:#005CC5;--shiki-dark:#6CB6FF"> None</span><span style="color:#24292E;--shiki-dark:#ADBAC7">:</span></span>
+<span class="line"><span style="color:#032F62;--shiki-dark:#96D0FF">    """This method must always be followed by a call to condense()."""</span></span>
+<span class="line"><span style="color:#24292E;--shiki-dark:#ADBAC7">    req_index </span><span style="color:#D73A49;--shiki-dark:#F47067">=</span><span style="color:#005CC5;--shiki-dark:#6CB6FF"> self</span><span style="color:#24292E;--shiki-dark:#ADBAC7">.req_id_to_index.pop(req_id, </span><span style="color:#005CC5;--shiki-dark:#6CB6FF">None</span><span style="color:#24292E;--shiki-dark:#ADBAC7">)</span></span>
+<span class="line"><span style="color:#D73A49;--shiki-dark:#F47067">    if</span><span style="color:#24292E;--shiki-dark:#ADBAC7"> req_index </span><span style="color:#D73A49;--shiki-dark:#F47067">is</span><span style="color:#005CC5;--shiki-dark:#6CB6FF"> None</span><span style="color:#24292E;--shiki-dark:#ADBAC7">:</span></span>
+<span class="line"><span style="color:#D73A49;--shiki-dark:#F47067">        return</span><span style="color:#005CC5;--shiki-dark:#6CB6FF"> None</span></span>
+<span class="line"><span style="color:#005CC5;--shiki-dark:#6CB6FF">    self</span><span style="color:#24292E;--shiki-dark:#ADBAC7">.batch_update_builder.removed_append(req_index)</span></span>
+<span class="line"><span style="color:#005CC5;--shiki-dark:#6CB6FF">    self</span><span style="color:#24292E;--shiki-dark:#ADBAC7">._req_ids[req_index] </span><span style="color:#D73A49;--shiki-dark:#F47067">=</span><span style="color:#005CC5;--shiki-dark:#6CB6FF"> None</span></span>
+<span class="line"><span style="color:#005CC5;--shiki-dark:#6CB6FF">    self</span><span style="color:#24292E;--shiki-dark:#ADBAC7">.block_table.clear_row(req_index)</span></span></code></pre>
+<p><a href="https://github.com/vllm-project/vllm/blob/e80b6c642f21fd5b24439825592f5b9ced36add8/vllm/v1/worker/gpu_model_runner.py#L1191-L1487"><code>_update_states</code></a> 对 finished 和这一 step 没排上的请求都调它，新请求先填低位空槽，最后 <code>self.input_batch.condense()</code>。</p>
+<p>这个例子里 <code>num_reqs</code> 还剩 3，空槽是行 1，<code>last_req_index</code> 算出来是 3。<a href="https://github.com/vllm-project/vllm/blob/e80b6c642f21fd5b24439825592f5b9ced36add8/vllm/v1/worker/gpu_input_batch.py#L722-L811"><code>condense</code></a> 把 D 搬下去：</p>
+<pre class="astro-code astro-code-themes github-light github-dark-dimmed" style="background-color:#fff;--shiki-dark-bg:#22272e;color:#24292e;--shiki-dark:#adbac7; overflow-x: auto;" tabindex="0" data-language="python"><code><span class="line"><span style="color:#24292E;--shiki-dark:#ADBAC7">last_req_index </span><span style="color:#D73A49;--shiki-dark:#F47067">=</span><span style="color:#24292E;--shiki-dark:#ADBAC7"> num_reqs </span><span style="color:#D73A49;--shiki-dark:#F47067">+</span><span style="color:#005CC5;--shiki-dark:#6CB6FF"> len</span><span style="color:#24292E;--shiki-dark:#ADBAC7">(empty_req_indices) </span><span style="color:#D73A49;--shiki-dark:#F47067">-</span><span style="color:#005CC5;--shiki-dark:#6CB6FF"> 1</span></span>
+<span class="line"><span style="color:#24292E;--shiki-dark:#ADBAC7">empty_index </span><span style="color:#D73A49;--shiki-dark:#F47067">=</span><span style="color:#005CC5;--shiki-dark:#6CB6FF"> self</span><span style="color:#24292E;--shiki-dark:#ADBAC7">.batch_update_builder.peek_removed()</span></span>
+<span class="line"><span style="color:#24292E;--shiki-dark:#ADBAC7">req_id </span><span style="color:#D73A49;--shiki-dark:#F47067">=</span><span style="color:#005CC5;--shiki-dark:#6CB6FF"> self</span><span style="color:#24292E;--shiki-dark:#ADBAC7">._req_ids[last_req_index]</span></span>
+<span class="line"><span style="color:#005CC5;--shiki-dark:#6CB6FF">self</span><span style="color:#24292E;--shiki-dark:#ADBAC7">._req_ids[empty_index] </span><span style="color:#D73A49;--shiki-dark:#F47067">=</span><span style="color:#24292E;--shiki-dark:#ADBAC7"> req_id</span></span>
+<span class="line"><span style="color:#005CC5;--shiki-dark:#6CB6FF">self</span><span style="color:#24292E;--shiki-dark:#ADBAC7">._req_ids[last_req_index] </span><span style="color:#D73A49;--shiki-dark:#F47067">=</span><span style="color:#005CC5;--shiki-dark:#6CB6FF"> None</span></span>
+<span class="line"><span style="color:#005CC5;--shiki-dark:#6CB6FF">self</span><span style="color:#24292E;--shiki-dark:#ADBAC7">.req_id_to_index[req_id] </span><span style="color:#D73A49;--shiki-dark:#F47067">=</span><span style="color:#24292E;--shiki-dark:#ADBAC7"> empty_index</span></span>
+<span class="line"><span style="color:#005CC5;--shiki-dark:#6CB6FF">self</span><span style="color:#24292E;--shiki-dark:#ADBAC7">.token_ids_cpu[empty_index, :num_tokens] </span><span style="color:#D73A49;--shiki-dark:#F47067">=</span><span style="color:#005CC5;--shiki-dark:#6CB6FF"> self</span><span style="color:#24292E;--shiki-dark:#ADBAC7">.token_ids_cpu[</span></span>
+<span class="line"><span style="color:#24292E;--shiki-dark:#ADBAC7">    last_req_index, :num_tokens</span></span>
+<span class="line"><span style="color:#24292E;--shiki-dark:#ADBAC7">]</span></span>
+<span class="line"><span style="color:#005CC5;--shiki-dark:#6CB6FF">self</span><span style="color:#24292E;--shiki-dark:#ADBAC7">.block_table.move_row(last_req_index, empty_index)</span></span>
+<span class="line"><span style="color:#24292E;--shiki-dark:#ADBAC7">generator </span><span style="color:#D73A49;--shiki-dark:#F47067">=</span><span style="color:#005CC5;--shiki-dark:#6CB6FF"> self</span><span style="color:#24292E;--shiki-dark:#ADBAC7">.generators.pop(last_req_index, </span><span style="color:#005CC5;--shiki-dark:#6CB6FF">None</span><span style="color:#24292E;--shiki-dark:#ADBAC7">)</span></span>
+<span class="line"><span style="color:#D73A49;--shiki-dark:#F47067">if</span><span style="color:#24292E;--shiki-dark:#ADBAC7"> generator </span><span style="color:#D73A49;--shiki-dark:#F47067">is</span><span style="color:#D73A49;--shiki-dark:#F47067"> not</span><span style="color:#005CC5;--shiki-dark:#6CB6FF"> None</span><span style="color:#24292E;--shiki-dark:#ADBAC7">:</span></span>
+<span class="line"><span style="color:#005CC5;--shiki-dark:#6CB6FF">    self</span><span style="color:#24292E;--shiki-dark:#ADBAC7">.generators[empty_index] </span><span style="color:#D73A49;--shiki-dark:#F47067">=</span><span style="color:#24292E;--shiki-dark:#ADBAC7"> generator</span></span></code></pre>
+<p><a href="https://github.com/vllm-project/vllm/blob/e80b6c642f21fd5b24439825592f5b9ced36add8/vllm/v1/worker/block_table.py#L137-L146"><code>move_row</code></a> 在 numpy 上把一整行 block id 拷到目标行，源行清零。</p>
+<p>搬完后，<a href="https://github.com/vllm-project/vllm/blob/e80b6c642f21fd5b24439825592f5b9ced36add8/vllm/v1/worker/gpu_model_runner.py#L1930-L1975"><code>_prepare_inputs</code></a> 用行号 <code>0 .. num_reqs-1</code> 当模型输入。<code>req_indices</code> 是把每个请求的行号按这一 step 的 token 数重复，再去 <code>token_ids_cpu</code> 里取：</p>
+<pre class="astro-code astro-code-themes github-light github-dark-dimmed" style="background-color:#fff;--shiki-dark-bg:#22272e;color:#24292e;--shiki-dark:#adbac7; overflow-x: auto;" tabindex="0" data-language="python"><code><span class="line"><span style="color:#24292E;--shiki-dark:#ADBAC7">num_reqs </span><span style="color:#D73A49;--shiki-dark:#F47067">=</span><span style="color:#005CC5;--shiki-dark:#6CB6FF"> self</span><span style="color:#24292E;--shiki-dark:#ADBAC7">.input_batch.num_reqs</span></span>
+<span class="line"><span style="color:#005CC5;--shiki-dark:#6CB6FF">self</span><span style="color:#24292E;--shiki-dark:#ADBAC7">.input_batch.block_table.commit_block_table(num_reqs)</span></span>
+<span class="line"><span style="color:#24292E;--shiki-dark:#ADBAC7">req_indices </span><span style="color:#D73A49;--shiki-dark:#F47067">=</span><span style="color:#24292E;--shiki-dark:#ADBAC7"> np.repeat(</span><span style="color:#005CC5;--shiki-dark:#6CB6FF">self</span><span style="color:#24292E;--shiki-dark:#ADBAC7">.arange_np[:num_reqs], num_scheduled_tokens)</span></span>
+<span class="line"><span style="color:#24292E;--shiki-dark:#ADBAC7">token_indices </span><span style="color:#D73A49;--shiki-dark:#F47067">=</span><span style="color:#24292E;--shiki-dark:#ADBAC7"> positions_np </span><span style="color:#D73A49;--shiki-dark:#F47067">+</span><span style="color:#24292E;--shiki-dark:#ADBAC7"> req_indices </span><span style="color:#D73A49;--shiki-dark:#F47067">*</span><span style="color:#005CC5;--shiki-dark:#6CB6FF"> self</span><span style="color:#24292E;--shiki-dark:#ADBAC7">.input_batch.token_ids_cpu.shape[</span><span style="color:#005CC5;--shiki-dark:#6CB6FF">1</span><span style="color:#24292E;--shiki-dark:#ADBAC7">]</span></span>
+<span class="line"><span style="color:#24292E;--shiki-dark:#ADBAC7">torch.index_select(</span></span>
+<span class="line"><span style="color:#005CC5;--shiki-dark:#6CB6FF">    self</span><span style="color:#24292E;--shiki-dark:#ADBAC7">.input_batch.token_ids_cpu_tensor.flatten(),</span></span>
+<span class="line"><span style="color:#005CC5;--shiki-dark:#6CB6FF">    0</span><span style="color:#24292E;--shiki-dark:#ADBAC7">,</span></span>
+<span class="line"><span style="color:#24292E;--shiki-dark:#ADBAC7">    token_indices_tensor,</span></span>
+<span class="line"><span style="color:#E36209;--shiki-dark:#F69D50">    out</span><span style="color:#D73A49;--shiki-dark:#F47067">=</span><span style="color:#005CC5;--shiki-dark:#6CB6FF">self</span><span style="color:#24292E;--shiki-dark:#ADBAC7">.input_ids.cpu[:total_num_scheduled_tokens],</span></span>
+<span class="line"><span style="color:#24292E;--shiki-dark:#ADBAC7">)</span></span></code></pre>
+<p><a href="https://github.com/vllm-project/vllm/blob/e80b6c642f21fd5b24439825592f5b9ced36add8/vllm/v1/worker/block_table.py#L181-L190"><code>commit_block_table</code></a> 把前 <code>num_reqs</code> 行拷上 GPU。Attention 读 <code>gpu[:num_reqs]</code>。行没压紧的话，中间的空行会进模型。</p>
+<h3 id="v2slot-不动idx_mapping-指出这一-step-读哪一行">V2：slot 不动，<code>idx_mapping</code> 指出这一 step 读哪一行</h3>
+<p><a href="https://github.com/vllm-project/vllm/blob/e80b6c642f21fd5b24439825592f5b9ced36add8/vllm/v1/worker/gpu/states.py#L91-L134"><code>add_request</code> / <code>remove_request</code></a>：</p>
+<pre class="astro-code astro-code-themes github-light github-dark-dimmed" style="background-color:#fff;--shiki-dark-bg:#22272e;color:#24292e;--shiki-dark:#adbac7; overflow-x: auto;" tabindex="0" data-language="python"><code><span class="line"><span style="color:#24292E;--shiki-dark:#ADBAC7">req_idx </span><span style="color:#D73A49;--shiki-dark:#F47067">=</span><span style="color:#005CC5;--shiki-dark:#6CB6FF"> self</span><span style="color:#24292E;--shiki-dark:#ADBAC7">.free_indices.pop()</span></span>
+<span class="line"><span style="color:#005CC5;--shiki-dark:#6CB6FF">self</span><span style="color:#24292E;--shiki-dark:#ADBAC7">.req_id_to_index[req_id] </span><span style="color:#D73A49;--shiki-dark:#F47067">=</span><span style="color:#24292E;--shiki-dark:#ADBAC7"> req_idx</span></span>
+<span class="line"><span style="color:#005CC5;--shiki-dark:#6CB6FF">self</span><span style="color:#24292E;--shiki-dark:#ADBAC7">.index_to_req_id[req_idx] </span><span style="color:#D73A49;--shiki-dark:#F47067">=</span><span style="color:#24292E;--shiki-dark:#ADBAC7"> req_id</span></span>
+<span class="line"></span>
+<span class="line"><span style="color:#24292E;--shiki-dark:#ADBAC7">req_idx </span><span style="color:#D73A49;--shiki-dark:#F47067">=</span><span style="color:#005CC5;--shiki-dark:#6CB6FF"> self</span><span style="color:#24292E;--shiki-dark:#ADBAC7">.req_id_to_index.pop(req_id, </span><span style="color:#005CC5;--shiki-dark:#6CB6FF">None</span><span style="color:#24292E;--shiki-dark:#ADBAC7">)</span></span>
+<span class="line"><span style="color:#005CC5;--shiki-dark:#6CB6FF">self</span><span style="color:#24292E;--shiki-dark:#ADBAC7">.index_to_req_id.pop(req_idx, </span><span style="color:#005CC5;--shiki-dark:#6CB6FF">None</span><span style="color:#24292E;--shiki-dark:#ADBAC7">)</span></span>
+<span class="line"><span style="color:#005CC5;--shiki-dark:#6CB6FF">self</span><span style="color:#24292E;--shiki-dark:#ADBAC7">.free_indices.append(req_idx)</span></span></code></pre>
+<p>没有 <code>condense</code>，也没有 <code>CachedRequestState</code>。Preempt 和正常结束走同一条删除。<a href="https://github.com/vllm-project/vllm/blob/e80b6c642f21fd5b24439825592f5b9ced36add8/vllm/v1/worker/gpu/model_runner.py#L1165-L1176"><code>finish_requests</code></a> 把 <code>preempted_req_ids</code> 并进 <code>finished_req_ids</code>。再次调度时重新 <code>add_request</code>，拿到的是当时 <code>free_indices</code> 里的空 slot，可以不是上次那个。</p>
+<p>这一 step 的顺序在 <a href="https://github.com/vllm-project/vllm/blob/e80b6c642f21fd5b24439825592f5b9ced36add8/vllm/v1/worker/gpu/model_runner.py#L1302-L1312"><code>gather_batch_req_state</code></a> 里排。它排 req id，不改 <code>RequestState</code>：</p>
+<pre class="astro-code astro-code-themes github-light github-dark-dimmed" style="background-color:#fff;--shiki-dark-bg:#22272e;color:#24292e;--shiki-dark:#adbac7; overflow-x: auto;" tabindex="0" data-language="python"><code><span class="line"><span style="color:#24292E;--shiki-dark:#ADBAC7">req_ids </span><span style="color:#D73A49;--shiki-dark:#F47067">=</span><span style="color:#24292E;--shiki-dark:#ADBAC7"> sort_batch_req_ids(</span></span>
+<span class="line"><span style="color:#24292E;--shiki-dark:#ADBAC7">    num_tokens_per_req, draft_tokens, </span><span style="color:#005CC5;--shiki-dark:#6CB6FF">self</span><span style="color:#24292E;--shiki-dark:#ADBAC7">.decode_query_len</span></span>
+<span class="line"><span style="color:#24292E;--shiki-dark:#ADBAC7">)</span></span>
+<span class="line"><span style="color:#24292E;--shiki-dark:#ADBAC7">idx_mapping_np </span><span style="color:#D73A49;--shiki-dark:#F47067">=</span><span style="color:#24292E;--shiki-dark:#ADBAC7"> np.fromiter(</span></span>
+<span class="line"><span style="color:#005CC5;--shiki-dark:#6CB6FF">    map</span><span style="color:#24292E;--shiki-dark:#ADBAC7">(</span><span style="color:#005CC5;--shiki-dark:#6CB6FF">self</span><span style="color:#24292E;--shiki-dark:#ADBAC7">.req_states.req_id_to_index.</span><span style="color:#005CC5;--shiki-dark:#6CB6FF">__getitem__</span><span style="color:#24292E;--shiki-dark:#ADBAC7">, req_ids),</span></span>
+<span class="line"><span style="color:#E36209;--shiki-dark:#F69D50">    dtype</span><span style="color:#D73A49;--shiki-dark:#F47067">=</span><span style="color:#24292E;--shiki-dark:#ADBAC7">np.intp,</span></span>
+<span class="line"><span style="color:#E36209;--shiki-dark:#F69D50">    count</span><span style="color:#D73A49;--shiki-dark:#F47067">=</span><span style="color:#24292E;--shiki-dark:#ADBAC7">num_reqs,</span></span>
+<span class="line"><span style="color:#24292E;--shiki-dark:#ADBAC7">)</span></span></code></pre>
+<p><a href="https://github.com/vllm-project/vllm/blob/e80b6c642f21fd5b24439825592f5b9ced36add8/vllm/v1/worker/gpu/model_runner.py#L2456-L2468"><code>sort_batch_req_ids</code></a> 把带 draft token 的放前面，再把 query 长度等于 <code>decode_query_len</code> 的放前面，最后按 token 数。这个例子里 A、C、D 的 key 相同，顺序保持 scheduler 给出的 A、C、D，所以 <code>idx_mapping</code> 是 <code>[3, 1, 0]</code>。</p>
+<p><code>idx_mapping[batch 下标] = slot</code>。后面的 block table 和 <code>input_ids</code> 都用它从 slot 取数据。</p>
+<h2 id="attention-的信息怎么写到-gpu">Attention 的信息怎么写到 GPU</h2>
+<p>V1 的 persistent batch 前 n 行就是 attention 要读的行，所以每 step 把这 n 行整段拷上 GPU，不管这一 step 实际改了什么。</p>
+<pre class="mermaid">flowchart LR
+  cpu["CPU 上 block table 的前 n 行"] --> h2d["copy_to_gpu"]
+  h2d --> attn["attention 读 gpu 的前 n 行"]</pre>
+<p><a href="https://github.com/vllm-project/vllm/blob/e80b6c642f21fd5b24439825592f5b9ced36add8/vllm/v1/utils.py#L139-L143"><code>CpuGpuBuffer.copy_to_gpu</code></a> 和 block table 的提交：</p>
+<pre class="astro-code astro-code-themes github-light github-dark-dimmed" style="background-color:#fff;--shiki-dark-bg:#22272e;color:#24292e;--shiki-dark:#adbac7; overflow-x: auto;" tabindex="0" data-language="python"><code><span class="line"><span style="color:#D73A49;--shiki-dark:#F47067">def</span><span style="color:#6F42C1;--shiki-dark:#DCBDFB"> copy_to_gpu</span><span style="color:#24292E;--shiki-dark:#ADBAC7">(self, n: </span><span style="color:#005CC5;--shiki-dark:#6CB6FF">int</span><span style="color:#D73A49;--shiki-dark:#F47067"> |</span><span style="color:#005CC5;--shiki-dark:#6CB6FF"> None</span><span style="color:#D73A49;--shiki-dark:#F47067"> =</span><span style="color:#005CC5;--shiki-dark:#6CB6FF"> None</span><span style="color:#24292E;--shiki-dark:#ADBAC7">) -> torch.Tensor:</span></span>
+<span class="line"><span style="color:#24292E;--shiki-dark:#ADBAC7">    cpu, gpu </span><span style="color:#D73A49;--shiki-dark:#F47067">=</span><span style="color:#005CC5;--shiki-dark:#6CB6FF"> self</span><span style="color:#24292E;--shiki-dark:#ADBAC7">.cpu, </span><span style="color:#005CC5;--shiki-dark:#6CB6FF">self</span><span style="color:#24292E;--shiki-dark:#ADBAC7">.gpu</span></span>
+<span class="line"><span style="color:#D73A49;--shiki-dark:#F47067">    if</span><span style="color:#24292E;--shiki-dark:#ADBAC7"> n </span><span style="color:#D73A49;--shiki-dark:#F47067">is</span><span style="color:#D73A49;--shiki-dark:#F47067"> not</span><span style="color:#005CC5;--shiki-dark:#6CB6FF"> None</span><span style="color:#24292E;--shiki-dark:#ADBAC7">:</span></span>
+<span class="line"><span style="color:#24292E;--shiki-dark:#ADBAC7">        cpu, gpu </span><span style="color:#D73A49;--shiki-dark:#F47067">=</span><span style="color:#24292E;--shiki-dark:#ADBAC7"> cpu[:n], gpu[:n]</span></span>
+<span class="line"><span style="color:#D73A49;--shiki-dark:#F47067">    return</span><span style="color:#24292E;--shiki-dark:#ADBAC7"> gpu.copy_(cpu.pin_memory() </span><span style="color:#D73A49;--shiki-dark:#F47067">if</span><span style="color:#005CC5;--shiki-dark:#6CB6FF"> PIN_MEMORY</span><span style="color:#D73A49;--shiki-dark:#F47067"> else</span><span style="color:#24292E;--shiki-dark:#ADBAC7"> cpu, </span><span style="color:#E36209;--shiki-dark:#F69D50">non_blocking</span><span style="color:#D73A49;--shiki-dark:#F47067">=</span><span style="color:#005CC5;--shiki-dark:#6CB6FF">True</span><span style="color:#24292E;--shiki-dark:#ADBAC7">)</span></span>
+<span class="line"></span>
+<span class="line"><span style="color:#D73A49;--shiki-dark:#F47067">def</span><span style="color:#6F42C1;--shiki-dark:#DCBDFB"> commit_block_table</span><span style="color:#24292E;--shiki-dark:#ADBAC7">(self, num_reqs: </span><span style="color:#005CC5;--shiki-dark:#6CB6FF">int</span><span style="color:#24292E;--shiki-dark:#ADBAC7">) -> </span><span style="color:#005CC5;--shiki-dark:#6CB6FF">None</span><span style="color:#24292E;--shiki-dark:#ADBAC7">:</span></span>
+<span class="line"><span style="color:#005CC5;--shiki-dark:#6CB6FF">    self</span><span style="color:#24292E;--shiki-dark:#ADBAC7">.block_table.copy_to_gpu(num_reqs)</span></span>
+<span class="line"></span>
+<span class="line"><span style="color:#D73A49;--shiki-dark:#F47067">def</span><span style="color:#6F42C1;--shiki-dark:#DCBDFB"> get_device_tensor</span><span style="color:#24292E;--shiki-dark:#ADBAC7">(self, num_reqs: </span><span style="color:#005CC5;--shiki-dark:#6CB6FF">int</span><span style="color:#24292E;--shiki-dark:#ADBAC7">) -> torch.Tensor:</span></span>
+<span class="line"><span style="color:#D73A49;--shiki-dark:#F47067">    return</span><span style="color:#005CC5;--shiki-dark:#6CB6FF"> self</span><span style="color:#24292E;--shiki-dark:#ADBAC7">.block_table.gpu[:num_reqs]</span></span></code></pre>
+<p>V2 在 GPU 上长期保存每个请求的 block table，每个请求占用固定的一行。新增 KV block 时，只更新该请求新增的 block 编号。执行当前 step 前，再由 GPU 按本轮 batch 的请求顺序，整理出一份供 Attention 使用的 block table。长期保存的表不跟着 batch 顺序反复调整，CPU 只提交发生变化的部分。</p>
+<p>这里仍然要从 CPU 向 GPU 提交数据。V2 用增量更新和批量异步拷贝，减少 CPU–GPU 数据传输，并在 GPU 端完成 block table 的重排。没改的 slot 不动。</p>
+<pre class="mermaid">flowchart LR
+  newb["这一 step 新加的 block id"] --> stage["stage_write 记到 slot 上"]
+  stage --> apply["apply_write 写进持久 GPU tensor"]
+  apply --> gather["gather: batch 行拷 idx_mapping 指向的 slot"]
+  gather --> attn["attention 读 gather 出来的表"]</pre>
+<p>当请求新增 KV block 时，<a href="https://github.com/vllm-project/vllm/blob/e80b6c642f21fd5b24439825592f5b9ced36add8/vllm/v1/worker/gpu/block_table.py#L111-L130"><code>append_block_ids</code></a> 会调用 <code>stage_write</code>，先在 CPU 上记录“更新哪个请求、从哪一列开始、写入哪些 block 编号”，此时还不会修改 GPU 上的表。</p>
+<p>随后，<a href="https://github.com/vllm-project/vllm/blob/e80b6c642f21fd5b24439825592f5b9ced36add8/vllm/v1/worker/gpu/block_table.py#L132-L144"><code>apply_staged_writes</code></a> 将这些更新集中提交到 GPU，写入对应的持久 block table。只有一个 KV cache group 时，直接调用 <code>apply_write</code>；存在多个 group 时，通过 <code>FusedStagedWriter</code> 将多个表的更新合并到一次 kernel 执行中，减少 kernel 启动次数。<code>apply_write</code> 把暂存的行号、起点、内容打成三段，拷上 GPU，再写回持久 tensor（<a href="https://github.com/vllm-project/vllm/blob/e80b6c642f21fd5b24439825592f5b9ced36add8/vllm/v1/worker/gpu/buffer_utils.py#L196-L211"><code>buffer_utils.py</code></a>）。细节见 <a href="/posts/vllm-mrv2-learning-plan-docs-03-async/">async scheduling</a> 的 staged write。</p>
+<p>执行 Attention 前，<a href="https://github.com/vllm-project/vllm/blob/e80b6c642f21fd5b24439825592f5b9ced36add8/vllm/v1/worker/gpu/block_table.py#L251-L276"><code>_gather_block_tables_kernel</code></a> 再按本轮 batch 的请求顺序，从持久表中提取数据，生成 Attention 使用的输入表。<code>req_idx</code> 表示请求在持久表中的固定行号，<code>batch_idx</code> 表示它在本轮输入表中的行号。上面的例子里，本轮顺序为 <code>[A, C, D]</code>，对应固定 slot 为 <code>[3, 1, 0]</code>，就依次将持久表的第 3、1、0 行复制到输入表的第 0、1、2 行。整个过程在 GPU 上完成，复制的只是 block 编号，实际 KV 数据的位置保持不变。</p>
+<p><code>_gather_block_tables_kernel</code> 里，<code>batch_idx</code> 是输出行，<code>req_idx</code> 是 slot：</p>
+<pre class="astro-code astro-code-themes github-light github-dark-dimmed" style="background-color:#fff;--shiki-dark-bg:#22272e;color:#24292e;--shiki-dark:#adbac7; overflow-x: auto;" tabindex="0" data-language="python"><code><span class="line"><span style="color:#24292E;--shiki-dark:#ADBAC7">dst_row_ptr </span><span style="color:#D73A49;--shiki-dark:#F47067">=</span><span style="color:#24292E;--shiki-dark:#ADBAC7"> dst_block_table_ptr </span><span style="color:#D73A49;--shiki-dark:#F47067">+</span><span style="color:#24292E;--shiki-dark:#ADBAC7"> batch_idx </span><span style="color:#D73A49;--shiki-dark:#F47067">*</span><span style="color:#24292E;--shiki-dark:#ADBAC7"> stride</span></span>
+<span class="line"><span style="color:#24292E;--shiki-dark:#ADBAC7">req_idx </span><span style="color:#D73A49;--shiki-dark:#F47067">=</span><span style="color:#24292E;--shiki-dark:#ADBAC7"> tl.load(batch_idx_to_req_idx </span><span style="color:#D73A49;--shiki-dark:#F47067">+</span><span style="color:#24292E;--shiki-dark:#ADBAC7"> batch_idx)</span></span>
+<span class="line"><span style="color:#24292E;--shiki-dark:#ADBAC7">src_row_ptr </span><span style="color:#D73A49;--shiki-dark:#F47067">=</span><span style="color:#24292E;--shiki-dark:#ADBAC7"> src_block_table_ptr </span><span style="color:#D73A49;--shiki-dark:#F47067">+</span><span style="color:#24292E;--shiki-dark:#ADBAC7"> req_idx </span><span style="color:#D73A49;--shiki-dark:#F47067">*</span><span style="color:#24292E;--shiki-dark:#ADBAC7"> stride</span></span>
+<span class="line"><span style="color:#24292E;--shiki-dark:#ADBAC7">block_ids </span><span style="color:#D73A49;--shiki-dark:#F47067">=</span><span style="color:#24292E;--shiki-dark:#ADBAC7"> tl.load(src_row_ptr </span><span style="color:#D73A49;--shiki-dark:#F47067">+</span><span style="color:#24292E;--shiki-dark:#ADBAC7"> offset, </span><span style="color:#E36209;--shiki-dark:#F69D50">mask</span><span style="color:#D73A49;--shiki-dark:#F47067">=</span><span style="color:#24292E;--shiki-dark:#ADBAC7">offset </span><span style="color:#D73A49;--shiki-dark:#F47067">&#x3C;</span><span style="color:#24292E;--shiki-dark:#ADBAC7"> num_blocks)</span></span>
+<span class="line"><span style="color:#24292E;--shiki-dark:#ADBAC7">tl.store(dst_row_ptr </span><span style="color:#D73A49;--shiki-dark:#F47067">+</span><span style="color:#24292E;--shiki-dark:#ADBAC7"> offset, block_ids, </span><span style="color:#E36209;--shiki-dark:#F69D50">mask</span><span style="color:#D73A49;--shiki-dark:#F47067">=</span><span style="color:#24292E;--shiki-dark:#ADBAC7">offset </span><span style="color:#D73A49;--shiki-dark:#F47067">&#x3C;</span><span style="color:#24292E;--shiki-dark:#ADBAC7"> num_blocks)</span></span></code></pre>
+<h2 id="长度信息">长度信息</h2>
+<p>V2 将 <code>prompt_len</code>、<code>prefill_len</code> 等长度信息保存在 CPU 上。每个 step 开始前，先把这些信息复制到一块供 GPU 读取的缓冲区中，作为本轮的状态快照。GPU 执行当前 step 时，CPU 就能继续修改自己保存的状态，为下一步做准备，两者不会同时读写同一份数据。</p>
+<p>这些缓冲区采用轮换使用的方式。GPU 正在读取缓冲区 A 时，CPU 将下一步的状态写入缓冲区 B；A 被再次使用前，必须保证 GPU 已经读完。缓冲池至少准备两块缓冲区；在该版本的 V2 异步调度配置下，数量为 <code>pp_size + 1</code>，用于容纳同时在途的多个 batch。</p>
+<p><code>prompt_len</code>、<code>prefill_len</code> 是 <a href="https://github.com/vllm-project/vllm/blob/e80b6c642f21fd5b24439825592f5b9ced36add8/vllm/v1/worker/gpu/buffer_utils.py#L109-L124"><code>UvaBackedTensor</code></a>：CPU 那份 <code>pin_memory=False</code>，每 step <code>copy_to_uva</code> 进 pool 的下一块 pinned buffer，GPU 读那一块。Pool 的槽数是 <code>max_concurrent_batches</code>，再和 2 取最大；V2 打开 async scheduling 时这个值等于 <code>pp_size + 1</code>（<a href="https://github.com/vllm-project/vllm/blob/e80b6c642f21fd5b24439825592f5b9ced36add8/vllm/config/vllm.py#L578-L588"><code>vllm.py</code></a>、<a href="https://github.com/vllm-project/vllm/blob/e80b6c642f21fd5b24439825592f5b9ced36add8/vllm/v1/worker/gpu/buffer_utils.py#L24-L26"><code>buffer_utils.py</code></a>）。<code>prompt_len</code> 是用户 prompt 的 token 数，<code>prefill_len</code> 是送进 model runner 的 token 数，preempt 恢复时可以带上已经生成、需要重算的 token，所以 <code>prefill_len >= prompt_len</code>。</p>
+<p>在支持 UVA（Unified Virtual Addressing，统一虚拟寻址）的情况下，上面的快照仍位于 CPU 的锁页内存中，GPU 可以直接访问，无需先复制到显存。保存 token ID 的大表 <code>all_token_ids</code> 默认也采用这种方式，以节省显存并避免每步整表拷贝（<a href="https://github.com/vllm-project/vllm/blob/e80b6c642f21fd5b24439825592f5b9ced36add8/vllm/v1/worker/gpu/states.py#L37-L51"><code>states.py</code></a>）；GPU 读取 CPU 内存本身仍然存在数据传输开销。</p>
+<h2 id="这一-step-的-input_ids-从哪来">这一 step 的 <code>input_ids</code> 从哪来</h2>
+<p>V1 和 V2 都可以直接复用 GPU 上的采样结果。两者的主要区别在于：V1 更多依赖 CPU 组织输入和计算位置映射，V2 则通过固定请求 slot，将更多输入组织工作交给 GPU kernel 完成。</p>
+<h3 id="v1cpu-拼-token异步时再在-gpu-上回填">V1：CPU 拼 token，异步时再在 GPU 上回填</h3>
+<p>V1 在 <a href="https://github.com/vllm-project/vllm/blob/e80b6c642f21fd5b24439825592f5b9ced36add8/vllm/v1/worker/gpu_model_runner.py#L1915-L1975"><code>_prepare_inputs</code></a> 中，根据当前 batch 的请求顺序，从 CPU 保存的 token 表中提取本轮输入。拼的位置就是上面的 <code>index_select</code>。</p>
+<p>同步调度时，<a href="https://github.com/vllm-project/vllm/blob/e80b6c642f21fd5b24439825592f5b9ced36add8/vllm/v1/worker/gpu_model_runner.py#L1731-L1868"><code>_prepare_input_ids</code></a> 再把 <code>input_ids.cpu</code> 拷上 GPU。</p>
+<p>开启异步调度后，上一轮生成的 token 可能仍保留在 GPU 上。CPU 历史里对应位置先写成占位 <code>-1</code>。<code>_prepare_input_ids</code> 用 <a href="https://github.com/vllm-project/vllm/blob/e80b6c642f21fd5b24439825592f5b9ced36add8/vllm/v1/worker/gpu_model_runner.py#L1716-L1729"><code>_compute_prev_positions</code></a> 算出当前行对应上一轮的哪一行，再把这些 token 直接写入 GPU 输入缓冲区。V1 的异步路径把 GPU 上的采样结果直接写进本步输入。CPU 仍需要维护前后两轮的请求位置关系，并构造复制或 scatter 所需的索引。</p>
+<pre class="mermaid">flowchart TD
+  rows["token_ids_cpu 的前 num_reqs 行"] --> sel["按行号 index_select"]
+  sel --> cpu["input_ids.cpu"]
+  cpu --> sync{"异步调度且上一轮 token 还在 GPU?"}
+  sync -->|否| h2d["copy_to_gpu"]
+  sync -->|是| map["_compute_prev_positions"]
+  map --> scatter["GPU 上 copy_ 或 scatter_ prev_sampled_token_ids"]
+  h2d --> ids["input_ids.gpu"]
+  scatter --> ids</pre>
+<p>Batch 没变、也没重排时，直接 <code>copy_</code> 一段：</p>
+<pre class="astro-code astro-code-themes github-light github-dark-dimmed" style="background-color:#fff;--shiki-dark-bg:#22272e;color:#24292e;--shiki-dark:#adbac7; overflow-x: auto;" tabindex="0" data-language="python"><code><span class="line"><span style="color:#005CC5;--shiki-dark:#6CB6FF">self</span><span style="color:#24292E;--shiki-dark:#ADBAC7">.input_ids.gpu[:num_common_tokens].copy_(</span></span>
+<span class="line"><span style="color:#005CC5;--shiki-dark:#6CB6FF">    self</span><span style="color:#24292E;--shiki-dark:#ADBAC7">.input_batch.prev_sampled_token_ids[:num_common_tokens, </span><span style="color:#005CC5;--shiki-dark:#6CB6FF">0</span><span style="color:#24292E;--shiki-dark:#ADBAC7">],</span></span>
+<span class="line"><span style="color:#E36209;--shiki-dark:#F69D50">    non_blocking</span><span style="color:#D73A49;--shiki-dark:#F47067">=</span><span style="color:#005CC5;--shiki-dark:#6CB6FF">True</span><span style="color:#24292E;--shiki-dark:#ADBAC7">,</span></span>
+<span class="line"><span style="color:#24292E;--shiki-dark:#ADBAC7">)</span></span></code></pre>
+<p>顺序变了，就按 CPU 算好的下标 <code>scatter_</code>：</p>
+<pre class="astro-code astro-code-themes github-light github-dark-dimmed" style="background-color:#fff;--shiki-dark-bg:#22272e;color:#24292e;--shiki-dark:#adbac7; overflow-x: auto;" tabindex="0" data-language="python"><code><span class="line"><span style="color:#005CC5;--shiki-dark:#6CB6FF">self</span><span style="color:#24292E;--shiki-dark:#ADBAC7">.input_ids.gpu.scatter_(</span></span>
+<span class="line"><span style="color:#E36209;--shiki-dark:#F69D50">    dim</span><span style="color:#D73A49;--shiki-dark:#F47067">=</span><span style="color:#005CC5;--shiki-dark:#6CB6FF">0</span><span style="color:#24292E;--shiki-dark:#ADBAC7">,</span></span>
+<span class="line"><span style="color:#E36209;--shiki-dark:#F69D50">    index</span><span style="color:#D73A49;--shiki-dark:#F47067">=</span><span style="color:#24292E;--shiki-dark:#ADBAC7">sampled_tokens_index_tensor,</span></span>
+<span class="line"><span style="color:#E36209;--shiki-dark:#F69D50">    src</span><span style="color:#D73A49;--shiki-dark:#F47067">=</span><span style="color:#005CC5;--shiki-dark:#6CB6FF">self</span><span style="color:#24292E;--shiki-dark:#ADBAC7">.input_batch.prev_sampled_token_ids[</span></span>
+<span class="line"><span style="color:#24292E;--shiki-dark:#ADBAC7">        prev_common_req_indices_tensor, </span><span style="color:#005CC5;--shiki-dark:#6CB6FF">0</span></span>
+<span class="line"><span style="color:#24292E;--shiki-dark:#ADBAC7">    ],</span></span>
+<span class="line"><span style="color:#24292E;--shiki-dark:#ADBAC7">)</span></span></code></pre>
+<p>采样之后，如果下一步的 penalties、bad words 或自定义 processor 需要 CPU 上的真实历史 token，V1 仍会调用 <a href="https://github.com/vllm-project/vllm/blob/e80b6c642f21fd5b24439825592f5b9ced36add8/vllm/v1/worker/gpu_input_batch.py#L1038-L1062"><code>update_async_output_token_ids</code></a>：等 D2H 完成，再用真实 token 替换占位值。这条等待发生在采样前。拼 <code>input_ids</code> 走 GPU 回填，采样参数走 CPU 历史。见 <a href="/posts/vllm-mrv2-learning-plan-docs-03-async/">async scheduling</a>。</p>
+<h3 id="v2idx_mapping-查出-slotkernel-填-token">V2：<code>idx_mapping</code> 查出 slot，kernel 填 token</h3>
+<p>V2 先把本轮请求顺序对应的 <code>idx_mapping</code> 传到 GPU。GPU kernel 再通过该映射找到每个请求的固定 slot，根据请求所处阶段填充 <code>input_ids</code>。CPU 不在这条路径上拼 token。</p>
+<pre class="mermaid">flowchart TD
+  map["idx_mapping 的 batch 行 = slot"]
+  map --> pf{"num_computed 还小于 prefill_len?"}
+  pf -->|是| all["从 all_token_ids 这个 slot 的 num_computed 处取出 query"]
+  pf -->|否| last["写入 last_sampled_tokens 这个 slot，以及 draft_tokens 这个 slot"]
+  all --> ids["input_ids"]
+  last --> ids</pre>
+<p>Prefill 阶段，从请求保存的 token 序列中，读取本轮尚需计算的部分。<a href="https://github.com/vllm-project/vllm/blob/e80b6c642f21fd5b24439825592f5b9ced36add8/vllm/v1/worker/gpu/input_batch.py#L286-L302"><code>_prepare_prefill_inputs_kernel</code></a>。<code>num_computed >= prefill_len</code> 就直接返回，这条请求交给 decode 那段：</p>
+<pre class="astro-code astro-code-themes github-light github-dark-dimmed" style="background-color:#fff;--shiki-dark-bg:#22272e;color:#24292e;--shiki-dark:#adbac7; overflow-x: auto;" tabindex="0" data-language="python"><code><span class="line"><span style="color:#24292E;--shiki-dark:#ADBAC7">batch_idx </span><span style="color:#D73A49;--shiki-dark:#F47067">=</span><span style="color:#24292E;--shiki-dark:#ADBAC7"> tl.program_id(</span><span style="color:#005CC5;--shiki-dark:#6CB6FF">0</span><span style="color:#24292E;--shiki-dark:#ADBAC7">)</span></span>
+<span class="line"><span style="color:#24292E;--shiki-dark:#ADBAC7">req_state_idx </span><span style="color:#D73A49;--shiki-dark:#F47067">=</span><span style="color:#24292E;--shiki-dark:#ADBAC7"> tl.load(idx_mapping_ptr </span><span style="color:#D73A49;--shiki-dark:#F47067">+</span><span style="color:#24292E;--shiki-dark:#ADBAC7"> batch_idx)</span></span>
+<span class="line"><span style="color:#24292E;--shiki-dark:#ADBAC7">request_ptr </span><span style="color:#D73A49;--shiki-dark:#F47067">=</span><span style="color:#24292E;--shiki-dark:#ADBAC7"> all_token_ids_ptr </span><span style="color:#D73A49;--shiki-dark:#F47067">+</span><span style="color:#24292E;--shiki-dark:#ADBAC7"> req_state_idx </span><span style="color:#D73A49;--shiki-dark:#F47067">*</span><span style="color:#24292E;--shiki-dark:#ADBAC7"> all_token_ids_stride</span></span>
+<span class="line"><span style="color:#6A737D;--shiki-dark:#768390"># 从该请求保存的 token 序列里，取出本轮还要算的部分</span></span>
+<span class="line"><span style="color:#24292E;--shiki-dark:#ADBAC7">tokens </span><span style="color:#D73A49;--shiki-dark:#F47067">=</span><span style="color:#24292E;--shiki-dark:#ADBAC7"> tl.load(request_ptr </span><span style="color:#D73A49;--shiki-dark:#F47067">+</span><span style="color:#24292E;--shiki-dark:#ADBAC7"> num_computed </span><span style="color:#D73A49;--shiki-dark:#F47067">+</span><span style="color:#24292E;--shiki-dark:#ADBAC7"> block, </span><span style="color:#E36209;--shiki-dark:#F69D50">mask</span><span style="color:#D73A49;--shiki-dark:#F47067">=</span><span style="color:#24292E;--shiki-dark:#ADBAC7">mask)</span></span>
+<span class="line"></span>
+<span class="line"><span style="color:#6A737D;--shiki-dark:#768390"># 写入本轮 input_ids 中属于该请求的区域。</span></span>
+<span class="line"><span style="color:#24292E;--shiki-dark:#ADBAC7">tl.store(</span></span>
+<span class="line"><span style="color:#24292E;--shiki-dark:#ADBAC7">    input_ids_ptr </span><span style="color:#D73A49;--shiki-dark:#F47067">+</span><span style="color:#24292E;--shiki-dark:#ADBAC7"> query_start </span><span style="color:#D73A49;--shiki-dark:#F47067">+</span><span style="color:#24292E;--shiki-dark:#ADBAC7"> block,</span></span>
+<span class="line"><span style="color:#24292E;--shiki-dark:#ADBAC7">    tokens,</span></span>
+<span class="line"><span style="color:#E36209;--shiki-dark:#F69D50">    mask</span><span style="color:#D73A49;--shiki-dark:#F47067">=</span><span style="color:#24292E;--shiki-dark:#ADBAC7">mask,</span></span>
+<span class="line"><span style="color:#24292E;--shiki-dark:#ADBAC7">)</span></span></code></pre>
+<p>这里的 <code>all_token_ids</code> 默认可以保存在 UVA 映射的 CPU 内存中，由 GPU kernel 直接读取。GPU 上组织输入时，源数据仍可以留在这块 CPU 内存里。</p>
+<p>Decode 阶段，直接读取该 slot 对应的上一轮采样 token，以及投机解码的 draft token。<a href="https://github.com/vllm-project/vllm/blob/e80b6c642f21fd5b24439825592f5b9ced36add8/vllm/v1/worker/gpu/input_batch.py#L421-L464"><code>_combine_sampled_and_draft_tokens_kernel</code></a>。<code>seq_len &#x3C;= prefill_len</code> 说明还在 prefill，这里不写。否则把该 slot 上一步 sample 出的 token 写到这条 logits 的起点，draft token 写到末尾：</p>
+<pre class="astro-code astro-code-themes github-light github-dark-dimmed" style="background-color:#fff;--shiki-dark-bg:#22272e;color:#24292e;--shiki-dark:#adbac7; overflow-x: auto;" tabindex="0" data-language="python"><code><span class="line"><span style="color:#24292E;--shiki-dark:#ADBAC7">req_state_idx </span><span style="color:#D73A49;--shiki-dark:#F47067">=</span><span style="color:#24292E;--shiki-dark:#ADBAC7"> tl.load(idx_mapping_ptr </span><span style="color:#D73A49;--shiki-dark:#F47067">+</span><span style="color:#24292E;--shiki-dark:#ADBAC7"> batch_idx)</span></span>
+<span class="line"><span style="color:#D73A49;--shiki-dark:#F47067">if</span><span style="color:#24292E;--shiki-dark:#ADBAC7"> seq_len </span><span style="color:#D73A49;--shiki-dark:#F47067">&#x3C;=</span><span style="color:#24292E;--shiki-dark:#ADBAC7"> prefill_len:</span></span>
+<span class="line"><span style="color:#D73A49;--shiki-dark:#F47067">    return</span></span>
+<span class="line"><span style="color:#24292E;--shiki-dark:#ADBAC7">last_token_id </span><span style="color:#D73A49;--shiki-dark:#F47067">=</span><span style="color:#24292E;--shiki-dark:#ADBAC7"> tl.load(last_sampled_tokens_ptr </span><span style="color:#D73A49;--shiki-dark:#F47067">+</span><span style="color:#24292E;--shiki-dark:#ADBAC7"> req_state_idx)</span></span>
+<span class="line"><span style="color:#24292E;--shiki-dark:#ADBAC7">tl.store(input_ids_ptr </span><span style="color:#D73A49;--shiki-dark:#F47067">+</span><span style="color:#24292E;--shiki-dark:#ADBAC7"> logits_start, last_token_id)</span></span>
+<span class="line"></span>
+<span class="line"><span style="color:#6A737D;--shiki-dark:#768390"># 将 draft token 放到该请求本轮输入区域的末尾。</span></span>
+<span class="line"><span style="color:#24292E;--shiki-dark:#ADBAC7">tl.store(</span></span>
+<span class="line"><span style="color:#24292E;--shiki-dark:#ADBAC7">    input_ids_ptr </span><span style="color:#D73A49;--shiki-dark:#F47067">+</span><span style="color:#24292E;--shiki-dark:#ADBAC7"> query_end </span><span style="color:#D73A49;--shiki-dark:#F47067">-</span><span style="color:#24292E;--shiki-dark:#ADBAC7"> num_draft_tokens </span><span style="color:#D73A49;--shiki-dark:#F47067">+</span><span style="color:#24292E;--shiki-dark:#ADBAC7"> block,</span></span>
+<span class="line"><span style="color:#24292E;--shiki-dark:#ADBAC7">    draft_tokens,</span></span>
+<span class="line"><span style="color:#E36209;--shiki-dark:#F69D50">    mask</span><span style="color:#D73A49;--shiki-dark:#F47067">=</span><span style="color:#24292E;--shiki-dark:#ADBAC7">block </span><span style="color:#D73A49;--shiki-dark:#F47067">&#x3C;</span><span style="color:#24292E;--shiki-dark:#ADBAC7"> num_draft_tokens,</span></span>
+<span class="line"><span style="color:#24292E;--shiki-dark:#ADBAC7">)</span></span></code></pre>
+<p><code>last_sampled_tokens</code> 和 <code>draft_tokens</code> 都保存在 GPU 上，这条输入准备路径可以直接使用它们，无需 CPU 先读回 token 内容。完整 kernel 见 <a href="/posts/vllm-mrv2-learning-plan-docs-05-other-features/">V2 其他特性</a>。</p>
+<p><code>query_start_loc</code> 的前缀和仍在 <a href="https://github.com/vllm-project/vllm/blob/e80b6c642f21fd5b24439825592f5b9ced36add8/vllm/v1/worker/gpu/model_runner.py#L1438-L1448"><code>prepare_inputs</code></a> 里用 numpy 算。选 CUDA graph 在这些 kernel 之前，CPU 需要这个前缀和。</p> </div> </article>  </main> <footer class="site-footer">© 2026 caocheng</footer> </div> <script>
+      (function () {
+        var button = document.getElementById('theme-toggle');
+        if (!button) return;
+        var colors = { light: '#f4f0e8', dark: '#141210' };
+        var sync = function (theme) {
+          document.documentElement.dataset.theme = theme;
+          localStorage.setItem('theme', theme);
+          button.setAttribute('aria-pressed', theme === 'dark' ? 'true' : 'false');
+          var meta = document.querySelector('meta[name="theme-color"]');
+          if (meta) meta.setAttribute('content', colors[theme]);
+        };
+        button.addEventListener('click', function () {
+          var next = document.documentElement.dataset.theme === 'dark' ? 'light' : 'dark';
+          sync(next);
+        });
+      })();
+    </script> </body> </html> <script type="module" src="/_astro/_slug_.astro_astro_type_script_index_0_lang.Dj5ilyM3.js"></script>

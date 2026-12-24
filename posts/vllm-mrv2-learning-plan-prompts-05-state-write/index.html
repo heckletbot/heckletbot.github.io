@@ -1,0 +1,155 @@
+<!DOCTYPE html><html lang="zh-CN"> <head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>05 · 状态怎么写、怎么拷到 GPU · Pinocchio</title><meta name="description" content="> 轴一 · 持久化批处理与输入准备"><meta name="author" content="caocheng"><meta name="theme-color" content="#f4f0e8"><link rel="canonical" href="https://heckletbot.github.io/posts/vllm-mrv2-learning-plan-prompts-05-state-write/"><link rel="icon" href="/favicon.svg" type="image/svg+xml"><meta property="og:type" content="article"><meta property="og:title" content="05 · 状态怎么写、怎么拷到 GPU · Pinocchio"><meta property="og:description" content="> 轴一 · 持久化批处理与输入准备"><meta property="og:url" content="https://heckletbot.github.io/posts/vllm-mrv2-learning-plan-prompts-05-state-write/"><meta property="og:site_name" content="Pinocchio"><meta property="og:locale" content="zh_CN"><script>
+      (function () {
+        var stored = localStorage.getItem('theme');
+        var theme = stored === 'light' || stored === 'dark'
+          ? stored
+          : (window.matchMedia('(prefers-color-scheme: dark)').matches ? 'dark' : 'light');
+        document.documentElement.dataset.theme = theme;
+        var meta = document.querySelector('meta[name="theme-color"]');
+        if (meta) meta.setAttribute('content', theme === 'dark' ? '#141210' : '#f4f0e8');
+      })();
+    </script><link rel="stylesheet" href="/_astro/about.D8P7ObAV.css"></head> <body> <a class="skip" href="#content">跳到正文</a> <div class="shell"> <header class="site-header"> <a class="brand" href="/"> <span class="brand-mark">P</span> <span class="brand-name">Pinocchio</span> </a> <nav class="nav" aria-label="站内"> <a href="/">文章</a><a href="/archive/">归档</a> <button id="theme-toggle" class="theme-toggle" type="button" aria-label="切换浅色或深色外观" aria-pressed="false"> <svg class="icon-moon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" aria-hidden="true"> <path d="M21 14.5A8.5 8.5 0 1 1 9.5 3 7 7 0 0 0 21 14.5z" stroke-linejoin="round"></path> </svg> <svg class="icon-sun" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" aria-hidden="true"> <circle cx="12" cy="12" r="4"></circle> <path d="M12 3v1.5M12 19.5V21M4.9 4.9l1.1 1.1M18 18l1.1 1.1M3 12h1.5M19.5 12H21M4.9 19.1 6 18M18 6l1.1-1.1" stroke-linecap="round"></path> </svg> </button> </nav> </header> <main id="content">  <article> <header class="post-header"> <p class="post-kicker"> <time datetime="2026-10-18">2026年10月18日</time>  ·   <a href="/tags/vLLM/">vLLM</a>  </p> <h1 class="post-title">05 · 状态怎么写、怎么拷到 GPU</h1> </header> <nav class="toc" aria-label="目录"> <p>目录</p> <ol> <li> <a href="#两边的锚点">两边的锚点</a> </li><li> <a href="#差异的因果">差异的因果</a> </li><li class="toc-sub"> <a href="#v1-的-cpugpubuffer-长什么样">V1 的 CpuGpuBuffer 长什么样</a> </li><li class="toc-sub"> <a href="#v2-的两种替代">V2 的两种替代</a> </li><li class="toc-sub"> <a href="#结果">结果</a> </li><li> <a href="#prompt">Prompt</a> </li> </ol> </nav> <div class="prose"> <blockquote>
+<p>轴一 · 持久化批处理与输入准备</p>
+</blockquote>
+<p><strong>对照的那件事</strong>：CPU 侧改了某个请求的状态之后，这个改动怎么到达 GPU。</p>
+<p>第 04 章解决了「行不用搬」，这一章解决「行怎么更新」。对应设计文档第 3、4 条。</p>
+<hr>
+<h2 id="两边的锚点">两边的锚点</h2>
+<table>
+<thead>
+<tr>
+<th></th>
+<th>V1</th>
+<th>V2</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>缓冲抽象</td>
+<td><code>vllm/v1/utils.py</code> · <code>CpuGpuBuffer</code></td>
+<td><code>vllm/v1/worker/gpu/buffer_utils.py</code> · <code>StagedWriteTensor</code> / <code>UvaBackedTensor</code> / <code>UvaBufferPool</code> / <code>UvaBuffer</code></td>
+</tr>
+<tr>
+<td>构造处</td>
+<td><code>gpu_model_runner.py</code> · <code>_make_buffer()</code></td>
+<td><code>gpu/states.py</code> 各字段按用途各选一种</td>
+</tr>
+<tr>
+<td>CPU 侧真值</td>
+<td><code>self.cpu</code>，<strong>默认 pinned</strong>（<code>pin_memory=PIN_MEMORY</code>）</td>
+<td><code>UvaBackedTensor.cpu</code>，<strong>显式 <code>pin_memory=False</code></strong></td>
+</tr>
+<tr>
+<td>拷贝方式</td>
+<td><code>copy_to_gpu(n)</code>：前 n 行<strong>全量</strong>拷</td>
+<td><code>StagedWriteTensor</code>：只拷这一步的 ragged diff；<code>UvaBufferPool</code>：拷进轮转的临时 pinned 槽</td>
+</tr>
+<tr>
+<td>大张量</td>
+<td>显存里存一份同形状的 <code>self.gpu</code></td>
+<td>UVA：GPU kernel 直接读 CPU 内存，显存里不存副本</td>
+</tr>
+<tr>
+<td>竞态处理</td>
+<td>靠 <code>synchronize_input_prep()</code> 屏障（见第 08 章）</td>
+<td>靠「CPU 写的和 GPU 读的不是同一块内存」</td>
+</tr>
+</tbody>
+</table>
+<hr>
+<h2 id="差异的因果">差异的因果</h2>
+<h3 id="v1-的-cpugpubuffer-长什么样">V1 的 <code>CpuGpuBuffer</code> 长什么样</h3>
+<p>一对同形状的张量：pinned 的 <code>self.cpu</code> + 显存上的 <code>self.gpu</code>，外加一个 numpy 视图 <code>self.np</code>。<code>copy_to_gpu(n)</code> 把前 n 行整体拷过去。</p>
+<p>两个代价叠在一起：</p>
+<ol>
+<li><strong>全量拷贝</strong>。block table 这种 <code>(max_num_reqs, max_num_blocks)</code> 的大张量，哪怕这一步只有一个请求追加了一个 block，也要拷整块。</li>
+<li><strong>CPU 真值本身是 pinned 的</strong>。这意味着 CPU 下一步往 <code>self.cpu</code> 写新值时，GPU 可能还在异步读它——这正是设计文档第 3 节画的那个竞态。V1 用屏障挡住，V2 直接拆掉共享。</li>
+</ol>
+<h3 id="v2-的两种替代">V2 的两种替代</h3>
+<p><strong><code>StagedWriteTensor</code></strong> 针对「大 + 增量」：基张量常驻 GPU，这一步的写入先在 CPU 暂存，<code>apply_write()</code> 把所有 ragged 写入打包成连续缓冲，一次 H2D，再用一个 Triton kernel（<code>_apply_write_kernel</code>）散射回基张量。kernel launch 压到 1 次，拷贝量从「整张表」降到「这一步真改了的那些片段」。<code>FusedStagedWriter</code> 再把多个张量的写入合并。</p>
+<p><strong><code>UvaBackedTensor</code> + <code>UvaBufferPool</code></strong> 针对「小 + 每步全量」：真值 <code>self.cpu</code> <strong>不 pin</strong>；<code>UvaBufferPool</code> 预分配 <code>max_concurrency</code> 个 pinned <code>UvaBuffer</code>，每次 <code>copy_to_uva()</code> 轮转到下一个。CPU 写真值，GPU 读临时槽，物理分离，不需要同步。</p>
+<p>设计文档示意的是每步 <code>self.states.pin_memory()</code> 现分配，实现换成了轮转池以省掉分配开销。<strong>轮转深度必须 ≥ 在途 step 数</strong>（<code>_DEFAULT_MAX_CONCURRENCY = 2</code>，<code>set_default_max_concurrency()</code> 从 engine 的 <code>batch_queue_size</code> 传下来），否则会回绕到一个 GPU 还在读的 buffer。</p>
+<p><strong>UVA</strong> 则是第三条路：<code>get_accelerator_view_from_cpu_tensor()</code> 把 pinned CPU 张量包成 GPU kernel 能直接寻址的 view。<code>RequestState.all_token_ids</code> 形状是 <code>(max_num_reqs, max_model_len)</code>，可能几个 GB，默认走 UVA 就省掉了整份显存副本。</p>
+<h3 id="结果">结果</h3>
+<p>同一件事（「把 CPU 的状态改动送到 GPU」）在 V1 只有一种做法，在 V2 按「大小 × 访问模式」分成了三种。这是模块化的副产品，也是显存和带宽收益的主要来源。</p>
+<hr>
+<h2 id="prompt">Prompt</h2>
+<pre class="astro-code astro-code-themes github-light github-dark-dimmed" style="background-color:#fff;--shiki-dark-bg:#22272e;color:#24292e;--shiki-dark:#adbac7; overflow-x: auto;" tabindex="0" data-language="text"><code><span class="line"><span>你是 vLLM 源码对比助手。仓库在 &#x3C;VLLM_REPO>。</span></span>
+<span class="line"><span></span></span>
+<span class="line"><span>本轮任务：对比 V1 和 V2 把"CPU 侧状态改动送到 GPU"这件事的实现差异。</span></span>
+<span class="line"><span>V1 = vllm/v1/utils.py 的 CpuGpuBuffer + vllm/v1/worker/gpu_model_runner.py</span></span>
+<span class="line"><span>V2 = vllm/v1/worker/gpu/buffer_utils.py + gpu/states.py</span></span>
+<span class="line"><span></span></span>
+<span class="line"><span>=== 第一部分：V1 的单一机制 ===</span></span>
+<span class="line"><span>1. 逐行讲 CpuGpuBuffer（vllm/v1/utils.py）：self.cpu / self.gpu / self.np 的关系、</span></span>
+<span class="line"><span>   pin_memory 默认值、copy_to_gpu(n) 和 copy_to_cpu(n) 各做什么。</span></span>
+<span class="line"><span>   注意 copy_to_gpu 里 cpu.pin_memory() 这一行：当 self.cpu 已经是 pinned 时它等于什么？</span></span>
+<span class="line"><span>2. 在 gpu_model_runner.py 里找出所有 _make_buffer() 的调用点，</span></span>
+<span class="line"><span>   列出 V1 一共有多少个 CpuGpuBuffer、各自的形状量级。</span></span>
+<span class="line"><span>   挑出其中最大的两三个，算出它们每步全量拷贝的字节数（用 max_num_reqs、</span></span>
+<span class="line"><span>   max_model_len、max_num_blocks 等符号表达）。</span></span>
+<span class="line"><span>3. 回答：这些 buffer 里有多少是"每步只改几行、却要整块拷"的？给具体例子。</span></span>
+<span class="line"><span>4. 指出 V1 的 CPU 真值是 pinned 的这一事实，并说明它和 docs/design/model_runner_v2.md</span></span>
+<span class="line"><span>   第 3 节描述的竞态是怎么对应的。（屏障本身放到第 08 章讲，这里只确认竞态存在。）</span></span>
+<span class="line"><span></span></span>
+<span class="line"><span>=== 第二部分：V2 拆成三种机制 ===</span></span>
+<span class="line"><span>5. 讲 StagedWriteTensor 的完整生命周期：stage_write / stage_write_elem /</span></span>
+<span class="line"><span>   apply_write / clear_staged_writes。</span></span>
+<span class="line"><span>   重点讲 apply_write()：暂存的 ragged 写入是怎么打包成连续缓冲的？</span></span>
+<span class="line"><span>   _apply_write_kernel 这个 Triton kernel 的输入布局是什么、怎么散射回基张量、</span></span>
+<span class="line"><span>   program_id 的维度含义是什么？</span></span>
+<span class="line"><span>   再讲 FusedStagedWriter 在它之上又合并了什么。</span></span>
+<span class="line"><span>6. 讲 UvaBackedTensor + UvaBufferPool + UvaBuffer 三者的分工：</span></span>
+<span class="line"><span>   - UvaBackedTensor.cpu 为什么显式 pin_memory=False？</span></span>
+<span class="line"><span>   - UvaBufferPool 的轮转机制：_DEFAULT_MAX_CONCURRENCY 默认值、</span></span>
+<span class="line"><span>     set_default_max_concurrency() 被谁调用传什么值、</span></span>
+<span class="line"><span>     轮转深度小于在途 step 数会发生什么具体错误？</span></span>
+<span class="line"><span>   - copy_to_uva() 里的动态扩容（1 &#x3C;&#x3C; (n-1).bit_length()）在什么条件下触发，</span></span>
+<span class="line"><span>     注释说的 "callers must retire a slot's GPU readers before reuse" 由谁保证？</span></span>
+<span class="line"><span>7. 讲 UVA 这条路：get_accelerator_view_from_cpu_tensor() 做了什么，</span></span>
+<span class="line"><span>   NonUvaBuffer 这条兜底在什么平台上被选中、丢掉了什么。</span></span>
+<span class="line"><span>8. 讲 gpu/states.py 里每个字段的存储策略选择：</span></span>
+<span class="line"><span>   做一张表，字段 | 选了三种机制里的哪一种（或裸 numpy / 裸 GPU 张量）| 选它的理由。</span></span>
+<span class="line"><span>   重点解释 all_token_ids 的 uva_instead_of_gpu 开关：</span></span>
+<span class="line"><span>   算出 max_num_reqs × max_model_len × 4 字节的量级，说明默认走 UVA 的理由，</span></span>
+<span class="line"><span>   以及 use_dense_all_token_ids 为谁打开。</span></span>
+<span class="line"><span>9. 讲 RequestState.apply_staged_writes() 把哪几列一次性兑现，</span></span>
+<span class="line"><span>   以及它在 step 流程里的调用时机。</span></span>
+<span class="line"><span></span></span>
+<span class="line"><span>=== 第三部分：差异收敛 ===</span></span>
+<span class="line"><span>10. 一张表对比：同一个状态列（挑 block table、all_token_ids、num_computed_tokens</span></span>
+<span class="line"><span>    这三个代表）在 V1 和 V2 各自用什么机制、每步的 H2D 字节数、kernel launch 次数、</span></span>
+<span class="line"><span>    显存占用。</span></span>
+<span class="line"><span>11. 回答：V2 为什么要把一种机制拆成三种？分类的依据是什么（大小？访问模式？读写方？）</span></span>
+<span class="line"><span>12. 回答：V1 的 CpuGpuBuffer 有没有办法在不改整体架构的前提下获得 StagedWriteTensor</span></span>
+<span class="line"><span>    的收益？如果不能，卡在哪？（这条用来确认第 04 章的解耦是前提条件。）</span></span>
+<span class="line"><span>13. 对照 docs/design/model_runner_v2.md 第 3、4 节，</span></span>
+<span class="line"><span>    指出文档里的示意代码和实际实现有哪些出入，以及出入的原因。</span></span>
+<span class="line"><span></span></span>
+<span class="line"><span>约束：</span></span>
+<span class="line"><span>- 这是一次 V1 与 V2 的对比，不是 V1 代码导读。任何只讲 V1 内部细节而不落到</span></span>
+<span class="line"><span>  "V2 把它改成了什么、为什么" 的段落，请直接砍掉。</span></span>
+<span class="line"><span>- 只依据我给的仓库里的真实代码回答，不要凭记忆补全 vLLM 历史版本的行为。</span></span>
+<span class="line"><span>- 每个结论都要同时给出 V1 和 V2 的 文件路径:行号；只找到一边就明说另一边没找到。</span></span>
+<span class="line"><span>- 讲 Triton kernel 时必须说清楚 program_id 的维度含义。</span></span>
+<span class="line"><span>- 区分 CPU numpy 视图（.np）、CPU 张量（.cpu）、UVA view（.uva()）、纯 GPU 张量，</span></span>
+<span class="line"><span>  每次提到都要写清楚是哪一个。</span></span>
+<span class="line"><span>- 先给 10 行以内的结论，再展开细节。</span></span>
+<span class="line"><span>- 不要贴超过 40 行的大段源码，只贴关键几行并解释。</span></span></code></pre> </div> </article>  </main> <footer class="site-footer">© 2026 caocheng</footer> </div> <script>
+      (function () {
+        var button = document.getElementById('theme-toggle');
+        if (!button) return;
+        var colors = { light: '#f4f0e8', dark: '#141210' };
+        var sync = function (theme) {
+          document.documentElement.dataset.theme = theme;
+          localStorage.setItem('theme', theme);
+          button.setAttribute('aria-pressed', theme === 'dark' ? 'true' : 'false');
+          var meta = document.querySelector('meta[name="theme-color"]');
+          if (meta) meta.setAttribute('content', colors[theme]);
+        };
+        button.addEventListener('click', function () {
+          var next = document.documentElement.dataset.theme === 'dark' ? 'light' : 'dark';
+          sync(next);
+        });
+      })();
+    </script> </body> </html> <script type="module" src="/_astro/_slug_.astro_astro_type_script_index_0_lang.Dj5ilyM3.js"></script>

@@ -1,0 +1,107 @@
+<!DOCTYPE html><html lang="zh-CN"> <head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>指标、方向、日志关键字 · Pinocchio</title><meta name="description" content="先定「这次看哪类病」，再按表去日志里切片。不要把 decode 气泡的关键字拿去扫 TTFT。"><meta name="author" content="caocheng"><meta name="theme-color" content="#f4f0e8"><link rel="canonical" href="https://heckletbot.github.io/posts/reasoning-framework-analysis-log-analyze-01-metrics-keywords/"><link rel="icon" href="/favicon.svg" type="image/svg+xml"><meta property="og:type" content="article"><meta property="og:title" content="指标、方向、日志关键字 · Pinocchio"><meta property="og:description" content="先定「这次看哪类病」，再按表去日志里切片。不要把 decode 气泡的关键字拿去扫 TTFT。"><meta property="og:url" content="https://heckletbot.github.io/posts/reasoning-framework-analysis-log-analyze-01-metrics-keywords/"><meta property="og:site_name" content="Pinocchio"><meta property="og:locale" content="zh_CN"><script>
+      (function () {
+        var stored = localStorage.getItem('theme');
+        var theme = stored === 'light' || stored === 'dark'
+          ? stored
+          : (window.matchMedia('(prefers-color-scheme: dark)').matches ? 'dark' : 'light');
+        document.documentElement.dataset.theme = theme;
+        var meta = document.querySelector('meta[name="theme-color"]');
+        if (meta) meta.setAttribute('content', theme === 'dark' ? '#141210' : '#f4f0e8');
+      })();
+    </script><link rel="stylesheet" href="/_astro/about.D8P7ObAV.css"></head> <body> <a class="skip" href="#content">跳到正文</a> <div class="shell"> <header class="site-header"> <a class="brand" href="/"> <span class="brand-mark">P</span> <span class="brand-name">Pinocchio</span> </a> <nav class="nav" aria-label="站内"> <a href="/">文章</a><a href="/archive/">归档</a> <button id="theme-toggle" class="theme-toggle" type="button" aria-label="切换浅色或深色外观" aria-pressed="false"> <svg class="icon-moon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" aria-hidden="true"> <path d="M21 14.5A8.5 8.5 0 1 1 9.5 3 7 7 0 0 0 21 14.5z" stroke-linejoin="round"></path> </svg> <svg class="icon-sun" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" aria-hidden="true"> <circle cx="12" cy="12" r="4"></circle> <path d="M12 3v1.5M12 19.5V21M4.9 4.9l1.1 1.1M18 18l1.1 1.1M3 12h1.5M19.5 12H21M4.9 19.1 6 18M18 6l1.1-1.1" stroke-linecap="round"></path> </svg> </button> </nav> </header> <main id="content">  <article> <header class="post-header"> <p class="post-kicker"> <time datetime="2026-08-27">2026年08月27日</time>  ·   <a href="/tags/推理/">推理</a>  </p> <h1 class="post-title">指标、方向、日志关键字</h1> </header>  <div class="prose"> <p>先定「这次看哪类病」，再按表去日志里切片。不要把 decode 气泡的关键字拿去扫 TTFT。</p>
+<hr>
+<h2 id="指标和总分析同一套这里补日志侧">指标（和总分析同一套，这里补日志侧）</h2>
+<table>
+<thead>
+<tr>
+<th>指标</th>
+<th>含义</th>
+<th>日志/bench 上常往哪想</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>TTFT</td>
+<td>首 token</td>
+<td>prefill、调度 waiting、<strong>Host 预处理</strong>（多模态尤其）</td>
+</tr>
+<tr>
+<td>TPOT</td>
+<td>每输出 token</td>
+<td>decode batch、schedule、KV 是否把 batch 打散</td>
+</tr>
+<tr>
+<td>Throughput</td>
+<td>QPS 或 tok/s</td>
+<td>batch 组不满、KV 不够、preempt</td>
+</tr>
+<tr>
+<td>E2E</td>
+<td>端到端</td>
+<td>上面几段的加总，先拆不要先揉</td>
+</tr>
+<tr>
+<td>Decode Bubble</td>
+<td>decode 段设备空转</td>
+<td>idle/gap、组 batch 失败、KV preempt 后重算</td>
+</tr>
+</tbody>
+</table>
+<hr>
+<h2 id="方向--关键字">方向 → 关键字</h2>
+<table>
+<thead>
+<tr>
+<th>调优方向</th>
+<th>日志里先搜</th>
+<th>对上总分析的哪一跳</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>decode 气泡</td>
+<td><code>profiling</code>、<code>bubble</code>、<code>idle</code>、<code>gap</code>；decode 时间分布</td>
+<td>Scheduling Bound；P/D 互抢</td>
+</tr>
+<tr>
+<td>TTFT 过高</td>
+<td><code>prefill</code>、<code>scheduler</code>、<code>waiting</code>；首 token</td>
+<td>排队 vs Prefill vs <strong>进模型前的 Host</strong></td>
+</tr>
+<tr>
+<td>throughput 低</td>
+<td><code>batch_size</code>、<code>kv_cache</code>、<code>preempted</code>、<code>block_manager</code></td>
+<td>Framework Bound</td>
+</tr>
+<tr>
+<td>KV 问题</td>
+<td><code>cache_hit</code>、<code>evict</code>、<code>swap</code>、<code>preempted</code></td>
+<td>显存/缓存策略</td>
+</tr>
+</tbody>
+</table>
+<p>三类来源分开读，不要混成一段 stdout：</p>
+<ol>
+<li><strong>Profiling 文本</strong>：decode 空闲段、P/D 时间占比。</li>
+<li><strong>引擎日志</strong>：命中率、preempt 频率、batch 曲线。</li>
+<li><strong>Benchmark</strong>：吞吐和时延分位；对比两轮时只看同一负载。文件命名和「升/降算收益」见 <a href="/posts/reasoning-framework-analysis-log-analyze-05-benchmark-compare/">05-benchmark-compare.md</a>。</li>
+</ol>
+<p>TTFT 高时，多模态请求要先问：时间是耗在 <strong>下图/解码图</strong> 还是 tokenizer 之后的 Prefill。关键字表里没有 <code>PIL</code>/<code>download</code>/<code>media</code> 时，自己补 Host 预处理这一跳。</p>
+<p>下一篇：<a href="/posts/reasoning-framework-analysis-log-analyze-02-code-map/">代码落点</a>。</p> </div> </article>  </main> <footer class="site-footer">© 2026 caocheng</footer> </div> <script>
+      (function () {
+        var button = document.getElementById('theme-toggle');
+        if (!button) return;
+        var colors = { light: '#f4f0e8', dark: '#141210' };
+        var sync = function (theme) {
+          document.documentElement.dataset.theme = theme;
+          localStorage.setItem('theme', theme);
+          button.setAttribute('aria-pressed', theme === 'dark' ? 'true' : 'false');
+          var meta = document.querySelector('meta[name="theme-color"]');
+          if (meta) meta.setAttribute('content', colors[theme]);
+        };
+        button.addEventListener('click', function () {
+          var next = document.documentElement.dataset.theme === 'dark' ? 'light' : 'dark';
+          sync(next);
+        });
+      })();
+    </script> </body> </html> <script type="module" src="/_astro/_slug_.astro_astro_type_script_index_0_lang.Dj5ilyM3.js"></script>

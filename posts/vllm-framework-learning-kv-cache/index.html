@@ -1,0 +1,90 @@
+<!DOCTYPE html><html lang="zh-CN"> <head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>KV cache：分配、APC、事件和 Connector · Pinocchio</title><meta name="description" content="目标：对这套缓存系统建立整体认识，并把几处关键实现讲清楚。主要代码在 vLLM V1 的 vllm/v1/core/。"><meta name="author" content="caocheng"><meta name="theme-color" content="#f4f0e8"><link rel="canonical" href="https://heckletbot.github.io/posts/vllm-framework-learning-kv-cache/"><link rel="icon" href="/favicon.svg" type="image/svg+xml"><meta property="og:type" content="article"><meta property="og:title" content="KV cache：分配、APC、事件和 Connector · Pinocchio"><meta property="og:description" content="目标：对这套缓存系统建立整体认识，并把几处关键实现讲清楚。主要代码在 vLLM V1 的 vllm/v1/core/。"><meta property="og:url" content="https://heckletbot.github.io/posts/vllm-framework-learning-kv-cache/"><meta property="og:site_name" content="Pinocchio"><meta property="og:locale" content="zh_CN"><script>
+      (function () {
+        var stored = localStorage.getItem('theme');
+        var theme = stored === 'light' || stored === 'dark'
+          ? stored
+          : (window.matchMedia('(prefers-color-scheme: dark)').matches ? 'dark' : 'light');
+        document.documentElement.dataset.theme = theme;
+        var meta = document.querySelector('meta[name="theme-color"]');
+        if (meta) meta.setAttribute('content', theme === 'dark' ? '#141210' : '#f4f0e8');
+      })();
+    </script><link rel="stylesheet" href="/_astro/about.D8P7ObAV.css"></head> <body> <a class="skip" href="#content">跳到正文</a> <div class="shell"> <header class="site-header"> <a class="brand" href="/"> <span class="brand-mark">P</span> <span class="brand-name">Pinocchio</span> </a> <nav class="nav" aria-label="站内"> <a href="/">文章</a><a href="/archive/">归档</a> <button id="theme-toggle" class="theme-toggle" type="button" aria-label="切换浅色或深色外观" aria-pressed="false"> <svg class="icon-moon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" aria-hidden="true"> <path d="M21 14.5A8.5 8.5 0 1 1 9.5 3 7 7 0 0 0 21 14.5z" stroke-linejoin="round"></path> </svg> <svg class="icon-sun" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" aria-hidden="true"> <circle cx="12" cy="12" r="4"></circle> <path d="M12 3v1.5M12 19.5V21M4.9 4.9l1.1 1.1M18 18l1.1 1.1M3 12h1.5M19.5 12H21M4.9 19.1 6 18M18 6l1.1-1.1" stroke-linecap="round"></path> </svg> </button> </nav> </header> <main id="content">  <article> <header class="post-header"> <p class="post-kicker"> <time datetime="2026-12-23">2026年12月23日</time>  ·   <a href="/tags/vLLM/">vLLM</a>  </p> <h1 class="post-title">KV cache：分配、APC、事件和 Connector</h1> </header>  <div class="prose"> <p>目标：对这套缓存系统建立整体认识，并把几处关键实现讲清楚。主要代码在 vLLM V1 的 <code>vllm/v1/core/</code>。</p>
+<p>围绕 cache 的功能有四块：</p>
+<table>
+<thead>
+<tr>
+<th>功能</th>
+<th>做什么</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td><code>KVCacheManager</code></td>
+<td>分配、释放、查询 block</td>
+</tr>
+<tr>
+<td>APC</td>
+<td>用查询到的命中，让已经算过的前缀不再重算。不同 attention / 状态类型的命中规则不同</td>
+</tr>
+<tr>
+<td>KV event</td>
+<td>缓存状态变化后，经 ZMQ 主动发给外部</td>
+</tr>
+<tr>
+<td>KV connector</td>
+<td>在 PD 之间、Host 和 Device 之间传递 KV cache</td>
+</tr>
+</tbody>
+</table>
+<table>
+<thead>
+<tr>
+<th>文档</th>
+<th>内容</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td><a href="/posts/vllm-framework-learning-kv-cache-01-overview/">01-overview.md</a></td>
+<td>四块功能怎么接在一次请求上</td>
+</tr>
+<tr>
+<td><a href="/posts/vllm-framework-learning-kv-cache-02-block-lifecycle/">02-block-lifecycle.md</a></td>
+<td><code>KvCacheBlock</code> 的分配、命中、释放和淘汰</td>
+</tr>
+<tr>
+<td><a href="/posts/vllm-framework-learning-kv-cache-03-kv-events/">03-kv-events.md</a></td>
+<td><code>BlockStored</code> 怎么进队列、怎么经 ZMQ 发出去</td>
+</tr>
+<tr>
+<td><a href="/posts/vllm-framework-learning-kv-cache-04-hybrid-restore/">04-hybrid-restore.md</a></td>
+<td>多 group 的共同恢复边界；SWA 和 GDN 为什么不能按同一种“尾部”理解</td>
+</tr>
+<tr>
+<td><a href="/posts/vllm-framework-learning-kv-cache-05-managers/">05-managers.md</a></td>
+<td>11 个可注册的 manager，以及 Group / Layer / Plane / Block</td>
+</tr>
+<tr>
+<td><a href="/posts/vllm-framework-learning-kv-cache-06-connector/">06-connector.md</a></td>
+<td>Connector 的 Scheduler / Worker 接口，以及 Ascend Mooncake 的收发线程</td>
+</tr>
+</tbody>
+</table>
+<p>建议顺序：先读 01、02，再读 04 和 05，最后读 03 和 06。事件和 Connector 都建立在 block 生命周期上。</p> </div> </article>  </main> <footer class="site-footer">© 2026 caocheng</footer> </div> <script>
+      (function () {
+        var button = document.getElementById('theme-toggle');
+        if (!button) return;
+        var colors = { light: '#f4f0e8', dark: '#141210' };
+        var sync = function (theme) {
+          document.documentElement.dataset.theme = theme;
+          localStorage.setItem('theme', theme);
+          button.setAttribute('aria-pressed', theme === 'dark' ? 'true' : 'false');
+          var meta = document.querySelector('meta[name="theme-color"]');
+          if (meta) meta.setAttribute('content', colors[theme]);
+        };
+        button.addEventListener('click', function () {
+          var next = document.documentElement.dataset.theme === 'dark' ? 'light' : 'dark';
+          sync(next);
+        });
+      })();
+    </script> </body> </html> <script type="module" src="/_astro/_slug_.astro_astro_type_script_index_0_lang.Dj5ilyM3.js"></script>

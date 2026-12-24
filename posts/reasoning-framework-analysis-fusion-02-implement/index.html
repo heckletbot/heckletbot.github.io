@@ -1,0 +1,72 @@
+<!DOCTYPE html><html lang="zh-CN"> <head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>实现：编程模型、片上层次、tiling · Pinocchio</title><meta name="description" content="阶段 2–4：定融哪些 op、数据走哪条路、用哪种 kernel、怎么切 tile。"><meta name="author" content="caocheng"><meta name="theme-color" content="#f4f0e8"><link rel="canonical" href="https://heckletbot.github.io/posts/reasoning-framework-analysis-fusion-02-implement/"><link rel="icon" href="/favicon.svg" type="image/svg+xml"><meta property="og:type" content="article"><meta property="og:title" content="实现：编程模型、片上层次、tiling · Pinocchio"><meta property="og:description" content="阶段 2–4：定融哪些 op、数据走哪条路、用哪种 kernel、怎么切 tile。"><meta property="og:url" content="https://heckletbot.github.io/posts/reasoning-framework-analysis-fusion-02-implement/"><meta property="og:site_name" content="Pinocchio"><meta property="og:locale" content="zh_CN"><script>
+      (function () {
+        var stored = localStorage.getItem('theme');
+        var theme = stored === 'light' || stored === 'dark'
+          ? stored
+          : (window.matchMedia('(prefers-color-scheme: dark)').matches ? 'dark' : 'light');
+        document.documentElement.dataset.theme = theme;
+        var meta = document.querySelector('meta[name="theme-color"]');
+        if (meta) meta.setAttribute('content', theme === 'dark' ? '#141210' : '#f4f0e8');
+      })();
+    </script><link rel="stylesheet" href="/_astro/about.D8P7ObAV.css"></head> <body> <a class="skip" href="#content">跳到正文</a> <div class="shell"> <header class="site-header"> <a class="brand" href="/"> <span class="brand-mark">P</span> <span class="brand-name">Pinocchio</span> </a> <nav class="nav" aria-label="站内"> <a href="/">文章</a><a href="/archive/">归档</a> <button id="theme-toggle" class="theme-toggle" type="button" aria-label="切换浅色或深色外观" aria-pressed="false"> <svg class="icon-moon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" aria-hidden="true"> <path d="M21 14.5A8.5 8.5 0 1 1 9.5 3 7 7 0 0 0 21 14.5z" stroke-linejoin="round"></path> </svg> <svg class="icon-sun" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" aria-hidden="true"> <circle cx="12" cy="12" r="4"></circle> <path d="M12 3v1.5M12 19.5V21M4.9 4.9l1.1 1.1M18 18l1.1 1.1M3 12h1.5M19.5 12H21M4.9 19.1 6 18M18 6l1.1-1.1" stroke-linecap="round"></path> </svg> </button> </nav> </header> <main id="content">  <article> <header class="post-header"> <p class="post-kicker"> <time datetime="2026-08-27">2026年08月27日</time>  ·   <a href="/tags/推理/">推理</a>  </p> <h1 class="post-title">实现：编程模型、片上层次、tiling</h1> </header> <nav class="toc" aria-label="目录"> <p>目录</p> <ol> <li> <a href="#选编程模型">选编程模型</a> </li><li> <a href="#片上层次顺着说">片上层次（顺着说）</a> </li><li> <a href="#tiling-硬约束">Tiling 硬约束</a> </li> </ol> </nav> <div class="prose"> <p>阶段 2–4：定融哪些 op、数据走哪条路、用哪种 kernel、怎么切 tile。</p>
+<hr>
+<h2 id="选编程模型">选编程模型</h2>
+<pre class="astro-code astro-code-themes github-light github-dark-dimmed" style="background-color:#fff;--shiki-dark-bg:#22272e;color:#24292e;--shiki-dark:#adbac7; overflow-x: auto;" tabindex="0" data-language="plaintext"><code><span class="line"><span>有 Matmul？</span></span>
+<span class="line"><span> ├ 后面紧跟 Vector → __mix__(1,2)  CV</span></span>
+<span class="line"><span> └ 否则 → 纯 Cube</span></span>
+<span class="line"><span>无 Matmul？</span></span>
+<span class="line"><span> ├ 规则密集 → SIMD __vector__ / __aicore__</span></span>
+<span class="line"><span> ├ 仅 3510 且稀疏/乱跳 → SIMT __global__</span></span>
+<span class="line"><span> └ 标量/IO → AI-CPU</span></span></code></pre>
+<p>Matmul <strong>不要</strong>走 SIMT。CV 只在解耦架构（2201+）。<code>__mix__(1,2)</code> 是 Vector 偏重的默认配比。</p>
+<p>SIMD 标准节奏：CopyIn → Compute → CopyOut。<code>TQue</code> depth=2 才是 DoubleBuffer（copy≈compute 时 Vector 利用率才从约 1/3 拉起来）；depth=0 是高迭代 inplace。<code>EnQue/DeQue</code> 管写后读，<code>Alloc/Free</code> 管读后写。</p>
+<hr>
+<h2 id="片上层次顺着说">片上层次（顺着说）</h2>
+<p>GM ⇄ L1 ⇄ L0A/L0B → Cube → L0C →（Fixpipe）→ UB → Vector → GM。</p>
+<ul>
+<li>CV 吃的是 <strong>L0C→UB</strong>，不是 Matmul 写 GM 再读回来做激活。</li>
+<li>通算吃的是通信轮次与 Matmul tile 重叠，不是这条 L0C 路径。</li>
+<li>UB 每 AIV 大约 256KB，32 字节对齐。3510 有 Regbase 寄存器。</li>
+</ul>
+<p>一个 AI Core：Scalar 发指令，AIV 做 Vector，AIC 做 Cube，MTE 搬数。耦合（2002/3002）Cube/Vector 同址；解耦后核间 2201 走 GM、3510 走 SSBuffer。</p>
+<hr>
+<h2 id="tiling-硬约束">Tiling 硬约束</h2>
+<table>
+<thead>
+<tr>
+<th>层</th>
+<th>切什么</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>多核</td>
+<td>全局 M/K/N → <code>singleCoreM/K/N</code></td>
+</tr>
+<tr>
+<td>核内</td>
+<td>片上能放下 → <code>baseM/baseN/baseK</code></td>
+</tr>
+</tbody>
+</table>
+<p>CV：<strong><code>GetTensorC</code> 进 UB 时 <code>baseM * baseN * sizeof(dtype)</code> ≤ UB</strong>。切太大，融合假设不成立，中间量回流 GM。</p>
+<p>Host 用 <code>MultiCoreMatmulTiling</code>，buffer 用 <code>GetCoreMemSize</code>，<code>SetBufferSpace(-1,-1,-1)</code> 表示吃满硬件，禁止写死 256KB。Workspace = 用户块 + <code>GetLibApiWorkSpaceSize()</code>。变体用 <code>TILING_KEY_IS</code>（策略×dtype）。Tiling 函数可用 <code>ContextBuilder</code> 单独测。</p>
+<p>Vector 计算优先连续 API（<code>Add(dst,src,count)</code>）；带 mask 的多维 API 会挡住编译器自动融合，Launch 又碎回去。</p>
+<p>下一篇：<a href="/posts/reasoning-framework-analysis-fusion-03-integrate/">接到 vllm-ascend</a>。</p> </div> </article>  </main> <footer class="site-footer">© 2026 caocheng</footer> </div> <script>
+      (function () {
+        var button = document.getElementById('theme-toggle');
+        if (!button) return;
+        var colors = { light: '#f4f0e8', dark: '#141210' };
+        var sync = function (theme) {
+          document.documentElement.dataset.theme = theme;
+          localStorage.setItem('theme', theme);
+          button.setAttribute('aria-pressed', theme === 'dark' ? 'true' : 'false');
+          var meta = document.querySelector('meta[name="theme-color"]');
+          if (meta) meta.setAttribute('content', colors[theme]);
+        };
+        button.addEventListener('click', function () {
+          var next = document.documentElement.dataset.theme === 'dark' ? 'light' : 'dark';
+          sync(next);
+        });
+      })();
+    </script> </body> </html> <script type="module" src="/_astro/_slug_.astro_astro_type_script_index_0_lang.Dj5ilyM3.js"></script>

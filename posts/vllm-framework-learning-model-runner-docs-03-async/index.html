@@ -1,0 +1,397 @@
+<!DOCTYPE html><html lang="zh-CN"> <head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>Async scheduling · Pinocchio</title><meta name="description" content="代码版本：vLLM e80b6c6。代码块里的中文注释是加上的，上游源码里没有。"><meta name="author" content="caocheng"><meta name="theme-color" content="#f4f0e8"><link rel="canonical" href="https://heckletbot.github.io/posts/vllm-framework-learning-model-runner-docs-03-async/"><link rel="icon" href="/favicon.svg" type="image/svg+xml"><meta property="og:type" content="article"><meta property="og:title" content="Async scheduling · Pinocchio"><meta property="og:description" content="代码版本：vLLM e80b6c6。代码块里的中文注释是加上的，上游源码里没有。"><meta property="og:url" content="https://heckletbot.github.io/posts/vllm-framework-learning-model-runner-docs-03-async/"><meta property="og:site_name" content="Pinocchio"><meta property="og:locale" content="zh_CN"><script>
+      (function () {
+        var stored = localStorage.getItem('theme');
+        var theme = stored === 'light' || stored === 'dark'
+          ? stored
+          : (window.matchMedia('(prefers-color-scheme: dark)').matches ? 'dark' : 'light');
+        document.documentElement.dataset.theme = theme;
+        var meta = document.querySelector('meta[name="theme-color"]');
+        if (meta) meta.setAttribute('content', theme === 'dark' ? '#141210' : '#f4f0e8');
+      })();
+    </script><link rel="stylesheet" href="/_astro/about.D8P7ObAV.css"></head> <body> <a class="skip" href="#content">跳到正文</a> <div class="shell"> <header class="site-header"> <a class="brand" href="/"> <span class="brand-mark">P</span> <span class="brand-name">Pinocchio</span> </a> <nav class="nav" aria-label="站内"> <a href="/">文章</a><a href="/archive/">归档</a> <button id="theme-toggle" class="theme-toggle" type="button" aria-label="切换浅色或深色外观" aria-pressed="false"> <svg class="icon-moon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" aria-hidden="true"> <path d="M21 14.5A8.5 8.5 0 1 1 9.5 3 7 7 0 0 0 21 14.5z" stroke-linejoin="round"></path> </svg> <svg class="icon-sun" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" aria-hidden="true"> <circle cx="12" cy="12" r="4"></circle> <path d="M12 3v1.5M12 19.5V21M4.9 4.9l1.1 1.1M18 18l1.1 1.1M3 12h1.5M19.5 12H21M4.9 19.1 6 18M18 6l1.1-1.1" stroke-linecap="round"></path> </svg> </button> </nav> </header> <main id="content">  <article> <header class="post-header"> <p class="post-kicker"> <time datetime="2026-12-23">2026年12月23日</time>  ·   <a href="/tags/vLLM/">vLLM</a>  </p> <h1 class="post-title">Async scheduling</h1> </header> <nav class="toc" aria-label="目录"> <p>目录</p> <ol> <li> <a href="#队列没满就先排下一批">队列没满就先排下一批</a> </li><li> <a href="#v1-还是要等">V1 还是要等</a> </li><li> <a href="#v2-的-pool">V2 的 pool</a> </li><li> <a href="#d2h-不在主线程等">D2H 不在主线程等</a> </li><li> <a href="#对照">对照</a> </li><li> <a href="#staged-write-tensor">Staged write tensor</a> </li><li class="toc-sub"> <a href="#v1">V1</a> </li><li class="toc-sub"> <a href="#v2">V2</a> </li><li class="toc-sub"> <a href="#区别">区别</a> </li> </ol> </nav> <div class="prose"> <p>代码版本：<a href="https://github.com/vllm-project/vllm/commit/e80b6c642f21fd5b24439825592f5b9ced36add8">vLLM <code>e80b6c6</code></a>。代码块里的中文注释是加上的，上游源码里没有。</p>
+<p>异步调度的核心是：上一批还在 GPU 上执行时，CPU 就开始准备和提交下一批，不必每提交一批都等待结果。</p>
+<p><code>step_with_batch_queue</code> 通过队列管理这些“已提交、尚未取回结果”的批次：</p>
+<ul>
+<li>队列还有空位：调度并提交新批次，暂时不等结果。</li>
+<li>队列已满，或者没有新批次可提交：调用 <code>future.result()</code>，取回最早提交的批次结果；如果还没完成，就在这里等待。</li>
+</ul>
+<p>为了让这个流程持续推进，Worker 还需要解决两个问题：</p>
+<ul>
+<li>输入缓冲区不能被提前覆盖。上一批 GPU 仍在读取的数据，要等它用完后才能改写；下一批可以使用另一块缓冲区。</li>
+<li>结果回传不能阻塞执行线程。将结果从 GPU 拷回 CPU（D2H）的等待交给输出线程，让 Worker 主线程继续处理下一批。</li>
+</ul>
+<p>这里重叠的主要是 CPU 的准备工作、GPU 的计算和结果回传。</p>
+<p><code>step_with_batch_queue</code> 里队列没满就 <code>schedule</code>，再 <code>execute_model(non_block=True)</code>，然后 <code>return None</code>。这一步不取模型输出。队列满了才 <code>future.result()</code>，那时才等到上一批的结果。</p>
+<pre class="mermaid">flowchart TD
+  sched["scheduler.schedule 下一批"] --> exec["execute_model，non_block=True"]
+  exec --> full{"batch queue 满了?"}
+  full -->|没满| ret["return None，不取输出"]
+  ret --> sched
+  full -->|满了| wait["future.result，这时才 get_output"]
+  wait --> update["scheduler.update_from_output"]</pre>
+<h2 id="队列没满就先排下一批">队列没满就先排下一批</h2>
+<p><a href="https://github.com/vllm-project/vllm/blob/e80b6c642f21fd5b24439825592f5b9ced36add8/vllm/v1/engine/core.py#L698-L773"><code>step_with_batch_queue</code></a>：</p>
+<pre class="astro-code astro-code-themes github-light github-dark-dimmed" style="background-color:#fff;--shiki-dark-bg:#22272e;color:#24292e;--shiki-dark:#adbac7; overflow-x: auto;" tabindex="0" data-language="python"><code><span class="line"><span style="color:#D73A49;--shiki-dark:#F47067">def</span><span style="color:#6F42C1;--shiki-dark:#DCBDFB"> step_with_batch_queue</span><span style="color:#24292E;--shiki-dark:#ADBAC7">(self):</span></span>
+<span class="line"><span style="color:#032F62;--shiki-dark:#96D0FF">    """Schedule and execute batches with the batch queue.</span></span>
+<span class="line"><span style="color:#032F62;--shiki-dark:#96D0FF">    1. Try to schedule a new batch if the batch queue is not full.</span></span>
+<span class="line"><span style="color:#032F62;--shiki-dark:#96D0FF">    If a new batch is scheduled, directly return an empty engine core</span></span>
+<span class="line"><span style="color:#032F62;--shiki-dark:#96D0FF">    output. In other words, fulfilling the batch queue has a higher priority</span></span>
+<span class="line"><span style="color:#032F62;--shiki-dark:#96D0FF">    than getting model outputs.</span></span>
+<span class="line"><span style="color:#032F62;--shiki-dark:#96D0FF">    # 队列没满时，填队列比取模型输出优先。</span></span>
+<span class="line"><span style="color:#032F62;--shiki-dark:#96D0FF">    2. If there is no new scheduled batch, meaning that the batch queue</span></span>
+<span class="line"><span style="color:#032F62;--shiki-dark:#96D0FF">    is full or no other requests can be scheduled, we block until the first</span></span>
+<span class="line"><span style="color:#032F62;--shiki-dark:#96D0FF">    batch in the job queue is finished.</span></span>
+<span class="line"><span style="color:#032F62;--shiki-dark:#96D0FF">    3. Update the scheduler from the output.</span></span>
+<span class="line"><span style="color:#032F62;--shiki-dark:#96D0FF">    """</span></span>
+<span class="line"><span style="color:#24292E;--shiki-dark:#ADBAC7">    batch_queue </span><span style="color:#D73A49;--shiki-dark:#F47067">=</span><span style="color:#005CC5;--shiki-dark:#6CB6FF"> self</span><span style="color:#24292E;--shiki-dark:#ADBAC7">.batch_queue</span></span>
+<span class="line"><span style="color:#D73A49;--shiki-dark:#F47067">    assert</span><span style="color:#24292E;--shiki-dark:#ADBAC7"> batch_queue </span><span style="color:#D73A49;--shiki-dark:#F47067">is</span><span style="color:#D73A49;--shiki-dark:#F47067"> not</span><span style="color:#005CC5;--shiki-dark:#6CB6FF"> None</span></span>
+<span class="line"><span style="color:#D73A49;--shiki-dark:#F47067">    assert</span><span style="color:#005CC5;--shiki-dark:#6CB6FF"> len</span><span style="color:#24292E;--shiki-dark:#ADBAC7">(batch_queue) </span><span style="color:#D73A49;--shiki-dark:#F47067">&#x3C;</span><span style="color:#005CC5;--shiki-dark:#6CB6FF"> self</span><span style="color:#24292E;--shiki-dark:#ADBAC7">.batch_queue_size</span></span>
+<span class="line"></span>
+<span class="line"><span style="color:#24292E;--shiki-dark:#ADBAC7">    model_executed </span><span style="color:#D73A49;--shiki-dark:#F47067">=</span><span style="color:#005CC5;--shiki-dark:#6CB6FF"> False</span></span>
+<span class="line"><span style="color:#24292E;--shiki-dark:#ADBAC7">    deferred_scheduler_output </span><span style="color:#D73A49;--shiki-dark:#F47067">=</span><span style="color:#005CC5;--shiki-dark:#6CB6FF"> None</span></span>
+<span class="line"><span style="color:#D73A49;--shiki-dark:#F47067">    if</span><span style="color:#005CC5;--shiki-dark:#6CB6FF"> self</span><span style="color:#24292E;--shiki-dark:#ADBAC7">.scheduler.has_requests():</span></span>
+<span class="line"><span style="color:#24292E;--shiki-dark:#ADBAC7">        scheduler_output </span><span style="color:#D73A49;--shiki-dark:#F47067">=</span><span style="color:#005CC5;--shiki-dark:#6CB6FF"> self</span><span style="color:#24292E;--shiki-dark:#ADBAC7">.scheduler.schedule(</span><span style="color:#005CC5;--shiki-dark:#6CB6FF">self</span><span style="color:#24292E;--shiki-dark:#ADBAC7">._should_throttle_prefills())</span></span>
+<span class="line"><span style="color:#D73A49;--shiki-dark:#F47067">        with</span><span style="color:#005CC5;--shiki-dark:#6CB6FF"> self</span><span style="color:#24292E;--shiki-dark:#ADBAC7">.log_error_detail(scheduler_output):</span></span>
+<span class="line"><span style="color:#24292E;--shiki-dark:#ADBAC7">            exec_future </span><span style="color:#D73A49;--shiki-dark:#F47067">=</span><span style="color:#005CC5;--shiki-dark:#6CB6FF"> self</span><span style="color:#24292E;--shiki-dark:#ADBAC7">.model_executor.execute_model(</span></span>
+<span class="line"><span style="color:#24292E;--shiki-dark:#ADBAC7">                scheduler_output, </span><span style="color:#E36209;--shiki-dark:#F69D50">non_block</span><span style="color:#D73A49;--shiki-dark:#F47067">=</span><span style="color:#005CC5;--shiki-dark:#6CB6FF">True</span></span>
+<span class="line"><span style="color:#24292E;--shiki-dark:#ADBAC7">            )</span></span>
+<span class="line"><span style="color:#6A737D;--shiki-dark:#768390">        # 把这一批交给 worker 后不等结果。</span></span>
+<span class="line"><span style="color:#D73A49;--shiki-dark:#F47067">        if</span><span style="color:#D73A49;--shiki-dark:#F47067"> not</span><span style="color:#005CC5;--shiki-dark:#6CB6FF"> self</span><span style="color:#24292E;--shiki-dark:#ADBAC7">.is_mm_encoder_only:</span></span>
+<span class="line"><span style="color:#24292E;--shiki-dark:#ADBAC7">            model_executed </span><span style="color:#D73A49;--shiki-dark:#F47067">=</span><span style="color:#24292E;--shiki-dark:#ADBAC7"> scheduler_output.total_num_scheduled_tokens </span><span style="color:#D73A49;--shiki-dark:#F47067">></span><span style="color:#005CC5;--shiki-dark:#6CB6FF"> 0</span></span>
+<span class="line"></span>
+<span class="line"><span style="color:#D73A49;--shiki-dark:#F47067">        if</span><span style="color:#005CC5;--shiki-dark:#6CB6FF"> self</span><span style="color:#24292E;--shiki-dark:#ADBAC7">.is_pooling_model </span><span style="color:#D73A49;--shiki-dark:#F47067">or</span><span style="color:#D73A49;--shiki-dark:#F47067"> not</span><span style="color:#24292E;--shiki-dark:#ADBAC7"> model_executed:</span></span>
+<span class="line"><span style="color:#24292E;--shiki-dark:#ADBAC7">            future </span><span style="color:#D73A49;--shiki-dark:#F47067">=</span><span style="color:#24292E;--shiki-dark:#ADBAC7"> cast(Future[ModelRunnerOutput], exec_future)</span></span>
+<span class="line"><span style="color:#D73A49;--shiki-dark:#F47067">        else</span><span style="color:#24292E;--shiki-dark:#ADBAC7">:</span></span>
+<span class="line"><span style="color:#D73A49;--shiki-dark:#F47067">            if</span><span style="color:#D73A49;--shiki-dark:#F47067"> not</span><span style="color:#24292E;--shiki-dark:#ADBAC7"> scheduler_output.pending_structured_output_tokens:</span></span>
+<span class="line"><span style="color:#24292E;--shiki-dark:#ADBAC7">                grammar_output </span><span style="color:#D73A49;--shiki-dark:#F47067">=</span><span style="color:#005CC5;--shiki-dark:#6CB6FF"> self</span><span style="color:#24292E;--shiki-dark:#ADBAC7">.scheduler.get_grammar_bitmask(scheduler_output)</span></span>
+<span class="line"><span style="color:#24292E;--shiki-dark:#ADBAC7">                future </span><span style="color:#D73A49;--shiki-dark:#F47067">=</span><span style="color:#005CC5;--shiki-dark:#6CB6FF"> self</span><span style="color:#24292E;--shiki-dark:#ADBAC7">.model_executor.sample_tokens(</span></span>
+<span class="line"><span style="color:#24292E;--shiki-dark:#ADBAC7">                    grammar_output, </span><span style="color:#E36209;--shiki-dark:#F69D50">non_block</span><span style="color:#D73A49;--shiki-dark:#F47067">=</span><span style="color:#005CC5;--shiki-dark:#6CB6FF">True</span></span>
+<span class="line"><span style="color:#24292E;--shiki-dark:#ADBAC7">                )</span></span>
+<span class="line"><span style="color:#D73A49;--shiki-dark:#F47067">            else</span><span style="color:#24292E;--shiki-dark:#ADBAC7">:</span></span>
+<span class="line"><span style="color:#6A737D;--shiki-dark:#768390">                # 还要等上一批的 token 才能 sample。这批先不放进队列。</span></span>
+<span class="line"><span style="color:#24292E;--shiki-dark:#ADBAC7">                deferred_scheduler_output </span><span style="color:#D73A49;--shiki-dark:#F47067">=</span><span style="color:#24292E;--shiki-dark:#ADBAC7"> scheduler_output</span></span>
+<span class="line"></span>
+<span class="line"><span style="color:#D73A49;--shiki-dark:#F47067">        if</span><span style="color:#D73A49;--shiki-dark:#F47067"> not</span><span style="color:#24292E;--shiki-dark:#ADBAC7"> deferred_scheduler_output:</span></span>
+<span class="line"><span style="color:#24292E;--shiki-dark:#ADBAC7">            batch_queue.appendleft((future, scheduler_output, exec_future))</span></span>
+<span class="line"><span style="color:#D73A49;--shiki-dark:#F47067">            if</span><span style="color:#005CC5;--shiki-dark:#6CB6FF"> len</span><span style="color:#24292E;--shiki-dark:#ADBAC7">(batch_queue) </span><span style="color:#D73A49;--shiki-dark:#F47067">&#x3C;</span><span style="color:#005CC5;--shiki-dark:#6CB6FF"> self</span><span style="color:#24292E;--shiki-dark:#ADBAC7">.batch_queue_size </span><span style="color:#D73A49;--shiki-dark:#F47067">and</span><span style="color:#24292E;--shiki-dark:#ADBAC7"> (</span></span>
+<span class="line"><span style="color:#24292E;--shiki-dark:#ADBAC7">                model_executed </span><span style="color:#D73A49;--shiki-dark:#F47067">or</span><span style="color:#005CC5;--shiki-dark:#6CB6FF"> self</span><span style="color:#24292E;--shiki-dark:#ADBAC7">.scheduler.has_requests()</span></span>
+<span class="line"><span style="color:#24292E;--shiki-dark:#ADBAC7">            ):</span></span>
+<span class="line"><span style="color:#6A737D;--shiki-dark:#768390">                # 队列还没满，直接返回。这里不调用 future.result()。</span></span>
+<span class="line"><span style="color:#D73A49;--shiki-dark:#F47067">                return</span><span style="color:#005CC5;--shiki-dark:#6CB6FF"> None</span><span style="color:#24292E;--shiki-dark:#ADBAC7">, model_executed</span></span>
+<span class="line"></span>
+<span class="line"><span style="color:#6A737D;--shiki-dark:#768390">    # 队列满了，或者没有请求可排。</span></span>
+<span class="line"><span style="color:#24292E;--shiki-dark:#ADBAC7">    future, scheduler_output, exec_model_fut </span><span style="color:#D73A49;--shiki-dark:#F47067">=</span><span style="color:#24292E;--shiki-dark:#ADBAC7"> batch_queue.pop()</span></span>
+<span class="line"><span style="color:#24292E;--shiki-dark:#ADBAC7">    model_output </span><span style="color:#D73A49;--shiki-dark:#F47067">=</span><span style="color:#24292E;--shiki-dark:#ADBAC7"> future.result()</span></span>
+<span class="line"><span style="color:#6A737D;--shiki-dark:#768390">    # 这里才进到 get_output()，等到上一批的结果。</span></span></code></pre>
+<p>队列长度就是同时能在飞的批次数。<a href="https://github.com/vllm-project/vllm/blob/e80b6c642f21fd5b24439825592f5b9ced36add8/vllm/v1/engine/core.py#L220"><code>core.py</code></a> 把 <code>batch_queue_size</code> 设成 <code>max_concurrent_batches</code>。<a href="https://github.com/vllm-project/vllm/blob/e80b6c642f21fd5b24439825592f5b9ced36add8/vllm/config/vllm.py#L578-L588"><code>vllm.py</code></a>：</p>
+<pre class="astro-code astro-code-themes github-light github-dark-dimmed" style="background-color:#fff;--shiki-dark-bg:#22272e;color:#24292e;--shiki-dark:#adbac7; overflow-x: auto;" tabindex="0" data-language="python"><code><span class="line"><span style="color:#005CC5;--shiki-dark:#6CB6FF">self</span><span style="color:#24292E;--shiki-dark:#ADBAC7">.batch_queue_size </span><span style="color:#D73A49;--shiki-dark:#F47067">=</span><span style="color:#24292E;--shiki-dark:#ADBAC7"> vllm_config.max_concurrent_batches</span></span>
+<span class="line"></span>
+<span class="line"><span style="color:#D73A49;--shiki-dark:#F47067">def</span><span style="color:#6F42C1;--shiki-dark:#DCBDFB"> max_concurrent_batches</span><span style="color:#24292E;--shiki-dark:#ADBAC7">(self) -> </span><span style="color:#005CC5;--shiki-dark:#6CB6FF">int</span><span style="color:#24292E;--shiki-dark:#ADBAC7">:</span></span>
+<span class="line"><span style="color:#24292E;--shiki-dark:#ADBAC7">    pp_size </span><span style="color:#D73A49;--shiki-dark:#F47067">=</span><span style="color:#005CC5;--shiki-dark:#6CB6FF"> self</span><span style="color:#24292E;--shiki-dark:#ADBAC7">.parallel_config.pipeline_parallel_size</span></span>
+<span class="line"><span style="color:#D73A49;--shiki-dark:#F47067">    if</span><span style="color:#005CC5;--shiki-dark:#6CB6FF"> self</span><span style="color:#24292E;--shiki-dark:#ADBAC7">.scheduler_config.async_scheduling:</span></span>
+<span class="line"><span style="color:#D73A49;--shiki-dark:#F47067">        if</span><span style="color:#005CC5;--shiki-dark:#6CB6FF"> self</span><span style="color:#24292E;--shiki-dark:#ADBAC7">.use_v2_model_runner:</span></span>
+<span class="line"><span style="color:#D73A49;--shiki-dark:#F47067">            return</span><span style="color:#24292E;--shiki-dark:#ADBAC7"> pp_size </span><span style="color:#D73A49;--shiki-dark:#F47067">+</span><span style="color:#005CC5;--shiki-dark:#6CB6FF"> 1</span></span>
+<span class="line"><span style="color:#6A737D;--shiki-dark:#768390">            # async scheduling 且走 V2。pp_size == 1 时就是 2，能重叠两批。</span></span>
+<span class="line"><span style="color:#D73A49;--shiki-dark:#F47067">        if</span><span style="color:#24292E;--shiki-dark:#ADBAC7"> pp_size </span><span style="color:#D73A49;--shiki-dark:#F47067">&#x3C;=</span><span style="color:#005CC5;--shiki-dark:#6CB6FF"> 1</span><span style="color:#24292E;--shiki-dark:#ADBAC7">:</span></span>
+<span class="line"><span style="color:#D73A49;--shiki-dark:#F47067">            return</span><span style="color:#005CC5;--shiki-dark:#6CB6FF"> 2</span></span>
+<span class="line"><span style="color:#6A737D;--shiki-dark:#768390">            # 同一配置下 V1 只有 pp_size &#x3C;= 1 才是 2。</span></span>
+<span class="line"><span style="color:#D73A49;--shiki-dark:#F47067">    return</span><span style="color:#24292E;--shiki-dark:#ADBAC7"> pp_size</span></span></code></pre>
+<p><a href="https://github.com/vllm-project/vllm/blob/e80b6c642f21fd5b24439825592f5b9ced36add8/vllm/v1/worker/gpu/model_runner.py#L242"><code>GPUModelRunner.__init__</code></a> 把这个数交给 pool。<a href="https://github.com/vllm-project/vllm/blob/e80b6c642f21fd5b24439825592f5b9ced36add8/vllm/v1/worker/gpu/buffer_utils.py#L24-L26"><code>set_default_max_concurrency</code></a> 再和 2 取最大。async scheduling 且 V2 时 <code>pp_size + 1</code> 已经不小于 2，所以 pool 的槽数就等于 <code>batch_queue_size</code>。</p>
+<pre class="astro-code astro-code-themes github-light github-dark-dimmed" style="background-color:#fff;--shiki-dark-bg:#22272e;color:#24292e;--shiki-dark:#adbac7; overflow-x: auto;" tabindex="0" data-language="python"><code><span class="line"><span style="color:#24292E;--shiki-dark:#ADBAC7">set_default_max_concurrency(vllm_config.max_concurrent_batches)</span></span>
+<span class="line"></span>
+<span class="line"><span style="color:#D73A49;--shiki-dark:#F47067">def</span><span style="color:#6F42C1;--shiki-dark:#DCBDFB"> set_default_max_concurrency</span><span style="color:#24292E;--shiki-dark:#ADBAC7">(n: </span><span style="color:#005CC5;--shiki-dark:#6CB6FF">int</span><span style="color:#24292E;--shiki-dark:#ADBAC7">) -> </span><span style="color:#005CC5;--shiki-dark:#6CB6FF">None</span><span style="color:#24292E;--shiki-dark:#ADBAC7">:</span></span>
+<span class="line"><span style="color:#D73A49;--shiki-dark:#F47067">    global</span><span style="color:#005CC5;--shiki-dark:#6CB6FF"> _DEFAULT_MAX_CONCURRENCY</span></span>
+<span class="line"><span style="color:#005CC5;--shiki-dark:#6CB6FF">    _DEFAULT_MAX_CONCURRENCY</span><span style="color:#D73A49;--shiki-dark:#F47067"> =</span><span style="color:#005CC5;--shiki-dark:#6CB6FF"> max</span><span style="color:#24292E;--shiki-dark:#ADBAC7">(</span><span style="color:#005CC5;--shiki-dark:#6CB6FF">2</span><span style="color:#24292E;--shiki-dark:#ADBAC7">, n)</span></span>
+<span class="line"><span style="color:#6A737D;--shiki-dark:#768390">    # 槽数至少 2。V2 开 async 时 n = pp_size + 1，和队列长度相同。</span></span></code></pre>
+<p>这个数是在飞的批次数，不是这一步里有多少个 request。</p>
+<h2 id="v1-还是要等">V1 还是要等</h2>
+<p>下一批已经排进来了，worker 里改 persistent batch 之前先停住。<a href="https://github.com/vllm-project/vllm/blob/e80b6c642f21fd5b24439825592f5b9ced36add8/vllm/v1/worker/gpu_model_runner.py#L3969-L3974"><code>execute_model</code></a> 用 <code>synchronize_input_prep</code> 包住 <code>_update_states</code>。<a href="https://github.com/vllm-project/vllm/blob/e80b6c642f21fd5b24439825592f5b9ced36add8/vllm/v1/worker/gpu_model_runner.py#L3601-L3613"><code>synchronize_input_prep</code></a>：</p>
+<pre class="astro-code astro-code-themes github-light github-dark-dimmed" style="background-color:#fff;--shiki-dark-bg:#22272e;color:#24292e;--shiki-dark:#adbac7; overflow-x: auto;" tabindex="0" data-language="python"><code><span class="line"><span style="color:#D73A49;--shiki-dark:#F47067">with</span><span style="color:#005CC5;--shiki-dark:#6CB6FF"> self</span><span style="color:#24292E;--shiki-dark:#ADBAC7">.synchronize_input_prep():</span></span>
+<span class="line"><span style="color:#6A737D;--shiki-dark:#768390">    # Update persistent batch states.</span></span>
+<span class="line"><span style="color:#24292E;--shiki-dark:#ADBAC7">    deferred_state_corrections_fn </span><span style="color:#D73A49;--shiki-dark:#F47067">=</span><span style="color:#005CC5;--shiki-dark:#6CB6FF"> self</span><span style="color:#24292E;--shiki-dark:#ADBAC7">._update_states(scheduler_output)</span></span>
+<span class="line"></span>
+<span class="line"><span style="color:#6F42C1;--shiki-dark:#DCBDFB">@contextmanager</span></span>
+<span class="line"><span style="color:#D73A49;--shiki-dark:#F47067">def</span><span style="color:#6F42C1;--shiki-dark:#DCBDFB"> synchronize_input_prep</span><span style="color:#24292E;--shiki-dark:#ADBAC7">(self):</span></span>
+<span class="line"><span style="color:#D73A49;--shiki-dark:#F47067">    if</span><span style="color:#005CC5;--shiki-dark:#6CB6FF"> self</span><span style="color:#24292E;--shiki-dark:#ADBAC7">.prepare_inputs_event </span><span style="color:#D73A49;--shiki-dark:#F47067">is</span><span style="color:#005CC5;--shiki-dark:#6CB6FF"> None</span><span style="color:#24292E;--shiki-dark:#ADBAC7">:</span></span>
+<span class="line"><span style="color:#D73A49;--shiki-dark:#F47067">        yield</span></span>
+<span class="line"><span style="color:#D73A49;--shiki-dark:#F47067">        return</span></span>
+<span class="line"><span style="color:#6A737D;--shiki-dark:#768390">    # 上一批的 H2D 是异步的，CPU 和 GPU 共用这块 pinned tensor。</span></span>
+<span class="line"><span style="color:#6A737D;--shiki-dark:#768390">    # V1：先确认上一批不再读取复用的 CPU 缓冲区。</span></span>
+<span class="line"><span style="color:#005CC5;--shiki-dark:#6CB6FF">    self</span><span style="color:#24292E;--shiki-dark:#ADBAC7">.prepare_inputs_event.synchronize()</span></span>
+<span class="line"><span style="color:#6A737D;--shiki-dark:#768390">    # 下一批已经进了 worker。改 persistent batch 之前，主线程在这里等上一批的拷贝结束。</span></span>
+<span class="line"><span style="color:#6A737D;--shiki-dark:#768390">    # 如果事件已经完成，synchronize() 就直接返回。</span></span>
+<span class="line"><span style="color:#D73A49;--shiki-dark:#F47067">    try</span><span style="color:#24292E;--shiki-dark:#ADBAC7">:</span></span>
+<span class="line"><span style="color:#D73A49;--shiki-dark:#F47067">        yield</span></span>
+<span class="line"><span style="color:#6A737D;--shiki-dark:#768390">        # yield 后面才跑 _update_states，改的就是上一批还在读的那块内存。</span></span>
+<span class="line"><span style="color:#D73A49;--shiki-dark:#F47067">    finally</span><span style="color:#24292E;--shiki-dark:#ADBAC7">:</span></span>
+<span class="line"><span style="color:#005CC5;--shiki-dark:#6CB6FF">        self</span><span style="color:#24292E;--shiki-dark:#ADBAC7">.prepare_inputs_event.record()</span></span></code></pre>
+<p>V1 的 <code>CpuGpuBuffer</code> 只有一块 pinned 的 <code>cpu</code>。<code>copy_to_gpu</code> 用 <code>non_blocking=True</code> 从这块往 GPU 拷。下一批要写同一块时，上一批的拷贝可能还没结束，所以必须先 <code>synchronize()</code>。</p>
+<p>输出也停在主线程上。<a href="https://github.com/vllm-project/vllm/blob/e80b6c642f21fd5b24439825592f5b9ced36add8/vllm/v1/worker/gpu_model_runner.py#L7149-L7162"><code>_to_list</code></a>：</p>
+<pre class="astro-code astro-code-themes github-light github-dark-dimmed" style="background-color:#fff;--shiki-dark-bg:#22272e;color:#24292e;--shiki-dark:#adbac7; overflow-x: auto;" tabindex="0" data-language="python"><code><span class="line"><span style="color:#D73A49;--shiki-dark:#F47067">def</span><span style="color:#6F42C1;--shiki-dark:#DCBDFB"> _to_list</span><span style="color:#24292E;--shiki-dark:#ADBAC7">(self, sampled_token_ids):</span></span>
+<span class="line"><span style="color:#24292E;--shiki-dark:#ADBAC7">    pinned </span><span style="color:#D73A49;--shiki-dark:#F47067">=</span><span style="color:#005CC5;--shiki-dark:#6CB6FF"> self</span><span style="color:#24292E;--shiki-dark:#ADBAC7">.sampled_token_ids_pinned_cpu[: sampled_token_ids.shape[</span><span style="color:#005CC5;--shiki-dark:#6CB6FF">0</span><span style="color:#24292E;--shiki-dark:#ADBAC7">]]</span></span>
+<span class="line"><span style="color:#24292E;--shiki-dark:#ADBAC7">    pinned.copy_(sampled_token_ids, </span><span style="color:#E36209;--shiki-dark:#F69D50">non_blocking</span><span style="color:#D73A49;--shiki-dark:#F47067">=</span><span style="color:#005CC5;--shiki-dark:#6CB6FF">True</span><span style="color:#24292E;--shiki-dark:#ADBAC7">)</span></span>
+<span class="line"><span style="color:#005CC5;--shiki-dark:#6CB6FF">    self</span><span style="color:#24292E;--shiki-dark:#ADBAC7">.transfer_event.record()</span></span>
+<span class="line"><span style="color:#005CC5;--shiki-dark:#6CB6FF">    self</span><span style="color:#24292E;--shiki-dark:#ADBAC7">.transfer_event.synchronize()</span></span>
+<span class="line"><span style="color:#6A737D;--shiki-dark:#768390">    # sample 一结束就在 worker 主线程上等。execute_model 还不返回，下一批进不来。</span></span>
+<span class="line"><span style="color:#D73A49;--shiki-dark:#F47067">    return</span><span style="color:#24292E;--shiki-dark:#ADBAC7"> pinned.tolist()</span></span></code></pre>
+<h2 id="v2-的-pool">V2 的 pool</h2>
+<p>V2 将 CPU 可修改的原始状态与 GPU 正在读取的快照分开：</p>
+<pre class="astro-code astro-code-themes github-light github-dark-dimmed" style="background-color:#fff;--shiki-dark-bg:#22272e;color:#24292e;--shiki-dark:#adbac7; overflow-x: auto;" tabindex="0" data-language="python"><code><span class="line"><span style="color:#6A737D;--shiki-dark:#768390"># V2：CPU 更新自己的原始状态。</span></span>
+<span class="line"><span style="color:#005CC5;--shiki-dark:#6CB6FF">self</span><span style="color:#24292E;--shiki-dark:#ADBAC7">.prompt_len.np[req_idx] </span><span style="color:#D73A49;--shiki-dark:#F47067">=</span><span style="color:#24292E;--shiki-dark:#ADBAC7"> prompt_len</span></span>
+<span class="line"></span>
+<span class="line"><span style="color:#6A737D;--shiki-dark:#768390"># 提交时复制到缓冲池的下一块，供 GPU 读取。</span></span>
+<span class="line"><span style="color:#005CC5;--shiki-dark:#6CB6FF">self</span><span style="color:#24292E;--shiki-dark:#ADBAC7">.prompt_len.copy_to_uva()</span></span>
+<span class="line"></span>
+<span class="line"><span style="color:#6A737D;--shiki-dark:#768390"># 下一批继续修改 CPU 原始状态，不覆盖上一批快照。</span></span>
+<span class="line"><span style="color:#6A737D;--shiki-dark:#768390"># 旧缓冲区重新使用前，仍须保证之前的 GPU 读取已经结束。</span></span></code></pre>
+<p>CPU 这边以前只有一块 pinned 内存。V2 的 <code>UvaBufferPool</code> 按在飞的批次数分槽。CPU 仍有一份不 pin 的 <code>cpu</code>，每一步都改它。<code>copy_to_uva</code> 再把这份内容拷进 pool 的下一块。GPU 通过 UVA 读的是 pool 里的那一块，不是 <code>cpu</code>。下一批写下一块，上一批还在读的那块不会被盖掉，所以这里没有 <code>synchronize_input_prep</code>。</p>
+<p><a href="https://github.com/vllm-project/vllm/blob/e80b6c642f21fd5b24439825592f5b9ced36add8/vllm/v1/worker/gpu/buffer_utils.py#L85-L129"><code>buffer_utils.py</code></a>：</p>
+<pre class="astro-code astro-code-themes github-light github-dark-dimmed" style="background-color:#fff;--shiki-dark-bg:#22272e;color:#24292e;--shiki-dark:#adbac7; overflow-x: auto;" tabindex="0" data-language="python"><code><span class="line"><span style="color:#D73A49;--shiki-dark:#F47067">def</span><span style="color:#6F42C1;--shiki-dark:#DCBDFB"> copy_to_uva</span><span style="color:#24292E;--shiki-dark:#ADBAC7">(self, x):</span></span>
+<span class="line"><span style="color:#6A737D;--shiki-dark:#768390">    # Round robin to the next buffer.</span></span>
+<span class="line"><span style="color:#005CC5;--shiki-dark:#6CB6FF">    self</span><span style="color:#24292E;--shiki-dark:#ADBAC7">._curr </span><span style="color:#D73A49;--shiki-dark:#F47067">=</span><span style="color:#24292E;--shiki-dark:#ADBAC7"> (</span><span style="color:#005CC5;--shiki-dark:#6CB6FF">self</span><span style="color:#24292E;--shiki-dark:#ADBAC7">._curr </span><span style="color:#D73A49;--shiki-dark:#F47067">+</span><span style="color:#005CC5;--shiki-dark:#6CB6FF"> 1</span><span style="color:#24292E;--shiki-dark:#ADBAC7">) </span><span style="color:#D73A49;--shiki-dark:#F47067">%</span><span style="color:#005CC5;--shiki-dark:#6CB6FF"> self</span><span style="color:#24292E;--shiki-dark:#ADBAC7">.max_concurrency</span></span>
+<span class="line"><span style="color:#6A737D;--shiki-dark:#768390">    # 每次换 pool 里的下一块。槽数等于 batch_queue_size。</span></span>
+<span class="line"><span style="color:#24292E;--shiki-dark:#ADBAC7">    buf </span><span style="color:#D73A49;--shiki-dark:#F47067">=</span><span style="color:#005CC5;--shiki-dark:#6CB6FF"> self</span><span style="color:#24292E;--shiki-dark:#ADBAC7">._uva_bufs[</span><span style="color:#005CC5;--shiki-dark:#6CB6FF">self</span><span style="color:#24292E;--shiki-dark:#ADBAC7">._curr]</span></span>
+<span class="line"><span style="color:#24292E;--shiki-dark:#ADBAC7">    n </span><span style="color:#D73A49;--shiki-dark:#F47067">=</span><span style="color:#005CC5;--shiki-dark:#6CB6FF"> len</span><span style="color:#24292E;--shiki-dark:#ADBAC7">(x)</span></span>
+<span class="line"><span style="color:#D73A49;--shiki-dark:#F47067">    if</span><span style="color:#24292E;--shiki-dark:#ADBAC7"> n </span><span style="color:#D73A49;--shiki-dark:#F47067">></span><span style="color:#24292E;--shiki-dark:#ADBAC7"> buf.cpu.shape[</span><span style="color:#005CC5;--shiki-dark:#6CB6FF">0</span><span style="color:#24292E;--shiki-dark:#ADBAC7">]:</span></span>
+<span class="line"><span style="color:#24292E;--shiki-dark:#ADBAC7">        capacity </span><span style="color:#D73A49;--shiki-dark:#F47067">=</span><span style="color:#005CC5;--shiki-dark:#6CB6FF"> 1</span><span style="color:#D73A49;--shiki-dark:#F47067"> &#x3C;&#x3C;</span><span style="color:#24292E;--shiki-dark:#ADBAC7"> (n </span><span style="color:#D73A49;--shiki-dark:#F47067">-</span><span style="color:#005CC5;--shiki-dark:#6CB6FF"> 1</span><span style="color:#24292E;--shiki-dark:#ADBAC7">).bit_length()</span></span>
+<span class="line"><span style="color:#24292E;--shiki-dark:#ADBAC7">        buf </span><span style="color:#D73A49;--shiki-dark:#F47067">=</span><span style="color:#005CC5;--shiki-dark:#6CB6FF"> self</span><span style="color:#24292E;--shiki-dark:#ADBAC7">._buffer_cls((capacity, </span><span style="color:#D73A49;--shiki-dark:#F47067">*</span><span style="color:#24292E;--shiki-dark:#ADBAC7">buf.cpu.shape[</span><span style="color:#005CC5;--shiki-dark:#6CB6FF">1</span><span style="color:#24292E;--shiki-dark:#ADBAC7">:]), </span><span style="color:#005CC5;--shiki-dark:#6CB6FF">self</span><span style="color:#24292E;--shiki-dark:#ADBAC7">.dtype)</span></span>
+<span class="line"><span style="color:#005CC5;--shiki-dark:#6CB6FF">        self</span><span style="color:#24292E;--shiki-dark:#ADBAC7">._uva_bufs[</span><span style="color:#005CC5;--shiki-dark:#6CB6FF">self</span><span style="color:#24292E;--shiki-dark:#ADBAC7">._curr] </span><span style="color:#D73A49;--shiki-dark:#F47067">=</span><span style="color:#24292E;--shiki-dark:#ADBAC7"> buf</span></span>
+<span class="line"><span style="color:#6A737D;--shiki-dark:#768390">    # CPU-to-CPU copy</span></span>
+<span class="line"><span style="color:#24292E;--shiki-dark:#ADBAC7">    dst </span><span style="color:#D73A49;--shiki-dark:#F47067">=</span><span style="color:#24292E;--shiki-dark:#ADBAC7"> buf.cpu </span><span style="color:#D73A49;--shiki-dark:#F47067">if</span><span style="color:#005CC5;--shiki-dark:#6CB6FF"> isinstance</span><span style="color:#24292E;--shiki-dark:#ADBAC7">(x, torch.Tensor) </span><span style="color:#D73A49;--shiki-dark:#F47067">else</span><span style="color:#24292E;--shiki-dark:#ADBAC7"> buf.np</span></span>
+<span class="line"><span style="color:#24292E;--shiki-dark:#ADBAC7">    dst[:n] </span><span style="color:#D73A49;--shiki-dark:#F47067">=</span><span style="color:#24292E;--shiki-dark:#ADBAC7"> x</span></span>
+<span class="line"><span style="color:#6A737D;--shiki-dark:#768390">    # 写进这一块 pinned 内存。源是不 pin 的那份 cpu。</span></span>
+<span class="line"><span style="color:#D73A49;--shiki-dark:#F47067">    return</span><span style="color:#24292E;--shiki-dark:#ADBAC7"> buf.uva(n)</span></span>
+<span class="line"><span style="color:#6A737D;--shiki-dark:#768390">    # 返回这块内存的设备指针。GPU 接下来读它，不是去读 self.cpu。</span></span>
+<span class="line"></span>
+<span class="line"><span style="color:#D73A49;--shiki-dark:#F47067">class</span><span style="color:#6F42C1;--shiki-dark:#F69D50"> UvaBackedTensor</span><span style="color:#24292E;--shiki-dark:#ADBAC7">:</span></span>
+<span class="line"><span style="color:#D73A49;--shiki-dark:#F47067">    def</span><span style="color:#005CC5;--shiki-dark:#6CB6FF"> __init__</span><span style="color:#24292E;--shiki-dark:#ADBAC7">(...):</span></span>
+<span class="line"><span style="color:#6A737D;--shiki-dark:#768390">        # Source of truth</span></span>
+<span class="line"><span style="color:#005CC5;--shiki-dark:#6CB6FF">        self</span><span style="color:#24292E;--shiki-dark:#ADBAC7">.cpu </span><span style="color:#D73A49;--shiki-dark:#F47067">=</span><span style="color:#24292E;--shiki-dark:#ADBAC7"> torch.zeros(size, </span><span style="color:#E36209;--shiki-dark:#F69D50">dtype</span><span style="color:#D73A49;--shiki-dark:#F47067">=</span><span style="color:#24292E;--shiki-dark:#ADBAC7">dtype, </span><span style="color:#E36209;--shiki-dark:#F69D50">device</span><span style="color:#D73A49;--shiki-dark:#F47067">=</span><span style="color:#032F62;--shiki-dark:#96D0FF">"cpu"</span><span style="color:#24292E;--shiki-dark:#ADBAC7">, </span><span style="color:#E36209;--shiki-dark:#F69D50">pin_memory</span><span style="color:#D73A49;--shiki-dark:#F47067">=</span><span style="color:#005CC5;--shiki-dark:#6CB6FF">False</span><span style="color:#24292E;--shiki-dark:#ADBAC7">)</span></span>
+<span class="line"><span style="color:#005CC5;--shiki-dark:#6CB6FF">        self</span><span style="color:#24292E;--shiki-dark:#ADBAC7">.np </span><span style="color:#D73A49;--shiki-dark:#F47067">=</span><span style="color:#005CC5;--shiki-dark:#6CB6FF"> self</span><span style="color:#24292E;--shiki-dark:#ADBAC7">.cpu.numpy()</span></span>
+<span class="line"><span style="color:#6A737D;--shiki-dark:#768390">        # 不 pin。CPU 接着改的是这份。</span></span>
+<span class="line"><span style="color:#005CC5;--shiki-dark:#6CB6FF">        self</span><span style="color:#24292E;--shiki-dark:#ADBAC7">.pool </span><span style="color:#D73A49;--shiki-dark:#F47067">=</span><span style="color:#24292E;--shiki-dark:#ADBAC7"> UvaBufferPool(size, dtype, max_concurrency)</span></span>
+<span class="line"><span style="color:#005CC5;--shiki-dark:#6CB6FF">        self</span><span style="color:#24292E;--shiki-dark:#ADBAC7">.gpu </span><span style="color:#D73A49;--shiki-dark:#F47067">=</span><span style="color:#005CC5;--shiki-dark:#6CB6FF"> self</span><span style="color:#24292E;--shiki-dark:#ADBAC7">.pool.copy_to_uva(</span><span style="color:#005CC5;--shiki-dark:#6CB6FF">self</span><span style="color:#24292E;--shiki-dark:#ADBAC7">.np)</span></span>
+<span class="line"></span>
+<span class="line"><span style="color:#D73A49;--shiki-dark:#F47067">    def</span><span style="color:#6F42C1;--shiki-dark:#DCBDFB"> copy_to_uva</span><span style="color:#24292E;--shiki-dark:#ADBAC7">(self, n</span><span style="color:#D73A49;--shiki-dark:#F47067">=</span><span style="color:#005CC5;--shiki-dark:#6CB6FF">None</span><span style="color:#24292E;--shiki-dark:#ADBAC7">):</span></span>
+<span class="line"><span style="color:#6A737D;--shiki-dark:#768390">        # CPU-to-CPU copy</span></span>
+<span class="line"><span style="color:#005CC5;--shiki-dark:#6CB6FF">        self</span><span style="color:#24292E;--shiki-dark:#ADBAC7">.gpu </span><span style="color:#D73A49;--shiki-dark:#F47067">=</span><span style="color:#005CC5;--shiki-dark:#6CB6FF"> self</span><span style="color:#24292E;--shiki-dark:#ADBAC7">.pool.copy_to_uva(</span><span style="color:#005CC5;--shiki-dark:#6CB6FF">self</span><span style="color:#24292E;--shiki-dark:#ADBAC7">.np[:n] </span><span style="color:#D73A49;--shiki-dark:#F47067">if</span><span style="color:#24292E;--shiki-dark:#ADBAC7"> n </span><span style="color:#D73A49;--shiki-dark:#F47067">is</span><span style="color:#D73A49;--shiki-dark:#F47067"> not</span><span style="color:#005CC5;--shiki-dark:#6CB6FF"> None</span><span style="color:#D73A49;--shiki-dark:#F47067"> else</span><span style="color:#005CC5;--shiki-dark:#6CB6FF"> self</span><span style="color:#24292E;--shiki-dark:#ADBAC7">.np)</span></span>
+<span class="line"><span style="color:#D73A49;--shiki-dark:#F47067">        return</span><span style="color:#005CC5;--shiki-dark:#6CB6FF"> self</span><span style="color:#24292E;--shiki-dark:#ADBAC7">.gpu</span></span>
+<span class="line"><span style="color:#6A737D;--shiki-dark:#768390">        # 下一批再调用时 _curr 已经加一，self.gpu 指向另一块。</span></span></code></pre>
+<p><code>prompt_len</code>、<code>prefill_len</code> 走这条路。GPU 上没有再分配一块来接收它们。<code>self.gpu</code> 是 <code>cudaHostGetDevicePointer</code> 得到的设备指针，底下还是 pool 里那块主机内存。kernel 读它时走 PCIe，数据不进显存。</p>
+<p>队列没满才会再塞一批，槽数又和队列长度一样。轮转回到某一块时，最老的那一批已经 <code>get_output()</code> 过了，没有 kernel 还在读它。</p>
+<p>两批叠在一起：</p>
+<pre class="mermaid">flowchart LR
+  subgraph n [第 N 批]
+    a["CPU 改 cpu"] --> b["copy_to_uva 进 slot 0"]
+    b --> c["GPU 读 slot 0，sample"]
+    c --> d["copy_stream 上 D2H，主线程返回"]
+  end
+  subgraph n1 [第 N+1 批，队列没满就启动]
+    e["CPU 改同一份 cpu"] --> f["copy_to_uva 进 slot 1"]
+    f --> g["GPU 读 slot 1"]
+  end
+  d --> h["另一条线程 get_output 才 synchronize"]</pre>
+<p>block table 用的 <code>StagedWriteTensor</code> 是另一条路，GPU 上有一块一直留着的 tensor。CPU 只把这一 step 新加的 block id 记下来，<code>apply_write</code> 用 kernel 写进对应行。细节在 <a href="/posts/vllm-framework-learning-model-runner-docs-02-persistent-batch/">persistent batch</a>。</p>
+<h2 id="d2h-不在主线程等">D2H 不在主线程等</h2>
+<p><a href="https://github.com/vllm-project/vllm/blob/e80b6c642f21fd5b24439825592f5b9ced36add8/vllm/v1/worker/gpu/async_utils.py#L137-L174"><code>AsyncOutput.__init__</code></a> 把拷贝发到 <code>copy_stream</code>，<code>record</code> 之后就返回。<a href="https://github.com/vllm-project/vllm/blob/e80b6c642f21fd5b24439825592f5b9ced36add8/vllm/v1/worker/gpu/async_utils.py#L173-L180"><code>get_output</code></a> 才 <code>synchronize()</code>。</p>
+<pre class="astro-code astro-code-themes github-light github-dark-dimmed" style="background-color:#fff;--shiki-dark-bg:#22272e;color:#24292e;--shiki-dark:#adbac7; overflow-x: auto;" tabindex="0" data-language="python"><code><span class="line"><span style="color:#D73A49;--shiki-dark:#F47067">with</span><span style="color:#24292E;--shiki-dark:#ADBAC7"> stream(copy_stream, main_stream):</span></span>
+<span class="line"><span style="color:#24292E;--shiki-dark:#ADBAC7">    copy_stream.wait_stream(main_stream)</span></span>
+<span class="line"><span style="color:#6A737D;--shiki-dark:#768390">    # 等 main stream 上的 sample 写完这些 tensor，再在 copy_stream 上拷。</span></span>
+<span class="line"><span style="color:#005CC5;--shiki-dark:#6CB6FF">    self</span><span style="color:#24292E;--shiki-dark:#ADBAC7">.sampled_token_ids </span><span style="color:#D73A49;--shiki-dark:#F47067">=</span><span style="color:#24292E;--shiki-dark:#ADBAC7"> async_copy_to_np(sampler_output.sampled_token_ids)</span></span>
+<span class="line"><span style="color:#005CC5;--shiki-dark:#6CB6FF">    self</span><span style="color:#24292E;--shiki-dark:#ADBAC7">.num_sampled_tokens_np </span><span style="color:#D73A49;--shiki-dark:#F47067">=</span><span style="color:#24292E;--shiki-dark:#ADBAC7"> async_copy_to_np(num_sampled_tokens)</span></span>
+<span class="line"><span style="color:#005CC5;--shiki-dark:#6CB6FF">    self</span><span style="color:#24292E;--shiki-dark:#ADBAC7">.copy_event.record(copy_stream)</span></span>
+<span class="line"><span style="color:#6A737D;--shiki-dark:#768390">    # 主线程到这里就返回，不 synchronize。</span></span>
+<span class="line"></span>
+<span class="line"><span style="color:#D73A49;--shiki-dark:#F47067">def</span><span style="color:#6F42C1;--shiki-dark:#DCBDFB"> get_output</span><span style="color:#24292E;--shiki-dark:#ADBAC7">(self):</span></span>
+<span class="line"><span style="color:#005CC5;--shiki-dark:#6CB6FF">    self</span><span style="color:#24292E;--shiki-dark:#ADBAC7">.copy_event.synchronize()</span></span>
+<span class="line"><span style="color:#6A737D;--shiki-dark:#768390">    # 谁来取结果，谁才在这里等 D2H。</span></span>
+<span class="line"><span style="color:#24292E;--shiki-dark:#ADBAC7">    sampled_token_ids </span><span style="color:#D73A49;--shiki-dark:#F47067">=</span><span style="color:#005CC5;--shiki-dark:#6CB6FF"> self</span><span style="color:#24292E;--shiki-dark:#ADBAC7">.sampled_token_ids.tolist()</span></span></code></pre>
+<p>async scheduling 时，这次等待在另一条线程上。<a href="https://github.com/vllm-project/vllm/blob/e80b6c642f21fd5b24439825592f5b9ced36add8/vllm/v1/executor/multiproc_executor.py#L991-L1035"><code>handle_output</code></a> 只入队。<code>async_output_busy_loop</code> 里调用 <code>enqueue_output</code>，那里才 <code>get_output()</code>。worker 主线程回去执行 engine 已经排进来的下一批。</p>
+<pre class="astro-code astro-code-themes github-light github-dark-dimmed" style="background-color:#fff;--shiki-dark-bg:#22272e;color:#24292e;--shiki-dark:#adbac7; overflow-x: auto;" tabindex="0" data-language="python"><code><span class="line"><span style="color:#D73A49;--shiki-dark:#F47067">def</span><span style="color:#6F42C1;--shiki-dark:#DCBDFB"> enqueue_output</span><span style="color:#24292E;--shiki-dark:#ADBAC7">(self, output):</span></span>
+<span class="line"><span style="color:#D73A49;--shiki-dark:#F47067">    if</span><span style="color:#005CC5;--shiki-dark:#6CB6FF"> isinstance</span><span style="color:#24292E;--shiki-dark:#ADBAC7">(output, AsyncModelRunnerOutput):</span></span>
+<span class="line"><span style="color:#24292E;--shiki-dark:#ADBAC7">        output </span><span style="color:#D73A49;--shiki-dark:#F47067">=</span><span style="color:#24292E;--shiki-dark:#ADBAC7"> output.get_output()</span></span>
+<span class="line"><span style="color:#6A737D;--shiki-dark:#768390">        # synchronize() 发生在这次调用里。</span></span>
+<span class="line"></span>
+<span class="line"><span style="color:#D73A49;--shiki-dark:#F47067">def</span><span style="color:#6F42C1;--shiki-dark:#DCBDFB"> handle_output</span><span style="color:#24292E;--shiki-dark:#ADBAC7">(self, output):</span></span>
+<span class="line"><span style="color:#D73A49;--shiki-dark:#F47067">    if</span><span style="color:#005CC5;--shiki-dark:#6CB6FF"> self</span><span style="color:#24292E;--shiki-dark:#ADBAC7">.use_async_scheduling:</span></span>
+<span class="line"><span style="color:#005CC5;--shiki-dark:#6CB6FF">        self</span><span style="color:#24292E;--shiki-dark:#ADBAC7">.async_output_queue.put(output)</span></span>
+<span class="line"><span style="color:#6A737D;--shiki-dark:#768390">        # 主线程只入队，不调用 get_output()。</span></span>
+<span class="line"><span style="color:#D73A49;--shiki-dark:#F47067">    else</span><span style="color:#24292E;--shiki-dark:#ADBAC7">:</span></span>
+<span class="line"><span style="color:#005CC5;--shiki-dark:#6CB6FF">        self</span><span style="color:#24292E;--shiki-dark:#ADBAC7">.enqueue_output(output)</span></span>
+<span class="line"></span>
+<span class="line"><span style="color:#D73A49;--shiki-dark:#F47067">def</span><span style="color:#6F42C1;--shiki-dark:#DCBDFB"> async_output_busy_loop</span><span style="color:#24292E;--shiki-dark:#ADBAC7">(self):</span></span>
+<span class="line"><span style="color:#D73A49;--shiki-dark:#F47067">    while</span><span style="color:#005CC5;--shiki-dark:#6CB6FF"> True</span><span style="color:#24292E;--shiki-dark:#ADBAC7">:</span></span>
+<span class="line"><span style="color:#24292E;--shiki-dark:#ADBAC7">        output </span><span style="color:#D73A49;--shiki-dark:#F47067">=</span><span style="color:#005CC5;--shiki-dark:#6CB6FF"> self</span><span style="color:#24292E;--shiki-dark:#ADBAC7">.async_output_queue.get()</span></span>
+<span class="line"><span style="color:#005CC5;--shiki-dark:#6CB6FF">        self</span><span style="color:#24292E;--shiki-dark:#ADBAC7">.enqueue_output(output)</span></span>
+<span class="line"><span style="color:#6A737D;--shiki-dark:#768390">        # 这条线程取结果。主线程可以去跑下一批。</span></span></code></pre>
+<p>下一批拼 <code>input_ids</code> 也不用等这次 D2H。上一步 sample 出的 token 在 GPU 的 <code>last_sampled_tokens</code> 里，kernel 按 slot 读。见 <a href="/posts/vllm-framework-learning-model-runner-docs-02-persistent-batch/">persistent batch</a>。</p>
+<p>V1 拼 <code>input_ids</code> 时，异步路径也可以在 GPU 上把 <code>prev_sampled_token_ids</code> 写进 <code>input_ids.gpu</code>，同样不必先把 token 拷回 CPU。见 <a href="/posts/vllm-framework-learning-model-runner-docs-02-persistent-batch/">persistent batch</a>。</p>
+<p>V1 的部分采样逻辑会重新等待输出。下一轮采样如果需要 CPU 上的历史 token，例如使用部分 penalties、bad words 或自定义处理器，就会调用 <code>update_async_output_token_ids()</code>：</p>
+<pre class="astro-code astro-code-themes github-light github-dark-dimmed" style="background-color:#fff;--shiki-dark-bg:#22272e;color:#24292e;--shiki-dark:#adbac7; overflow-x: auto;" tabindex="0" data-language="python"><code><span class="line"><span style="color:#6A737D;--shiki-dark:#768390"># V1：需要真实历史 token 时，等待上一轮回传完成。</span></span>
+<span class="line"><span style="color:#005CC5;--shiki-dark:#6CB6FF">self</span><span style="color:#24292E;--shiki-dark:#ADBAC7">.async_copy_ready_event.synchronize()</span></span>
+<span class="line"><span style="color:#24292E;--shiki-dark:#ADBAC7">sampled_token_ids </span><span style="color:#D73A49;--shiki-dark:#F47067">=</span><span style="color:#005CC5;--shiki-dark:#6CB6FF"> self</span><span style="color:#24292E;--shiki-dark:#ADBAC7">.sampled_token_ids_cpu.tolist()</span></span>
+<span class="line"><span style="color:#6A737D;--shiki-dark:#768390"># 再用真实 token 替换 CPU 历史中的占位值。</span></span></code></pre>
+<p>输出线程异步等待之后，Worker 的后续采样仍可能要等这份数据。调用点在 <a href="https://github.com/vllm-project/vllm/blob/e80b6c642f21fd5b24439825592f5b9ced36add8/vllm/v1/worker/gpu_model_runner.py#L3433-L3441"><code>_sample</code></a>，实现在 <a href="https://github.com/vllm-project/vllm/blob/e80b6c642f21fd5b24439825592f5b9ced36add8/vllm/v1/worker/gpu_input_batch.py#L1038-L1062"><code>update_async_output_token_ids</code></a>。</p>
+<p>V2 将内置 penalties、bad words 等逻辑放到 GPU kernel 中，读取 GPU 上的统计状态或 GPU 可访问的 token 数据，减少为了这些处理而等待 CPU 历史更新的情况。见 <a href="/posts/vllm-framework-learning-model-runner-docs-04-sampler/">sampler</a>。</p>
+<h2 id="对照">对照</h2>
+<p>V2 将请求的持久状态与本批输入分开。请求状态留在固定 slot，本批通过 <code>idx_mapping</code> 取出需要的数据；block table 等大状态只提交增量更新。</p>
+<table>
+<thead>
+<tr>
+<th>对比项</th>
+<th>V1</th>
+<th>V2</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>输入缓冲区复用</td>
+<td>修改复用的 CPU 缓冲区前，通过事件同步确保安全</td>
+<td>将 CPU 原始状态与提交给 GPU 的快照分开，相关缓冲区轮换使用</td>
+</tr>
+<tr>
+<td>请求状态与本批输入</td>
+<td>两者布局耦合，需要在 CPU 上压紧、重排行</td>
+<td>请求占固定 slot，本批输入按映射在 GPU 上整理</td>
+</tr>
+<tr>
+<td>部分采样处理</td>
+<td>依赖 CPU 上的真实历史 token，可能重新等待 D2H</td>
+<td>内置 penalties、bad words 等通过 GPU kernel 处理，减少这类 CPU 依赖</td>
+</tr>
+<tr>
+<td>Block table 更新</td>
+<td>将当前批次对应的表行传到 GPU</td>
+<td>持久表留在 GPU，只传输更新内容</td>
+</tr>
+<tr>
+<td>开启异步调度后的队列容量</td>
+<td>PP=1 时为 2；PP>1 时为 PP</td>
+<td>为 PP+1</td>
+</tr>
+</tbody>
+</table>
+<h2 id="staged-write-tensor">Staged write tensor</h2>
+<h3 id="v1">V1</h3>
+<p>V1 的 block table 有两份，一份在 CPU，一份在 GPU。CPU 那份用 numpy 改。每一步把 CPU 上前 <code>num_reqs</code> 行整段复制到 GPU，attention 读 GPU 上的这前 n 行。这一步只改了几个格子，没改的行也会再拷一遍。</p>
+<p><a href="https://github.com/vllm-project/vllm/blob/e80b6c642f21fd5b24439825592f5b9ced36add8/vllm/v1/worker/block_table.py#L181-L190"><code>commit_block_table</code></a> 和 <a href="https://github.com/vllm-project/vllm/blob/e80b6c642f21fd5b24439825592f5b9ced36add8/vllm/v1/utils.py#L139-L143"><code>copy_to_gpu</code></a>：</p>
+<pre class="astro-code astro-code-themes github-light github-dark-dimmed" style="background-color:#fff;--shiki-dark-bg:#22272e;color:#24292e;--shiki-dark:#adbac7; overflow-x: auto;" tabindex="0" data-language="python"><code><span class="line"><span style="color:#D73A49;--shiki-dark:#F47067">def</span><span style="color:#6F42C1;--shiki-dark:#DCBDFB"> commit_block_table</span><span style="color:#24292E;--shiki-dark:#ADBAC7">(self, num_reqs: </span><span style="color:#005CC5;--shiki-dark:#6CB6FF">int</span><span style="color:#24292E;--shiki-dark:#ADBAC7">) -> </span><span style="color:#005CC5;--shiki-dark:#6CB6FF">None</span><span style="color:#24292E;--shiki-dark:#ADBAC7">:</span></span>
+<span class="line"><span style="color:#005CC5;--shiki-dark:#6CB6FF">    self</span><span style="color:#24292E;--shiki-dark:#ADBAC7">.block_table.copy_to_gpu(num_reqs)</span></span>
+<span class="line"><span style="color:#6A737D;--shiki-dark:#768390">    # 这一步只追加了几个 block id，仍然把前 num_reqs 行整段拷上 GPU。</span></span>
+<span class="line"></span>
+<span class="line"><span style="color:#D73A49;--shiki-dark:#F47067">def</span><span style="color:#6F42C1;--shiki-dark:#DCBDFB"> get_device_tensor</span><span style="color:#24292E;--shiki-dark:#ADBAC7">(self, num_reqs: </span><span style="color:#005CC5;--shiki-dark:#6CB6FF">int</span><span style="color:#24292E;--shiki-dark:#ADBAC7">) -> torch.Tensor:</span></span>
+<span class="line"><span style="color:#D73A49;--shiki-dark:#F47067">    return</span><span style="color:#005CC5;--shiki-dark:#6CB6FF"> self</span><span style="color:#24292E;--shiki-dark:#ADBAC7">.block_table.gpu[:num_reqs]</span></span>
+<span class="line"><span style="color:#6A737D;--shiki-dark:#768390">    # attention 读 GPU 上的这前 n 行。</span></span>
+<span class="line"></span>
+<span class="line"><span style="color:#D73A49;--shiki-dark:#F47067">def</span><span style="color:#6F42C1;--shiki-dark:#DCBDFB"> copy_to_gpu</span><span style="color:#24292E;--shiki-dark:#ADBAC7">(self, n</span><span style="color:#D73A49;--shiki-dark:#F47067">=</span><span style="color:#005CC5;--shiki-dark:#6CB6FF">None</span><span style="color:#24292E;--shiki-dark:#ADBAC7">):</span></span>
+<span class="line"><span style="color:#24292E;--shiki-dark:#ADBAC7">    cpu, gpu </span><span style="color:#D73A49;--shiki-dark:#F47067">=</span><span style="color:#005CC5;--shiki-dark:#6CB6FF"> self</span><span style="color:#24292E;--shiki-dark:#ADBAC7">.cpu, </span><span style="color:#005CC5;--shiki-dark:#6CB6FF">self</span><span style="color:#24292E;--shiki-dark:#ADBAC7">.gpu</span></span>
+<span class="line"><span style="color:#D73A49;--shiki-dark:#F47067">    if</span><span style="color:#24292E;--shiki-dark:#ADBAC7"> n </span><span style="color:#D73A49;--shiki-dark:#F47067">is</span><span style="color:#D73A49;--shiki-dark:#F47067"> not</span><span style="color:#005CC5;--shiki-dark:#6CB6FF"> None</span><span style="color:#24292E;--shiki-dark:#ADBAC7">:</span></span>
+<span class="line"><span style="color:#24292E;--shiki-dark:#ADBAC7">        cpu, gpu </span><span style="color:#D73A49;--shiki-dark:#F47067">=</span><span style="color:#24292E;--shiki-dark:#ADBAC7"> cpu[:n], gpu[:n]</span></span>
+<span class="line"><span style="color:#D73A49;--shiki-dark:#F47067">    return</span><span style="color:#24292E;--shiki-dark:#ADBAC7"> gpu.copy_(cpu.pin_memory() </span><span style="color:#D73A49;--shiki-dark:#F47067">if</span><span style="color:#005CC5;--shiki-dark:#6CB6FF"> PIN_MEMORY</span><span style="color:#D73A49;--shiki-dark:#F47067"> else</span><span style="color:#24292E;--shiki-dark:#ADBAC7"> cpu, </span><span style="color:#E36209;--shiki-dark:#F69D50">non_blocking</span><span style="color:#D73A49;--shiki-dark:#F47067">=</span><span style="color:#005CC5;--shiki-dark:#6CB6FF">True</span><span style="color:#24292E;--shiki-dark:#ADBAC7">)</span></span>
+<span class="line"><span style="color:#6A737D;--shiki-dark:#768390">    # cpu 是 CPU 上的整张表，gpu 是 GPU 上的整张表。这里拷的是前 n 行。</span></span></code></pre>
+<pre class="mermaid">flowchart LR
+  cpu["CPU 上的 block table"] --> copy["每步拷前 num_reqs 行"]
+  copy --> gpu["GPU 上的 block table"]
+  gpu --> attn["attention 读前 n 行"]</pre>
+<h3 id="v2">V2</h3>
+<p>V2 的 block table 只放在 GPU 上，CPU 不留整张表。这一步新加的 block id 先记在四个 Python list 里，再由一个 kernel 写进 GPU 那张表的对应位置。旧的 block id 还在原处，不会被整表覆盖。这个函数里没有 <code>synchronize()</code>。</p>
+<p><a href="https://github.com/vllm-project/vllm/blob/e80b6c642f21fd5b24439825592f5b9ced36add8/vllm/v1/worker/gpu/buffer_utils.py#L156-L227"><code>StagedWriteTensor</code></a>。block table 创建时 <code>uva_instead_of_gpu=False</code>，所以这张表在 GPU 上：</p>
+<pre class="astro-code astro-code-themes github-light github-dark-dimmed" style="background-color:#fff;--shiki-dark-bg:#22272e;color:#24292e;--shiki-dark:#adbac7; overflow-x: auto;" tabindex="0" data-language="python"><code><span class="line"><span style="color:#005CC5;--shiki-dark:#6CB6FF">self</span><span style="color:#24292E;--shiki-dark:#ADBAC7">.gpu </span><span style="color:#D73A49;--shiki-dark:#F47067">=</span><span style="color:#24292E;--shiki-dark:#ADBAC7"> torch.zeros(size, </span><span style="color:#E36209;--shiki-dark:#F69D50">dtype</span><span style="color:#D73A49;--shiki-dark:#F47067">=</span><span style="color:#24292E;--shiki-dark:#ADBAC7">dtype, </span><span style="color:#E36209;--shiki-dark:#F69D50">device</span><span style="color:#D73A49;--shiki-dark:#F47067">=</span><span style="color:#24292E;--shiki-dark:#ADBAC7">device)</span></span>
+<span class="line"><span style="color:#6A737D;--shiki-dark:#768390"># GPU 上的 block table。创建之后一直用这一张。</span></span>
+<span class="line"></span>
+<span class="line"><span style="color:#D73A49;--shiki-dark:#F47067">def</span><span style="color:#6F42C1;--shiki-dark:#DCBDFB"> stage_write</span><span style="color:#24292E;--shiki-dark:#ADBAC7">(self, index, start, x):</span></span>
+<span class="line"><span style="color:#D73A49;--shiki-dark:#F47067">    if</span><span style="color:#D73A49;--shiki-dark:#F47067"> not</span><span style="color:#24292E;--shiki-dark:#ADBAC7"> x:</span></span>
+<span class="line"><span style="color:#D73A49;--shiki-dark:#F47067">        return</span></span>
+<span class="line"><span style="color:#005CC5;--shiki-dark:#6CB6FF">    self</span><span style="color:#24292E;--shiki-dark:#ADBAC7">._staged_write_indices.append(index)</span></span>
+<span class="line"><span style="color:#005CC5;--shiki-dark:#6CB6FF">    self</span><span style="color:#24292E;--shiki-dark:#ADBAC7">._staged_write_starts.append(start)</span></span>
+<span class="line"><span style="color:#005CC5;--shiki-dark:#6CB6FF">    self</span><span style="color:#24292E;--shiki-dark:#ADBAC7">._staged_write_contents.extend(x)</span></span>
+<span class="line"><span style="color:#005CC5;--shiki-dark:#6CB6FF">    self</span><span style="color:#24292E;--shiki-dark:#ADBAC7">._staged_write_cu_lens.append(</span><span style="color:#005CC5;--shiki-dark:#6CB6FF">len</span><span style="color:#24292E;--shiki-dark:#ADBAC7">(</span><span style="color:#005CC5;--shiki-dark:#6CB6FF">self</span><span style="color:#24292E;--shiki-dark:#ADBAC7">._staged_write_contents))</span></span>
+<span class="line"><span style="color:#6A737D;--shiki-dark:#768390">    # 先记在 CPU 的 list 里。index 是第几行，start 是从这一行的第几列开始写，x 是要写进去的 block id。</span></span></code></pre>
+<p><code>stage_write(2, 3, [3, 1, 2])</code> 再 <code>stage_write(0, 1, [-1, -2, -5])</code> 之后，四个 list 是：</p>
+<table>
+<thead>
+<tr>
+<th>list</th>
+<th>内容</th>
+<th>含义</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td><code>_staged_write_indices</code></td>
+<td><code>[2, 0]</code></td>
+<td>写第 2 行、第 0 行</td>
+</tr>
+<tr>
+<td><code>_staged_write_starts</code></td>
+<td><code>[3, 1]</code></td>
+<td>从第 3 列、第 1 列开始</td>
+</tr>
+<tr>
+<td><code>_staged_write_contents</code></td>
+<td><code>[3, 1, 2, -1, -2, -5]</code></td>
+<td>要写的 block id，两笔接在一起</td>
+</tr>
+<tr>
+<td><code>_staged_write_cu_lens</code></td>
+<td><code>[3, 6]</code></td>
+<td>第一笔是 <code>contents[0:3]</code>，第二笔是 <code>contents[3:6]</code></td>
+</tr>
+</tbody>
+</table>
+<pre class="astro-code astro-code-themes github-light github-dark-dimmed" style="background-color:#fff;--shiki-dark-bg:#22272e;color:#24292e;--shiki-dark:#adbac7; overflow-x: auto;" tabindex="0" data-language="python"><code><span class="line"><span style="color:#D73A49;--shiki-dark:#F47067">def</span><span style="color:#6F42C1;--shiki-dark:#DCBDFB"> apply_write</span><span style="color:#24292E;--shiki-dark:#ADBAC7">(self):</span></span>
+<span class="line"><span style="color:#24292E;--shiki-dark:#ADBAC7">    n </span><span style="color:#D73A49;--shiki-dark:#F47067">=</span><span style="color:#005CC5;--shiki-dark:#6CB6FF"> len</span><span style="color:#24292E;--shiki-dark:#ADBAC7">(</span><span style="color:#005CC5;--shiki-dark:#6CB6FF">self</span><span style="color:#24292E;--shiki-dark:#ADBAC7">._staged_write_indices)</span></span>
+<span class="line"><span style="color:#D73A49;--shiki-dark:#F47067">    if</span><span style="color:#24292E;--shiki-dark:#ADBAC7"> n </span><span style="color:#D73A49;--shiki-dark:#F47067">==</span><span style="color:#005CC5;--shiki-dark:#6CB6FF"> 0</span><span style="color:#24292E;--shiki-dark:#ADBAC7">:</span></span>
+<span class="line"><span style="color:#D73A49;--shiki-dark:#F47067">        return</span></span>
+<span class="line"><span style="color:#24292E;--shiki-dark:#ADBAC7">    indices_uva </span><span style="color:#D73A49;--shiki-dark:#F47067">=</span><span style="color:#005CC5;--shiki-dark:#6CB6FF"> self</span><span style="color:#24292E;--shiki-dark:#ADBAC7">.write_indices.copy_to_uva(</span><span style="color:#005CC5;--shiki-dark:#6CB6FF">self</span><span style="color:#24292E;--shiki-dark:#ADBAC7">._staged_write_indices)</span></span>
+<span class="line"><span style="color:#24292E;--shiki-dark:#ADBAC7">    starts_uva </span><span style="color:#D73A49;--shiki-dark:#F47067">=</span><span style="color:#005CC5;--shiki-dark:#6CB6FF"> self</span><span style="color:#24292E;--shiki-dark:#ADBAC7">.write_starts.copy_to_uva(</span><span style="color:#005CC5;--shiki-dark:#6CB6FF">self</span><span style="color:#24292E;--shiki-dark:#ADBAC7">._staged_write_starts)</span></span>
+<span class="line"><span style="color:#24292E;--shiki-dark:#ADBAC7">    cu_lens_uva </span><span style="color:#D73A49;--shiki-dark:#F47067">=</span><span style="color:#005CC5;--shiki-dark:#6CB6FF"> self</span><span style="color:#24292E;--shiki-dark:#ADBAC7">.write_cu_lens.copy_to_uva(</span><span style="color:#005CC5;--shiki-dark:#6CB6FF">self</span><span style="color:#24292E;--shiki-dark:#ADBAC7">._staged_write_cu_lens)</span></span>
+<span class="line"><span style="color:#6A737D;--shiki-dark:#768390">    # 行号、起始列、累计长度放到 pool 的下一块，kernel 从这里读。</span></span>
+<span class="line"><span style="color:#24292E;--shiki-dark:#ADBAC7">    write_contents </span><span style="color:#D73A49;--shiki-dark:#F47067">=</span><span style="color:#24292E;--shiki-dark:#ADBAC7"> async_tensor_h2d(</span></span>
+<span class="line"><span style="color:#005CC5;--shiki-dark:#6CB6FF">        self</span><span style="color:#24292E;--shiki-dark:#ADBAC7">._staged_write_contents, </span><span style="color:#E36209;--shiki-dark:#F69D50">device</span><span style="color:#D73A49;--shiki-dark:#F47067">=</span><span style="color:#005CC5;--shiki-dark:#6CB6FF">self</span><span style="color:#24292E;--shiki-dark:#ADBAC7">.device, </span><span style="color:#E36209;--shiki-dark:#F69D50">dtype</span><span style="color:#D73A49;--shiki-dark:#F47067">=</span><span style="color:#005CC5;--shiki-dark:#6CB6FF">self</span><span style="color:#24292E;--shiki-dark:#ADBAC7">.dtype</span></span>
+<span class="line"><span style="color:#24292E;--shiki-dark:#ADBAC7">    )</span></span>
+<span class="line"><span style="color:#6A737D;--shiki-dark:#768390">    # 只有这些新的 block id 被拷上 GPU。</span></span>
+<span class="line"><span style="color:#24292E;--shiki-dark:#ADBAC7">    _apply_write_kernel[(n,)](</span></span>
+<span class="line"><span style="color:#005CC5;--shiki-dark:#6CB6FF">        self</span><span style="color:#24292E;--shiki-dark:#ADBAC7">.gpu, </span><span style="color:#005CC5;--shiki-dark:#6CB6FF">self</span><span style="color:#24292E;--shiki-dark:#ADBAC7">.gpu.stride(</span><span style="color:#005CC5;--shiki-dark:#6CB6FF">0</span><span style="color:#24292E;--shiki-dark:#ADBAC7">),</span></span>
+<span class="line"><span style="color:#24292E;--shiki-dark:#ADBAC7">        indices_uva, starts_uva, write_contents, cu_lens_uva,</span></span>
+<span class="line"><span style="color:#005CC5;--shiki-dark:#6CB6FF">        None</span><span style="color:#24292E;--shiki-dark:#ADBAC7">, </span><span style="color:#E36209;--shiki-dark:#F69D50">BLOCK_SIZE</span><span style="color:#D73A49;--shiki-dark:#F47067">=</span><span style="color:#005CC5;--shiki-dark:#6CB6FF">1024</span><span style="color:#24292E;--shiki-dark:#ADBAC7">, </span><span style="color:#E36209;--shiki-dark:#F69D50">MULTI_GROUP</span><span style="color:#D73A49;--shiki-dark:#F47067">=</span><span style="color:#005CC5;--shiki-dark:#6CB6FF">False</span><span style="color:#24292E;--shiki-dark:#ADBAC7">,</span></span>
+<span class="line"><span style="color:#24292E;--shiki-dark:#ADBAC7">    )</span></span>
+<span class="line"><span style="color:#6A737D;--shiki-dark:#768390">    # n 是笔数。一个 program 写一笔，写完四个 list 就清空。</span></span>
+<span class="line"><span style="color:#005CC5;--shiki-dark:#6CB6FF">    self</span><span style="color:#24292E;--shiki-dark:#ADBAC7">.clear_staged_writes()</span></span></code></pre>
+<p><a href="https://github.com/vllm-project/vllm/blob/e80b6c642f21fd5b24439825592f5b9ced36add8/vllm/v1/worker/gpu/buffer_utils.py#L312-L335"><code>_apply_write_kernel</code></a> 算出这一笔在表里的位置，把 block id 写进去：</p>
+<pre class="astro-code astro-code-themes github-light github-dark-dimmed" style="background-color:#fff;--shiki-dark-bg:#22272e;color:#24292e;--shiki-dark:#adbac7; overflow-x: auto;" tabindex="0" data-language="python"><code><span class="line"><span style="color:#24292E;--shiki-dark:#ADBAC7">pid </span><span style="color:#D73A49;--shiki-dark:#F47067">=</span><span style="color:#24292E;--shiki-dark:#ADBAC7"> tl.program_id(</span><span style="color:#005CC5;--shiki-dark:#6CB6FF">0</span><span style="color:#24292E;--shiki-dark:#ADBAC7">)</span></span>
+<span class="line"><span style="color:#24292E;--shiki-dark:#ADBAC7">row_idx </span><span style="color:#D73A49;--shiki-dark:#F47067">=</span><span style="color:#24292E;--shiki-dark:#ADBAC7"> tl.load(write_indices_ptr </span><span style="color:#D73A49;--shiki-dark:#F47067">+</span><span style="color:#24292E;--shiki-dark:#ADBAC7"> pid)</span></span>
+<span class="line"><span style="color:#24292E;--shiki-dark:#ADBAC7">start_idx </span><span style="color:#D73A49;--shiki-dark:#F47067">=</span><span style="color:#24292E;--shiki-dark:#ADBAC7"> tl.load(write_starts_ptr </span><span style="color:#D73A49;--shiki-dark:#F47067">+</span><span style="color:#24292E;--shiki-dark:#ADBAC7"> pid)</span></span>
+<span class="line"><span style="color:#24292E;--shiki-dark:#ADBAC7">cu_start </span><span style="color:#D73A49;--shiki-dark:#F47067">=</span><span style="color:#24292E;--shiki-dark:#ADBAC7"> tl.load(write_cu_lens_ptr </span><span style="color:#D73A49;--shiki-dark:#F47067">+</span><span style="color:#24292E;--shiki-dark:#ADBAC7"> pid </span><span style="color:#D73A49;--shiki-dark:#F47067">-</span><span style="color:#005CC5;--shiki-dark:#6CB6FF"> 1</span><span style="color:#24292E;--shiki-dark:#ADBAC7">) </span><span style="color:#D73A49;--shiki-dark:#F47067">if</span><span style="color:#24292E;--shiki-dark:#ADBAC7"> pid </span><span style="color:#D73A49;--shiki-dark:#F47067">></span><span style="color:#005CC5;--shiki-dark:#6CB6FF"> 0</span><span style="color:#D73A49;--shiki-dark:#F47067"> else</span><span style="color:#005CC5;--shiki-dark:#6CB6FF"> 0</span></span>
+<span class="line"><span style="color:#24292E;--shiki-dark:#ADBAC7">cu_end </span><span style="color:#D73A49;--shiki-dark:#F47067">=</span><span style="color:#24292E;--shiki-dark:#ADBAC7"> tl.load(write_cu_lens_ptr </span><span style="color:#D73A49;--shiki-dark:#F47067">+</span><span style="color:#24292E;--shiki-dark:#ADBAC7"> pid)</span></span>
+<span class="line"><span style="color:#24292E;--shiki-dark:#ADBAC7">row_ptr </span><span style="color:#D73A49;--shiki-dark:#F47067">=</span><span style="color:#24292E;--shiki-dark:#ADBAC7"> output_ptr </span><span style="color:#D73A49;--shiki-dark:#F47067">+</span><span style="color:#24292E;--shiki-dark:#ADBAC7"> row_idx </span><span style="color:#D73A49;--shiki-dark:#F47067">*</span><span style="color:#24292E;--shiki-dark:#ADBAC7"> row_stride </span><span style="color:#D73A49;--shiki-dark:#F47067">+</span><span style="color:#24292E;--shiki-dark:#ADBAC7"> start_idx</span></span>
+<span class="line"><span style="color:#24292E;--shiki-dark:#ADBAC7">content </span><span style="color:#D73A49;--shiki-dark:#F47067">=</span><span style="color:#24292E;--shiki-dark:#ADBAC7"> tl.load(write_contents_ptr </span><span style="color:#D73A49;--shiki-dark:#F47067">+</span><span style="color:#24292E;--shiki-dark:#ADBAC7"> cu_start </span><span style="color:#D73A49;--shiki-dark:#F47067">+</span><span style="color:#24292E;--shiki-dark:#ADBAC7"> block, </span><span style="color:#E36209;--shiki-dark:#F69D50">mask</span><span style="color:#D73A49;--shiki-dark:#F47067">=</span><span style="color:#24292E;--shiki-dark:#ADBAC7">mask)</span></span>
+<span class="line"><span style="color:#24292E;--shiki-dark:#ADBAC7">tl.store(row_ptr </span><span style="color:#D73A49;--shiki-dark:#F47067">+</span><span style="color:#24292E;--shiki-dark:#ADBAC7"> block, content, </span><span style="color:#E36209;--shiki-dark:#F69D50">mask</span><span style="color:#D73A49;--shiki-dark:#F47067">=</span><span style="color:#24292E;--shiki-dark:#ADBAC7">mask)</span></span>
+<span class="line"><span style="color:#6A737D;--shiki-dark:#768390"># program 0 往第 2 行第 3 列写 3,1,2。program 1 往第 0 行第 1 列写 -1,-2,-5。</span></span></code></pre>
+<p>block table 在 <a href="https://github.com/vllm-project/vllm/blob/e80b6c642f21fd5b24439825592f5b9ced36add8/vllm/v1/worker/gpu/block_table.py#L111-L144"><code>append_block_ids</code></a> 里调用 <code>stage_write</code>。<code>start</code> 是这个 slot 上已经有多少个 block，所以只追加新的。一个 KV group 时调用 <code>apply_write()</code>。多个 group 时 <code>FusedStagedWriter</code> 把它们合成一次 kernel。<code>num_computed_tokens</code> 用 <code>stage_write_elem(index, x)</code>，从第 0 列写一个数，后面同样是 <code>apply_write</code>。</p>
+<pre class="mermaid">flowchart LR
+  table["GPU 上的 block table，旧的 block id 还在"]
+  newb["这一步新加的 block id"] --> lists["四个 list：行号、起始列、内容、累计长度"]
+  lists --> pack["接成四段连续 buffer"]
+  pack --> h2d["内容拷上 GPU；行号和起始列放进 UVA pool"]
+  h2d --> ker["一个 kernel 写进表里对应的位置"]
+  ker --> table</pre>
+<h3 id="区别">区别</h3>
+<p>V1 每一步都把前 <code>num_reqs</code> 行从 CPU 整段拷到 GPU。V2 的表留在 GPU 上，这一步只把新加的 block id 传过去，一次 kernel 写进对应的格子。CPU 不等这次写完。</p> </div> </article>  </main> <footer class="site-footer">© 2026 caocheng</footer> </div> <script>
+      (function () {
+        var button = document.getElementById('theme-toggle');
+        if (!button) return;
+        var colors = { light: '#f4f0e8', dark: '#141210' };
+        var sync = function (theme) {
+          document.documentElement.dataset.theme = theme;
+          localStorage.setItem('theme', theme);
+          button.setAttribute('aria-pressed', theme === 'dark' ? 'true' : 'false');
+          var meta = document.querySelector('meta[name="theme-color"]');
+          if (meta) meta.setAttribute('content', colors[theme]);
+        };
+        button.addEventListener('click', function () {
+          var next = document.documentElement.dataset.theme === 'dark' ? 'light' : 'dark';
+          sync(next);
+        });
+      })();
+    </script> </body> </html> <script type="module" src="/_astro/_slug_.astro_astro_type_script_index_0_lang.Dj5ilyM3.js"></script>

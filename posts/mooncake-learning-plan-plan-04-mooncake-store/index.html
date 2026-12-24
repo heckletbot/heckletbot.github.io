@@ -1,0 +1,216 @@
+<!DOCTYPE html><html lang="zh-CN"> <head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>阶段 4：Mooncake Store（随后 5–7 天） · Pinocchio</title><meta name="description" content="目标：理解 Master 只管元数据、Client 互传数据；回头看 MooncakeStoreConnector 如何用 Put/Get 做 prefix cache。跳过 HA、K8s、SSD offload、多租户调优。"><meta name="author" content="caocheng"><meta name="theme-color" content="#f4f0e8"><link rel="canonical" href="https://heckletbot.github.io/posts/mooncake-learning-plan-plan-04-mooncake-store/"><link rel="icon" href="/favicon.svg" type="image/svg+xml"><meta property="og:type" content="article"><meta property="og:title" content="阶段 4：Mooncake Store（随后 5–7 天） · Pinocchio"><meta property="og:description" content="目标：理解 Master 只管元数据、Client 互传数据；回头看 MooncakeStoreConnector 如何用 Put/Get 做 prefix cache。跳过 HA、K8s、SSD offload、多租户调优。"><meta property="og:url" content="https://heckletbot.github.io/posts/mooncake-learning-plan-plan-04-mooncake-store/"><meta property="og:site_name" content="Pinocchio"><meta property="og:locale" content="zh_CN"><script>
+      (function () {
+        var stored = localStorage.getItem('theme');
+        var theme = stored === 'light' || stored === 'dark'
+          ? stored
+          : (window.matchMedia('(prefers-color-scheme: dark)').matches ? 'dark' : 'light');
+        document.documentElement.dataset.theme = theme;
+        var meta = document.querySelector('meta[name="theme-color"]');
+        if (meta) meta.setAttribute('content', theme === 'dark' ? '#141210' : '#f4f0e8');
+      })();
+    </script><link rel="stylesheet" href="/_astro/about.D8P7ObAV.css"></head> <body> <a class="skip" href="#content">跳到正文</a> <div class="shell"> <header class="site-header"> <a class="brand" href="/"> <span class="brand-mark">P</span> <span class="brand-name">Pinocchio</span> </a> <nav class="nav" aria-label="站内"> <a href="/">文章</a><a href="/archive/">归档</a> <button id="theme-toggle" class="theme-toggle" type="button" aria-label="切换浅色或深色外观" aria-pressed="false"> <svg class="icon-moon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" aria-hidden="true"> <path d="M21 14.5A8.5 8.5 0 1 1 9.5 3 7 7 0 0 0 21 14.5z" stroke-linejoin="round"></path> </svg> <svg class="icon-sun" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" aria-hidden="true"> <circle cx="12" cy="12" r="4"></circle> <path d="M12 3v1.5M12 19.5V21M4.9 4.9l1.1 1.1M18 18l1.1 1.1M3 12h1.5M19.5 12H21M4.9 19.1 6 18M18 6l1.1-1.1" stroke-linecap="round"></path> </svg> </button> </nav> </header> <main id="content">  <article> <header class="post-header"> <p class="post-kicker"> <time datetime="2026-08-26">2026年08月26日</time>  ·   <a href="/tags/Mooncake/">Mooncake</a>  </p> <h1 class="post-title">阶段 4：Mooncake Store（随后 5–7 天）</h1> </header> <nav class="toc" aria-label="目录"> <p>目录</p> <ol> <li> <a href="#要看的内容">要看的内容</a> </li><li> <a href="#要掌握的知识">要掌握的知识</a> </li><li class="toc-sub"> <a href="#store-不是-redis">Store 不是 Redis</a> </li><li class="toc-sub"> <a href="#两个进程角色">两个进程角色</a> </li><li class="toc-sub"> <a href="#put--get-数据路径必须能画">Put / Get 数据路径（必须能画）</a> </li><li class="toc-sub"> <a href="#回头看-mooncakestoreconnector">回头看 MooncakeStoreConnector</a> </li><li> <a href="#关键代码所在的文件">关键代码所在的文件</a> </li><li class="toc-sub"> <a href="#必读">必读</a> </li><li class="toc-sub"> <a href="#connector-对照只读文档--点到为止">Connector 对照（只读文档 + 点到为止）</a> </li><li> <a href="#自我验证">自我验证</a> </li> </ol> </nav> <div class="prose"> <p>目标：理解 Master 只管元数据、Client 互传数据；回头看 <code>MooncakeStoreConnector</code> 如何用 Put/Get 做 prefix cache。跳过 HA、K8s、SSD offload、多租户调优。</p>
+<hr>
+<h2 id="要看的内容">要看的内容</h2>
+<ol>
+<li><a href="https://kvcache-ai.github.io/Mooncake/design/mooncake-store.html">Mooncake Store 设计</a>（本地 <code>docs/source/design/store/mooncake-store.md</code>）——读 Introduction + Architecture + Client API 概述；遇到 HA / Snapshot / SSD 章节直接跳</li>
+<li><a href="https://kvcache-ai.github.io/Mooncake/api-reference/python/mooncake-store.html">Python Store API</a></li>
+<li>Quick Start 里的单机 Put/Get 示例：<code>docs/source/getting_started/quick-start.md</code>（<code>MooncakeDistributedStore.setup</code> / <code>put</code> / <code>get</code>）</li>
+<li>回头读：<a href="https://kvcache-ai.github.io/Mooncake/deployment/integrations/vllm/kv-cache-storage.html">KV Cache Storage &#x26; Sharing</a></li>
+<li><a href="https://docs.vllm.ai/en/latest/features/mooncake_store_connector_usage/">MooncakeStoreConnector 用法</a></li>
+<li><a href="https://vllm.ai/blog/2026-05-06-mooncake-store">vLLM × Mooncake Store 博客</a></li>
+</ol>
+<p>不要读：<code>docs/source/deployment/mooncake-store-deployment-guide.md</code>、K8s、SSD 专章。</p>
+<hr>
+<h2 id="要掌握的知识">要掌握的知识</h2>
+<h3 id="store-不是-redis">Store 不是 Redis</h3>
+<ul>
+<li>Key 由上层（vLLM block hash）给定，value 写入后视为不可变，直到 Remove。</li>
+<li>定位是 <strong>KV cache 对象池</strong>，不是通用缓存。Get 保证读到完整一致的一版；副本是 best-effort。</li>
+</ul>
+<h3 id="两个进程角色">两个进程角色</h3>
+<table>
+<thead>
+<tr>
+<th>组件</th>
+<th>干什么</th>
+<th>不干什么</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>Master（<code>mooncake_master</code>）</td>
+<td>对象→切片→segment 的映射、分配、租约、淘汰</td>
+<td><strong>不搬 KV 字节</strong></td>
+</tr>
+<tr>
+<td>Client</td>
+<td>双角色：① 作为调用方 Put/Get；② 作为存储节点贡献一段 DRAM segment，给别人用 TE 读写</td>
+<td>不自己当中心交换机</td>
+</tr>
+</tbody>
+</table>
+<p>Client 三种用法（设计文档原话，本阶段记住 embedded 即可）：</p>
+<ul>
+<li><strong>Embedded</strong>：推理进程 in-process 链入，既发请求也可能贡献 <code>global_segment_size</code></li>
+<li>Dummy / Real：TP 多 rank 时 dummy 转发到本实例唯一 real client（知道即可）</li>
+<li>Standalone store service：独立进程持有内存池（部署向，跳过）</li>
+</ul>
+<p><code>global_segment_size=0</code> → 纯客户端；<code>local_buffer_size=0</code> → 纯存储端。</p>
+<h3 id="put--get-数据路径必须能画">Put / Get 数据路径（必须能画）</h3>
+<p><strong>Put</strong></p>
+<pre class="astro-code astro-code-themes github-light github-dark-dimmed" style="background-color:#fff;--shiki-dark-bg:#22272e;color:#24292e;--shiki-dark:#adbac7; overflow-x: auto;" tabindex="0" data-language="text"><code><span class="line"><span>Client.Put(key, slices)</span></span>
+<span class="line"><span>  → MasterClient.PutStart(key, slice_lengths)   # Master 在某几个 segment 上划片</span></span>
+<span class="line"><span>  → TransferSubmitter 用 TE WRITE</span></span>
+<span class="line"><span>        把本地 slices 写到持有这些 segment 的远端 Client</span></span>
+<span class="line"><span>  → MasterClient.PutEnd(key)                    # 对象对 Get 可见</span></span></code></pre>
+<p><strong>Get</strong></p>
+<pre class="astro-code astro-code-themes github-light github-dark-dimmed" style="background-color:#fff;--shiki-dark-bg:#22272e;color:#24292e;--shiki-dark:#adbac7; overflow-x: auto;" tabindex="0" data-language="text"><code><span class="line"><span>Client.Get(key, local_slices)</span></span>
+<span class="line"><span>  → MasterClient.GetReplicaList(key)            # 只要元数据：副本在哪些 buffer</span></span>
+<span class="line"><span>  → TransferSubmitter 用 TE READ</span></span>
+<span class="line"><span>        从远端 Client 的 segment 读到本地已注册 buffer</span></span></code></pre>
+<p>和 Connector 阶段对比：</p>
+<table>
+<thead>
+<tr>
+<th></th>
+<th>MooncakeConnector</th>
+<th>Store Put/Get</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>谁决定地址</td>
+<td>Decode 经 ZMQ 把 KV base+block 告诉 Prefill</td>
+<td>Master 分配 / 查询 replica descriptor</td>
+</tr>
+<tr>
+<td>谁搬数据</td>
+<td>Prefill Worker 的 TE</td>
+<td>发起 Put/Get 的那个 Client 的 TE</td>
+</tr>
+<tr>
+<td>生命周期</td>
+<td>跟这一次 PD 请求</td>
+<td>对象可被后来的实例按 key 命中</td>
+</tr>
+</tbody>
+</table>
+<h3 id="回头看-mooncakestoreconnector">回头看 MooncakeStoreConnector</h3>
+<p>职责一句话：<strong>vLLM 用 block hash 当 Store 的 key，命中则跳过对应 prefill 计算，未命中则把算出来的 KV Put 进池。</strong></p>
+<p>本阶段应能解释，不必把 vLLM 里那份 connector 逐行读完（实现在 vLLM 仓库，不在 Mooncake）：</p>
+<ul>
+<li>Scheduler 侧：用 token block hash 问 Master（或 Store API）有没有这些 key</li>
+<li>Worker 侧：每个 GPU rank 内嵌 Mooncake client；GPU KV 仍要 <code>register</code> 成 TE buffer，才能 GPUDirect 进出池</li>
+<li>和 P2P Connector 可叠加（<code>MultiConnector</code>）：P 既直传给 D，也写入共享池。知道这层关系即可，不配集群</li>
+</ul>
+<p>Python 最小闭环（理解字段，不一定真跑）：</p>
+<pre class="astro-code astro-code-themes github-light github-dark-dimmed" style="background-color:#fff;--shiki-dark-bg:#22272e;color:#24292e;--shiki-dark:#adbac7; overflow-x: auto;" tabindex="0" data-language="python"><code><span class="line"><span style="color:#D73A49;--shiki-dark:#F47067">from</span><span style="color:#24292E;--shiki-dark:#ADBAC7"> mooncake.store </span><span style="color:#D73A49;--shiki-dark:#F47067">import</span><span style="color:#24292E;--shiki-dark:#ADBAC7"> MooncakeDistributedStore</span></span>
+<span class="line"><span style="color:#24292E;--shiki-dark:#ADBAC7">store </span><span style="color:#D73A49;--shiki-dark:#F47067">=</span><span style="color:#24292E;--shiki-dark:#ADBAC7"> MooncakeDistributedStore()</span></span>
+<span class="line"><span style="color:#24292E;--shiki-dark:#ADBAC7">store.setup(</span><span style="color:#005CC5;--shiki-dark:#6CB6FF">...</span><span style="color:#24292E;--shiki-dark:#ADBAC7">, </span><span style="color:#E36209;--shiki-dark:#F69D50">metadata_server</span><span style="color:#D73A49;--shiki-dark:#F47067">=</span><span style="color:#032F62;--shiki-dark:#96D0FF">"P2PHANDSHAKE"</span><span style="color:#24292E;--shiki-dark:#ADBAC7">, </span><span style="color:#E36209;--shiki-dark:#F69D50">master_server_addr</span><span style="color:#D73A49;--shiki-dark:#F47067">=</span><span style="color:#032F62;--shiki-dark:#96D0FF">"127.0.0.1:50051"</span><span style="color:#24292E;--shiki-dark:#ADBAC7">, </span><span style="color:#E36209;--shiki-dark:#F69D50">protocol</span><span style="color:#D73A49;--shiki-dark:#F47067">=</span><span style="color:#032F62;--shiki-dark:#96D0FF">"tcp"</span><span style="color:#24292E;--shiki-dark:#ADBAC7">)</span></span>
+<span class="line"><span style="color:#24292E;--shiki-dark:#ADBAC7">store.put(</span><span style="color:#032F62;--shiki-dark:#96D0FF">"hello_key"</span><span style="color:#24292E;--shiki-dark:#ADBAC7">, </span><span style="color:#D73A49;--shiki-dark:#F47067">b</span><span style="color:#032F62;--shiki-dark:#96D0FF">"..."</span><span style="color:#24292E;--shiki-dark:#ADBAC7">)</span></span>
+<span class="line"><span style="color:#24292E;--shiki-dark:#ADBAC7">store.get(</span><span style="color:#032F62;--shiki-dark:#96D0FF">"hello_key"</span><span style="color:#24292E;--shiki-dark:#ADBAC7">)</span></span></code></pre>
+<p><code>P2PHANDSHAKE</code> 仍然只服务 TE 元数据；<strong>Master 地址是另一回事</strong>（默认 <code>50051</code>）。</p>
+<hr>
+<h2 id="关键代码所在的文件">关键代码所在的文件</h2>
+<p>路径相对 <code>D:\docs\Mooncake</code>。跳过 <code>mooncake-store/include/ha/</code>、<code>local_ssd/</code>、<code>nvme_kv_*</code>。</p>
+<h3 id="必读">必读</h3>
+<table>
+<thead>
+<tr>
+<th>文件</th>
+<th>盯什么</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td><code>mooncake-store/include/client_service.h</code></td>
+<td><code>class Client</code>：<code>Put</code> / <code>Get</code> / <code>Remove</code> 的对外语义</td>
+</tr>
+<tr>
+<td><code>mooncake-store/include/master_client.h</code></td>
+<td>Client→Master RPC：<code>PutStart</code> / <code>PutEnd</code> / <code>GetReplicaList</code></td>
+</tr>
+<tr>
+<td><code>mooncake-store/include/master_service.h</code></td>
+<td>Master 进程侧：集群资源池、分配与元数据（文件很大，只搜 Put/Get 相关方法名）</td>
+</tr>
+<tr>
+<td><code>mooncake-store/include/replica.h</code></td>
+<td>副本描述符：Get 之后 TE 该写/读哪段 buffer</td>
+</tr>
+<tr>
+<td><code>mooncake-store/include/types.h</code></td>
+<td><code>ObjectKey</code>、<code>Slice</code>、<code>ErrorCode</code>、<code>ReplicateConfig</code></td>
+</tr>
+<tr>
+<td><code>mooncake-store/include/segment.h</code></td>
+<td>Store 视角的 segment（Client 贡献的那块池）</td>
+</tr>
+<tr>
+<td><code>mooncake-store/include/transfer_task.h</code></td>
+<td><code>TransferSubmitter</code>：把 replica descriptor + slices 变成 TE 请求</td>
+</tr>
+<tr>
+<td><code>mooncake-store/src/transfer_task.cpp</code></td>
+<td><code>submit</code> / <code>submitTransferEngineOperation</code>：真正调用 <code>engine_.submitTransfer</code></td>
+</tr>
+<tr>
+<td><code>mooncake-store/include/pyclient.h</code></td>
+<td>Python / dummy-real 那一层的 C++ 包装入口</td>
+</tr>
+<tr>
+<td><code>mooncake-integration/store/store_py.cpp</code></td>
+<td><code>py::class_&#x3C;MooncakeStorePyWrapper>(m, "MooncakeDistributedStore")</code></td>
+</tr>
+</tbody>
+</table>
+<h3 id="connector-对照只读文档--点到为止">Connector 对照（只读文档 + 点到为止）</h3>
+<table>
+<thead>
+<tr>
+<th>位置</th>
+<th>作用</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td><code>docs/source/deployment/integrations/vllm/kv-cache-storage.md</code></td>
+<td>vLLM 如何把 Store 配成 <code>MooncakeStoreConnector</code></td>
+</tr>
+<tr>
+<td><code>mooncake-wheel/mooncake/mooncake_connector_v1.py</code></td>
+<td><strong>不要和 StoreConnector 搞混</strong>；这是 P2P Connector。对照完「它为什么不调 Put/Get」即可</td>
+</tr>
+</tbody>
+</table>
+<hr>
+<h2 id="自我验证">自我验证</h2>
+<ol>
+<li>Master 宕了但两个 Client 还在：已经 Put 成功的对象，还能 Get 到吗？新的 Put 还能分配空间吗？由此说明 Master 在数据面上的位置。</li>
+<li>画出 Put 的三步（Start / TE WRITE / End）。若 TE WRITE 成功但 <code>PutEnd</code> 没调用，Get 会怎样？</li>
+<li>Get 时 Client 已经知道 key，为什么还要先问 Master，而不是直接连某个 Peer？</li>
+<li><code>TransferSubmitter</code> 和 <code>MooncakeConnectorWorker._send_blocks</code> 都调用 TE。它们的「远端地址」分别从哪来？</li>
+<li><code>global_segment_size</code> 和 <code>local_buffer_size</code> 各控制什么？纯客户端该怎么设？</li>
+<li>为什么说 Store 的 value 写入后不可变？这对 vLLM prefix cache 的 key 设计意味着什么？</li>
+<li>MooncakeStoreConnector 用什么当 Store 的 key？两个 vLLM 进程 <code>PYTHONHASHSEED</code> 不一致时会发生什么（文档里的坑）？</li>
+<li>P2P Connector 的一次 PD 直传，会不会自动把 KV 写进 Store？要跨实例复用 prefix，缺了哪一步？</li>
+<li><code>setup(..., metadata_server="P2PHANDSHAKE", master_server_addr="127.0.0.1:50051")</code> 这两个地址为什么都要？能不能合成一个？</li>
+<li>用一段话讲完：用户第二条带相同 system prompt 的请求进来后，StoreConnector 如何让 Prefill 少算、MooncakeConnector 又如何把（可能不完整的）KV 交给 Decode。</li>
+</ol> </div> </article>  </main> <footer class="site-footer">© 2026 caocheng</footer> </div> <script>
+      (function () {
+        var button = document.getElementById('theme-toggle');
+        if (!button) return;
+        var colors = { light: '#f4f0e8', dark: '#141210' };
+        var sync = function (theme) {
+          document.documentElement.dataset.theme = theme;
+          localStorage.setItem('theme', theme);
+          button.setAttribute('aria-pressed', theme === 'dark' ? 'true' : 'false');
+          var meta = document.querySelector('meta[name="theme-color"]');
+          if (meta) meta.setAttribute('content', colors[theme]);
+        };
+        button.addEventListener('click', function () {
+          var next = document.documentElement.dataset.theme === 'dark' ? 'light' : 'dark';
+          sync(next);
+        });
+      })();
+    </script> </body> </html> <script type="module" src="/_astro/_slug_.astro_astro_type_script_index_0_lang.Dj5ilyM3.js"></script>

@@ -1,0 +1,133 @@
+<!DOCTYPE html><html lang="zh-CN"> <head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>V1 和 V2 差在哪 · Pinocchio</title><meta name="description" content="代码版本：vLLM e80b6c6。"><meta name="author" content="caocheng"><meta name="theme-color" content="#f4f0e8"><link rel="canonical" href="https://heckletbot.github.io/posts/vllm-mrv2-learning-plan-docs-01-overview/"><link rel="icon" href="/favicon.svg" type="image/svg+xml"><meta property="og:type" content="article"><meta property="og:title" content="V1 和 V2 差在哪 · Pinocchio"><meta property="og:description" content="代码版本：vLLM e80b6c6。"><meta property="og:url" content="https://heckletbot.github.io/posts/vllm-mrv2-learning-plan-docs-01-overview/"><meta property="og:site_name" content="Pinocchio"><meta property="og:locale" content="zh_CN"><script>
+      (function () {
+        var stored = localStorage.getItem('theme');
+        var theme = stored === 'light' || stored === 'dark'
+          ? stored
+          : (window.matchMedia('(prefers-color-scheme: dark)').matches ? 'dark' : 'light');
+        document.documentElement.dataset.theme = theme;
+        var meta = document.querySelector('meta[name="theme-color"]');
+        if (meta) meta.setAttribute('content', theme === 'dark' ? '#141210' : '#f4f0e8');
+      })();
+    </script><link rel="stylesheet" href="/_astro/about.D8P7ObAV.css"></head> <body> <a class="skip" href="#content">跳到正文</a> <div class="shell"> <header class="site-header"> <a class="brand" href="/"> <span class="brand-mark">P</span> <span class="brand-name">Pinocchio</span> </a> <nav class="nav" aria-label="站内"> <a href="/">文章</a><a href="/archive/">归档</a> <button id="theme-toggle" class="theme-toggle" type="button" aria-label="切换浅色或深色外观" aria-pressed="false"> <svg class="icon-moon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" aria-hidden="true"> <path d="M21 14.5A8.5 8.5 0 1 1 9.5 3 7 7 0 0 0 21 14.5z" stroke-linejoin="round"></path> </svg> <svg class="icon-sun" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" aria-hidden="true"> <circle cx="12" cy="12" r="4"></circle> <path d="M12 3v1.5M12 19.5V21M4.9 4.9l1.1 1.1M18 18l1.1 1.1M3 12h1.5M19.5 12H21M4.9 19.1 6 18M18 6l1.1-1.1" stroke-linecap="round"></path> </svg> </button> </nav> </header> <main id="content">  <article> <header class="post-header"> <p class="post-kicker"> <time datetime="2026-10-18">2026年10月18日</time>  ·   <a href="/tags/vLLM/">vLLM</a>  </p> <h1 class="post-title">V1 和 V2 差在哪</h1> </header>  <div class="prose"> <p>代码版本：<a href="https://github.com/vllm-project/vllm/commit/e80b6c642f21fd5b24439825592f5b9ced36add8">vLLM <code>e80b6c6</code></a>。</p>
+<p>V1 的 <code>GPUModelRunner</code> 在 <a href="https://github.com/vllm-project/vllm/blob/e80b6c642f21fd5b24439825592f5b9ced36add8/vllm/v1/worker/gpu_model_runner.py"><code>gpu_model_runner.py</code></a>。V2 的同名类在 <a href="https://github.com/vllm-project/vllm/tree/e80b6c642f21fd5b24439825592f5b9ced36add8/vllm/v1/worker/gpu"><code>vllm/v1/worker/gpu/</code></a>。Worker 在 <a href="https://github.com/vllm-project/vllm/blob/e80b6c642f21fd5b24439825592f5b9ced36add8/vllm/v1/worker/gpu_worker.py#L567-L583"><code>_make_model_runner</code></a> 里二选一。官方设计说明是 <a href="https://github.com/vllm-project/vllm/blob/e80b6c642f21fd5b24439825592f5b9ced36add8/docs/design/model_runner_v2.md"><code>docs/design/model_runner_v2.md</code></a>。</p>
+<h2 id="两层解耦">两层解耦</h2>
+<p>Engine 从 V0 到 V1，把 Scheduler 和 Worker 的责任拆开：Scheduler 是控制面，Worker 是数据面。每个 EngineCore 有一个 Scheduler，管理一组 Worker。</p>
+<p>Model runner 从 V1 到 V2，再把 request 下发这一段在 CPU 和 GPU 之间拆开。目标是降低 GPU 执行对 CPU 中间处理和同步等待的依赖，让 CPU 编排和 GPU 执行重叠。一步推理收成：CPU 下发一次，GPU 执行，结果回到 CPU。</p>
+<p>设计上把长期状态和本步输入分开，对应 persistent batch。设备直接消费设备上的结果。独立快照和缓冲池把 CPU 写的内存和 GPU 读的内存分开，去掉访存竞争。最终要降的是每一步执行的管理成本。</p>
+<p>官方设计说明把这些拆成九条主张：</p>
+<table>
+<thead>
+<tr>
+<th>#</th>
+<th>主张</th>
+<th>针对 V1 的什么</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>1</td>
+<td>Persistent batch 重做</td>
+<td>持久状态 tensor 直接当本步输入，请求进出要整表重排，还要另存 <code>CachedRequestState</code></td>
+</tr>
+<tr>
+<td>2</td>
+<td>Async-first</td>
+<td>异步调度是后补的，核心循环里仍有 CPU 同步</td>
+</tr>
+<tr>
+<td>3</td>
+<td>去掉 async barrier</td>
+<td>用屏障保护复用的 pinned buffer，容易漏、组织僵硬、重叠变少</td>
+</tr>
+<tr>
+<td>4</td>
+<td><code>StagedWriteTensor</code></td>
+<td>block table 这类大 tensor 每步整段 H2D</td>
+</tr>
+<tr>
+<td>5</td>
+<td>GPU 上准备输入、处理输出</td>
+<td>Python 拼 <code>input_ids</code> / <code>positions</code> 是 CPU 瓶颈；投机解码时 CPU 还不知道某些值</td>
+</tr>
+<tr>
+<td>6</td>
+<td>Triton sampler</td>
+<td>每步重建 <code>SamplingMetadata</code>；投机解码要把参数复制成 logits 行数；logprobs 先物化整张词表</td>
+</tr>
+<tr>
+<td>7</td>
+<td>模块化</td>
+<td><code>gpu_model_runner.py</code> 单文件过大</td>
+</tr>
+<tr>
+<td>8</td>
+<td><code>dummy_run</code> 不再包办所有假跑</td>
+<td>profiling、compile、CUDA graph、warmup、DP 空转挤在一个函数里，容易和 <code>execute_model</code> 漂移</td>
+</tr>
+<tr>
+<td>9</td>
+<td>显式管理 CUDA graph</td>
+<td>V1 的图藏在 wrapper 里，难推理、难扩展</td>
+</tr>
+</tbody>
+</table>
+<p>下面三张表是其中最核心的三处差别。</p>
+<table>
+<thead>
+<tr>
+<th></th>
+<th>V1</th>
+<th>V2</th>
+<th>说明</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>Persistent batch</td>
+<td>这些 tensor 就是这一 step 的 model input。Request 结束要 <code>condense()</code> 把后面的 row 往前挪</td>
+<td>每个 request 一个固定 slot。这一 step 的 input 用 <code>idx_mapping</code> gather 出来</td>
+<td><a href="/posts/vllm-mrv2-learning-plan-docs-02-persistent-batch/">02</a></td>
+</tr>
+<tr>
+<td>Async scheduling</td>
+<td><code>synchronize_input_prep()</code> 等上一 step 的 H2D 结束，CPU 才能改同一块 pinned memory。<code>_to_list()</code> 在 sample 之后立刻 <code>synchronize</code></td>
+<td>CPU 写的 tensor 不 pin。每 step 拷到 pool 里的另一个 buffer，GPU 读那一份。<code>AsyncOutput.get_output()</code> 才 <code>synchronize</code></td>
+<td><a href="/posts/vllm-mrv2-learning-plan-docs-03-async/">03</a></td>
+</tr>
+<tr>
+<td>Sampler</td>
+<td><code>SamplingMetadata</code> 每 step 重建。Speculative decoding 里 <code>expand_batch_to_tokens</code> 把 temperature 复制成和 logits 行数一样长</td>
+<td>Temperature 留在 request 的 slot 上。<code>gumbel_block_argmax</code> 用 <code>expanded_idx_mapping</code> 查</td>
+<td><a href="/posts/vllm-mrv2-learning-plan-docs-04-sampler/">04</a></td>
+</tr>
+</tbody>
+</table>
+<h2 id="哪个配置走-v2">哪个配置走 V2</h2>
+<p><a href="https://github.com/vllm-project/vllm/blob/e80b6c642f21fd5b24439825592f5b9ced36add8/vllm/config/vllm.py#L703-L740"><code>use_v2_model_runner</code></a> 按这个顺序返回：</p>
+<ol>
+<li>配了 HiSparse：返回 V2。<code>VLLM_USE_V2_MODEL_RUNNER=0</code> 会抛 <code>ValueError</code>。</li>
+<li>配了 watermark：返回 V2。设成 <code>0</code> 只打一条日志。</li>
+<li>环境变量有值：用这个值。</li>
+<li>没有 Triton：V1。</li>
+<li><a href="https://github.com/vllm-project/vllm/blob/e80b6c642f21fd5b24439825592f5b9ced36add8/vllm/config/vllm.py#L3011-L3045"><code>_get_v2_model_runner_unsupported_features</code></a> 非空：V1。里面是 <code>external_launcher</code> 且 pipeline parallel > 1、speculative method 为 <code>suffix</code> 或 <code>custom_class</code>、EAGLE 的 parallel drafting、异构词表的 draft model，以及打开 micro-batch 时并进来的 DBO 项。</li>
+<li>其余：V2。</li>
+</ol>
+<p>调用方如果已经认定要用 V2，同一份清单改走 <code>_validate_v2_model_runner()</code>，命中就抛异常。</p>
+<p><a href="https://github.com/vllm-project/vllm/blob/e80b6c642f21fd5b24439825592f5b9ced36add8/vllm/config/vllm.py#L3047-L3093"><code>_get_v1_model_runner_unsupported_features</code></a> 是 V1 拒绝的配置：PCP、pipeline parallel 加 async scheduling、DSpark、adaptive verification、draft <code>lm_head</code> 量化、sliding 和 full attention 混用的 DFlash、带 candidate head 的 DFlash、diffusion、batch-sharded sampling。注释写明 candidate head 在 V1 上会走 <code>DFlashProposer</code>，效果退化成 DFlash1。同函数注释也写明 MRV1 已 deprecated，pipeline parallel 加 async scheduling 这个组合不修，直接禁用。</p> </div> </article>  </main> <footer class="site-footer">© 2026 caocheng</footer> </div> <script>
+      (function () {
+        var button = document.getElementById('theme-toggle');
+        if (!button) return;
+        var colors = { light: '#f4f0e8', dark: '#141210' };
+        var sync = function (theme) {
+          document.documentElement.dataset.theme = theme;
+          localStorage.setItem('theme', theme);
+          button.setAttribute('aria-pressed', theme === 'dark' ? 'true' : 'false');
+          var meta = document.querySelector('meta[name="theme-color"]');
+          if (meta) meta.setAttribute('content', colors[theme]);
+        };
+        button.addEventListener('click', function () {
+          var next = document.documentElement.dataset.theme === 'dark' ? 'light' : 'dark';
+          sync(next);
+        });
+      })();
+    </script> </body> </html> <script type="module" src="/_astro/_slug_.astro_astro_type_script_index_0_lang.Dj5ilyM3.js"></script>

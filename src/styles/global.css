@@ -361,6 +361,81 @@ input {
   font-size: 1.22rem;
 }
 
+.prose h4 {
+  margin: 1.4em 0 0.3em;
+  font-family: var(--serif);
+  font-size: 1.08rem;
+  font-weight: 560;
+}
+
+.toc {
+  margin-top: 1.6rem;
+  padding: 0.9rem 1rem 1rem;
+  border: 1px solid var(--line);
+  border-radius: 0.8rem;
+}
+
+.toc p {
+  margin: 0 0 0.4rem;
+  color: var(--faint);
+  font-size: 0.82rem;
+  letter-spacing: 0.08em;
+}
+
+.toc ol {
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+
+.toc li { margin: 0.2rem 0; }
+
+.toc a {
+  color: var(--muted);
+  text-decoration: none;
+  font-size: 0.92rem;
+}
+
+.toc a:hover { color: var(--accent); }
+
+.toc-sub { padding-left: 1rem; }
+
+.prose table {
+  display: block;
+  width: 100%;
+  overflow-x: auto;
+  border-collapse: collapse;
+  font-size: 0.92rem;
+  line-height: 1.55;
+}
+
+.prose th,
+.prose td {
+  padding: 0.45rem 0.65rem;
+  border-bottom: 1px solid var(--line);
+  text-align: left;
+  vertical-align: top;
+}
+
+.prose th {
+  color: var(--muted);
+  font-weight: 600;
+}
+
+.prose .katex-display {
+  overflow-x: auto;
+  overflow-y: hidden;
+  padding: 0.2rem 0;
+}
+
+.prose pre.mermaid {
+  overflow-x: auto;
+  padding: 0.8rem;
+  background: var(--bg-code);
+  border-radius: 0.7rem;
+  box-shadow: inset 0 0 0 1px var(--line);
+}
+
 .prose a { color: var(--accent); }
 
 .prose ul,

@@ -1,0 +1,213 @@
+<!DOCTYPE html><html lang="zh-CN"> <head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>02 · MRV2 当前支持的特性全景与启用开关 · Pinocchio</title><meta name="description" content="目标：搞清楚「我的这个启动命令，到底跑的是 V1 还是 V2」，以及 V2 这个包里到底已经长出了哪些特性。"><meta name="author" content="caocheng"><meta name="theme-color" content="#f4f0e8"><link rel="canonical" href="https://heckletbot.github.io/posts/vllm-mrv2-learning-plan-prompts-02-v2-features/"><link rel="icon" href="/favicon.svg" type="image/svg+xml"><meta property="og:type" content="article"><meta property="og:title" content="02 · MRV2 当前支持的特性全景与启用开关 · Pinocchio"><meta property="og:description" content="目标：搞清楚「我的这个启动命令，到底跑的是 V1 还是 V2」，以及 V2 这个包里到底已经长出了哪些特性。"><meta property="og:url" content="https://heckletbot.github.io/posts/vllm-mrv2-learning-plan-prompts-02-v2-features/"><meta property="og:site_name" content="Pinocchio"><meta property="og:locale" content="zh_CN"><script>
+      (function () {
+        var stored = localStorage.getItem('theme');
+        var theme = stored === 'light' || stored === 'dark'
+          ? stored
+          : (window.matchMedia('(prefers-color-scheme: dark)').matches ? 'dark' : 'light');
+        document.documentElement.dataset.theme = theme;
+        var meta = document.querySelector('meta[name="theme-color"]');
+        if (meta) meta.setAttribute('content', theme === 'dark' ? '#141210' : '#f4f0e8');
+      })();
+    </script><link rel="stylesheet" href="/_astro/about.D8P7ObAV.css"></head> <body> <a class="skip" href="#content">跳到正文</a> <div class="shell"> <header class="site-header"> <a class="brand" href="/"> <span class="brand-mark">P</span> <span class="brand-name">Pinocchio</span> </a> <nav class="nav" aria-label="站内"> <a href="/">文章</a><a href="/archive/">归档</a> <button id="theme-toggle" class="theme-toggle" type="button" aria-label="切换浅色或深色外观" aria-pressed="false"> <svg class="icon-moon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" aria-hidden="true"> <path d="M21 14.5A8.5 8.5 0 1 1 9.5 3 7 7 0 0 0 21 14.5z" stroke-linejoin="round"></path> </svg> <svg class="icon-sun" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" aria-hidden="true"> <circle cx="12" cy="12" r="4"></circle> <path d="M12 3v1.5M12 19.5V21M4.9 4.9l1.1 1.1M18 18l1.1 1.1M3 12h1.5M19.5 12H21M4.9 19.1 6 18M18 6l1.1-1.1" stroke-linecap="round"></path> </svg> </button> </nav> </header> <main id="content">  <article> <header class="post-header"> <p class="post-kicker"> <time datetime="2026-10-18">2026年10月18日</time>  ·   <a href="/tags/vLLM/">vLLM</a>  </p> <h1 class="post-title">02 · MRV2 当前支持的特性全景与启用开关</h1> </header> <nav class="toc" aria-label="目录"> <p>目录</p> <ol> <li> <a href="#要看的内容">要看的内容</a> </li><li> <a href="#要掌握的知识">要掌握的知识</a> </li><li class="toc-sub"> <a href="#开关是三态的不是布尔">开关是三态的，不是布尔</a> </li><li class="toc-sub"> <a href="#mrv2-的能力版图按子包读">MRV2 的能力版图（按子包读）</a> </li><li class="toc-sub"> <a href="#有几个特性是只有-v2-才有">有几个特性是「只有 V2 才有」</a> </li><li> <a href="#prompt">Prompt</a> </li> </ol> </nav> <div class="prose"> <p>目标：搞清楚「我的这个启动命令，到底跑的是 V1 还是 V2」，以及 V2 这个包里到底已经长出了哪些特性。</p>
+<hr>
+<h2 id="要看的内容">要看的内容</h2>
+<ol>
+<li><code>vllm/config/vllm.py</code> · <code>VllmConfig.use_v2_model_runner</code> 属性——<strong>本章的核心函数</strong></li>
+<li><code>vllm/config/vllm.py</code> · <code>_get_v2_model_runner_unsupported_features()</code> / <code>_validate_v2_model_runner()</code></li>
+<li><code>vllm/envs.py</code> · <code>VLLM_USE_V2_MODEL_RUNNER</code>（类型是 <code>bool | None</code>，三态）</li>
+<li><code>vllm/v1/worker/gpu_worker.py</code> · <code>_make_model_runner()</code> 以及所有 <code>self.use_v2_model_runner</code> 分支</li>
+<li><code>ls vllm/v1/worker/gpu/</code> 和各子包（<code>sample/</code>、<code>spec_decode/</code>、<code>model_states/</code>、<code>mm/</code>、<code>pool/</code>、<code>metrics/</code>）——用目录结构反推特性清单</li>
+</ol>
+<hr>
+<h2 id="要掌握的知识">要掌握的知识</h2>
+<h3 id="开关是三态的不是布尔">开关是三态的，不是布尔</h3>
+<p><code>VLLM_USE_V2_MODEL_RUNNER</code> 默认 <code>None</code>（未设置），语义是「交给配置自己判断」。判定顺序（读 <code>use_v2_model_runner</code> 属性，自上而下短路）：</p>
+<table>
+<thead>
+<tr>
+<th>顺位</th>
+<th>条件</th>
+<th>结果</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>1</td>
+<td>配了 HiSparse（<code>attention_config.hisparse_config</code>）</td>
+<td><strong>强制 V2</strong>；显式设 <code>=0</code> 直接抛 <code>ValueError</code></td>
+</tr>
+<tr>
+<td>2</td>
+<td>配了 watermark（<code>watermark_config</code>）</td>
+<td><strong>强制 V2</strong>；显式设 <code>=0</code> 只打日志提示被覆盖</td>
+</tr>
+<tr>
+<td>3</td>
+<td>用户显式设了环境变量</td>
+<td>听用户的</td>
+</tr>
+<tr>
+<td>4</td>
+<td>没装 Triton</td>
+<td>回退 V1 并告警（MRV2 依赖 Triton）</td>
+</tr>
+<tr>
+<td>5</td>
+<td>命中 <code>_get_v2_model_runner_unsupported_features()</code></td>
+<td>回退 V1 并告警</td>
+</tr>
+<tr>
+<td>6</td>
+<td>其余</td>
+<td><strong>默认 V2</strong></td>
+</tr>
+</tbody>
+</table>
+<p>注意第 1、2 条和第 3 条的顺序：<strong>强制项排在用户开关之前</strong>，所以存在「我设了 0 但还是跑 V2」的情况。这是排查环境问题时最容易踩的坑。</p>
+<p>还要区分两条路径：</p>
+<ul>
+<li><code>use_v2_model_runner</code>（属性）是<strong>自动回退</strong>，命中不支持项就悄悄降级到 V1 + 一条 <code>warning_once</code>。</li>
+<li><code>_validate_v2_model_runner()</code> 是<strong>硬校验</strong>，命中就 <code>raise ValueError</code>。即用户显式要 V2 时不再允许静默降级。</li>
+</ul>
+<h3 id="mrv2-的能力版图按子包读">MRV2 的能力版图（按子包读）</h3>
+<table>
+<thead>
+<tr>
+<th>子包 / 文件</th>
+<th>承担的特性</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td><code>model_runner.py</code></td>
+<td>主循环：请求增删、输入准备、forward、采样、异步输出</td>
+</tr>
+<tr>
+<td><code>states.py</code> / <code>block_table.py</code> / <code>buffer_utils.py</code></td>
+<td>持久批状态、block table、<code>StagedWriteTensor</code> / UVA 基础设施</td>
+</tr>
+<tr>
+<td><code>input_batch.py</code></td>
+<td><code>InputBatch</code> 数据结构 + 一堆 Triton 输入准备 kernel</td>
+</tr>
+<tr>
+<td><code>attn_utils.py</code></td>
+<td>KV cache spec、注意力后端初始化、attn metadata 构造、KV sharing fast prefill</td>
+</tr>
+<tr>
+<td><code>cudagraph_utils.py</code></td>
+<td><code>CudaGraphManager</code> / <code>ModelCudaGraphManager</code>、捕获与 dispatch、显存 profiling</td>
+</tr>
+<tr>
+<td><code>warmup.py</code></td>
+<td>混合 prefill/decode warmup、kernel warmup</td>
+</tr>
+<tr>
+<td><code>sample/</code></td>
+<td>Triton sampler、gumbel 采样、top-k/top-p/min-p、penalties、bad_words、logit_bias、logprobs、prompt_logprobs、thinking budget、watermark、batch-sharded sampling、logits processor 接口</td>
+</tr>
+<tr>
+<td><code>spec_decode/</code></td>
+<td>ngram / eagle / mtp / multi_module_mtp / gemma4 / dflash / dflash2 / dspark / lilicorr / standalone_ar / target_dependent_ar、拒绝采样、自适应验证、接受率估计</td>
+</tr>
+<tr>
+<td><code>model_states/</code></td>
+<td>按模型族分叉的状态：default / encoder_only / encoder_decoder / mamba_hybrid / prompt_embeds / mm_pruning / recoverssm</td>
+</tr>
+<tr>
+<td><code>mm/</code></td>
+<td>多模态 encoder runner、encoder cache、M-RoPE、多模态 LoRA</td>
+</tr>
+<tr>
+<td><code>pool/</code></td>
+<td>pooling / embedding 模型路径</td>
+</tr>
+<tr>
+<td><code>dp_utils.py</code> / <code>pp_utils.py</code> / <code>pcp_manager.py</code> / <code>ubatch_utils.py</code> / <code>eplb_utils.py</code></td>
+<td>DP、PP、prefill context parallel、micro-batch（DBO）、专家并行负载均衡</td>
+</tr>
+<tr>
+<td><code>kv_connector.py</code> / <code>ec_connector.py</code></td>
+<td>KV / encoder-cache connector（PD 分离、KV offload）</td>
+</tr>
+<tr>
+<td><code>structured_outputs.py</code></td>
+<td>语法 bitmask 应用（Triton kernel）</td>
+</tr>
+<tr>
+<td><code>lora_utils.py</code></td>
+<td>LoRA 状态与 CUDA graph 捕获用例</td>
+</tr>
+<tr>
+<td><code>async_utils.py</code></td>
+<td><code>AsyncOutput</code> / <code>AsyncPoolingOutput</code>、step timing 采集</td>
+</tr>
+<tr>
+<td><code>metrics/</code></td>
+<td>logits 相关指标</td>
+</tr>
+</tbody>
+</table>
+<p>这张表的用法：<strong>先按目录判断「这个特性在 V2 里有没有落地」，再去读实现</strong>。目录里没有对应文件，基本就等于还没迁移。</p>
+<h3 id="有几个特性是只有-v2-才有">有几个特性是「只有 V2 才有」</h3>
+<p>读 <code>_get_v1_model_runner_unsupported_features()</code> 可以反向确认这些：PCP（prefill context parallel）、PP + 异步调度、DSpark 投机、自适应验证（adaptive verification）、draft lm_head 量化、混合 sliding/full 的 DFlash draft、DFlash candidate-head draft、diffusion 模型、batch-sharded sampling。再加上开关里硬编码的 HiSparse 和 watermark。</p>
+<p>这意味着 MRV2 已经不只是「追平 V1」，它是新特性的默认落地点。细节放到第 03 章。</p>
+<hr>
+<h2 id="prompt">Prompt</h2>
+<pre class="astro-code astro-code-themes github-light github-dark-dimmed" style="background-color:#fff;--shiki-dark-bg:#22272e;color:#24292e;--shiki-dark:#adbac7; overflow-x: auto;" tabindex="0" data-language="text"><code><span class="line"><span>你是 vLLM 源码导读助手。仓库在 &#x3C;VLLM_REPO>。</span></span>
+<span class="line"><span></span></span>
+<span class="line"><span>本轮任务：给我一份「MRV2 当前支持什么 + 怎么被启用」的全景。</span></span>
+<span class="line"><span></span></span>
+<span class="line"><span>第一部分 · 开关逻辑</span></span>
+<span class="line"><span>1. 精读 vllm/config/vllm.py 里的 use_v2_model_runner 属性，把判定顺序画成一棵决策树，</span></span>
+<span class="line"><span>   每个分支标注 文件:行号。</span></span>
+<span class="line"><span>2. 说明 envs.VLLM_USE_V2_MODEL_RUNNER 的三态（None / True / False）各自的含义，</span></span>
+<span class="line"><span>   并指出哪些条件会覆盖用户显式设置的 False、分别是报错还是只打日志。</span></span>
+<span class="line"><span>3. 区分 use_v2_model_runner（自动回退）和 _validate_v2_model_runner()（硬校验）的调用场景，</span></span>
+<span class="line"><span>   给出各自的调用点。</span></span>
+<span class="line"><span>4. 在 vllm/v1/worker/gpu_worker.py 里找出 _make_model_runner()，说明 V2 分支下</span></span>
+<span class="line"><span>   什么情况会实例化 MMEncoderModelRunner 而不是 gpu/model_runner.py 的 GPUModelRunner。</span></span>
+<span class="line"><span>5. 列出 gpu_worker.py 里所有 if self.use_v2_model_runner 的分支，逐个说明 V1/V2 在</span></span>
+<span class="line"><span>   worker 层面的行为差异（例如 workspace lanes、PP 最后一级 rank、pooling 模型）。</span></span>
+<span class="line"><span></span></span>
+<span class="line"><span>第二部分 · 特性版图</span></span>
+<span class="line"><span>6. 遍历 vllm/v1/worker/gpu/ 的所有子目录和文件，输出一张表：</span></span>
+<span class="line"><span>   文件 → 它负责的特性 → 行数 → 阅读优先级（高/中/低）。</span></span>
+<span class="line"><span>   优先级判断标准：是否在每个 step 的主路径上。</span></span>
+<span class="line"><span>7. 针对 sample/ 和 spec_decode/ 两个子包，单独展开成二级表，列出每个文件对应的</span></span>
+<span class="line"><span>   采样功能 / 投机方法名（投机方法名请以 vllm/v1/worker/gpu/spec_decode/__init__.py 的</span></span>
+<span class="line"><span>   init_speculator() 分派逻辑为准）。</span></span>
+<span class="line"><span>8. 指出哪些特性是「只有 MRV2 才有，V1 根本不支持」的，依据是</span></span>
+<span class="line"><span>   vllm/config/vllm.py 的 _get_v1_model_runner_unsupported_features() 和</span></span>
+<span class="line"><span>   use_v2_model_runner 里的强制 V2 分支。</span></span>
+<span class="line"><span></span></span>
+<span class="line"><span>第三部分 · 实操</span></span>
+<span class="line"><span>9. 给我 3 条 vllm serve 命令示例：一条必然走 V2、一条必然回退 V1、一条显式设了</span></span>
+<span class="line"><span>   VLLM_USE_V2_MODEL_RUNNER=0 但仍然被强制走 V2。每条都说明命中了决策树的哪个分支。</span></span>
+<span class="line"><span>10. 告诉我在日志里怎么确认当前跑的是哪个 runner（给出具体的日志字符串和它的产生位置）。</span></span>
+<span class="line"><span></span></span>
+<span class="line"><span>约束：</span></span>
+<span class="line"><span>- 只依据这个仓库里的真实代码回答，不要凭记忆补全 vLLM 历史版本的行为。</span></span>
+<span class="line"><span>- 每个结论都要给出 文件路径:行号 和函数名；拿不准就直接说"代码里没找到"。</span></span>
+<span class="line"><span>- 先给 10 行以内的结论，再展开细节。</span></span>
+<span class="line"><span>- 不要贴超过 40 行的大段源码，只贴关键几行并解释。</span></span>
+<span class="line"><span>- 特性清单必须以代码为准，不要替我"推测"某个特性应该被支持。</span></span></code></pre>
+<hr>
+<p>这一章产出的「子包 → 特性」表，在第 12 章会被用来对照 V1 把同样的逻辑放在了哪里。</p> </div> </article>  </main> <footer class="site-footer">© 2026 caocheng</footer> </div> <script>
+      (function () {
+        var button = document.getElementById('theme-toggle');
+        if (!button) return;
+        var colors = { light: '#f4f0e8', dark: '#141210' };
+        var sync = function (theme) {
+          document.documentElement.dataset.theme = theme;
+          localStorage.setItem('theme', theme);
+          button.setAttribute('aria-pressed', theme === 'dark' ? 'true' : 'false');
+          var meta = document.querySelector('meta[name="theme-color"]');
+          if (meta) meta.setAttribute('content', colors[theme]);
+        };
+        button.addEventListener('click', function () {
+          var next = document.documentElement.dataset.theme === 'dark' ? 'light' : 'dark';
+          sync(next);
+        });
+      })();
+    </script> </body> </html> <script type="module" src="/_astro/_slug_.astro_astro_type_script_index_0_lang.Dj5ilyM3.js"></script>

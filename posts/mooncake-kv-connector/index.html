@@ -1,0 +1,593 @@
+<!DOCTYPE html><html lang="zh-CN"> <head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>Mooncake KV Connector 源码学习笔记 · Pinocchio</title><meta name="description" content="把 Mooncake 与 vLLM KV Connector 材料收成一条阅读线，覆盖调用链、地址计算和 Transfer Engine。"><meta name="author" content="caocheng"><meta name="theme-color" content="#f4f0e8"><link rel="canonical" href="https://heckletbot.github.io/posts/mooncake-kv-connector/"><link rel="icon" href="/favicon.svg" type="image/svg+xml"><meta property="og:type" content="article"><meta property="og:title" content="Mooncake KV Connector 源码学习笔记 · Pinocchio"><meta property="og:description" content="把 Mooncake 与 vLLM KV Connector 材料收成一条阅读线，覆盖调用链、地址计算和 Transfer Engine。"><meta property="og:url" content="https://heckletbot.github.io/posts/mooncake-kv-connector/"><meta property="og:site_name" content="Pinocchio"><meta property="og:locale" content="zh_CN"><script>
+      (function () {
+        var stored = localStorage.getItem('theme');
+        var theme = stored === 'light' || stored === 'dark'
+          ? stored
+          : (window.matchMedia('(prefers-color-scheme: dark)').matches ? 'dark' : 'light');
+        document.documentElement.dataset.theme = theme;
+        var meta = document.querySelector('meta[name="theme-color"]');
+        if (meta) meta.setAttribute('content', theme === 'dark' ? '#141210' : '#f4f0e8');
+      })();
+    </script><link rel="stylesheet" href="/_astro/about.D8P7ObAV.css"></head> <body> <a class="skip" href="#content">跳到正文</a> <div class="shell"> <header class="site-header"> <a class="brand" href="/"> <span class="brand-mark">P</span> <span class="brand-name">Pinocchio</span> </a> <nav class="nav" aria-label="站内"> <a href="/">文章</a><a href="/archive/">归档</a> <button id="theme-toggle" class="theme-toggle" type="button" aria-label="切换浅色或深色外观" aria-pressed="false"> <svg class="icon-moon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" aria-hidden="true"> <path d="M21 14.5A8.5 8.5 0 1 1 9.5 3 7 7 0 0 0 21 14.5z" stroke-linejoin="round"></path> </svg> <svg class="icon-sun" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" aria-hidden="true"> <circle cx="12" cy="12" r="4"></circle> <path d="M12 3v1.5M12 19.5V21M4.9 4.9l1.1 1.1M18 18l1.1 1.1M3 12h1.5M19.5 12H21M4.9 19.1 6 18M18 6l1.1-1.1" stroke-linecap="round"></path> </svg> </button> </nav> </header> <main id="content">  <article> <header class="post-header"> <p class="post-kicker"> <time datetime="2026-12-14">2026年12月14日</time>  ·   <a href="/tags/Mooncake/">Mooncake</a> 、 <a href="/tags/KV cache/">KV cache</a>  </p> <h1 class="post-title">Mooncake KV Connector 源码学习笔记</h1> </header> <nav class="toc" aria-label="目录"> <p>目录</p> <ol> <li> <a href="#两套实现不要写成一条调用链">两套实现不要写成一条调用链</a> </li><li> <a href="#已有笔记怎么并进来">已有笔记怎么并进来</a> </li><li> <a href="#建议的源码阅读顺序">建议的源码阅读顺序</a> </li><li> <a href="#一背景与整体架构">一、背景与整体架构</a> </li><li class="toc-sub"> <a href="#11-pd-分离架构与-kv-cache-传输需求">1.1 PD 分离架构与 KV Cache 传输需求</a> </li><li class="toc-sub"> <a href="#12-mooncake-的整体架构">1.2 Mooncake 的整体架构</a> </li><li class="toc-sub"> <a href="#13-mooncake-transfer-engine-与-mooncake-store-的区别">1.3 Mooncake Transfer Engine 与 Mooncake Store 的区别</a> </li><li class="toc-sub"> <a href="#14-vllm-kv-connector-的定位与作用">1.4 vLLM KV Connector 的定位与作用</a> </li><li class="toc-sub"> <a href="#15-schedulerworkerconnectortransfer-engine-之间的关系">1.5 Scheduler、Worker、Connector、Transfer Engine 之间的关系</a> </li><li> <a href="#二kv-cache-基础知识">二、KV Cache 基础知识</a> </li><li> <a href="#三vllm-kv-connector-框架">三、vLLM KV Connector 框架</a> </li><li class="toc-sub"> <a href="#31-kv-connector-接口定义">3.1 KV Connector 接口定义</a> </li><li class="toc-sub"> <a href="#32-scheduler-connector-与-worker-connector">3.2 Scheduler Connector 与 Worker Connector</a> </li><li class="toc-sub"> <a href="#33-connector-的初始化与生命周期">3.3 Connector 的初始化与生命周期</a> </li><li class="toc-sub"> <a href="#34-kv-connector-metadata-的构建与传递">3.4 KV Connector Metadata 的构建与传递</a> </li><li class="toc-sub"> <a href="#35-kv-cache-manager-与-connector-的交互">3.5 KV Cache Manager 与 Connector 的交互</a> </li><li class="toc-sub"> <a href="#36-请求调度异步传输与完成通知机制">3.6 请求调度、异步传输与完成通知机制</a> </li><li> <a href="#四mooncake-connector-源码解析核心">四、Mooncake Connector 源码解析（核心）</a> </li><li class="toc-sub"> <a href="#41-类结构与职责划分">4.1 类结构与职责划分</a> </li><li class="toc-sub"> <a href="#42-scheduler-侧逻辑">4.2 Scheduler 侧逻辑</a> </li><li class="toc-sub"> <a href="#43-worker-侧逻辑">4.3 Worker 侧逻辑</a> </li><li class="toc-sub"> <a href="#44-核心数据结构">4.4 核心数据结构</a> </li><li> <a href="#五端到端-kv-cache-传输流程核心">五、端到端 KV Cache 传输流程（核心）</a> </li><li> <a href="#六kv-cache-传输地址计算核心">六、KV Cache 传输地址计算（核心）</a> </li><li> <a href="#七普通-connector-与-layerwise-connector-对比">七、普通 Connector 与 Layerwise Connector 对比</a> </li><li> <a href="#八mooncake-transfer-engine-底层机制">八、Mooncake Transfer Engine 底层机制</a> </li><li> <a href="#九性能分析与优化">九、性能分析与优化</a> </li><li> <a href="#十进阶研究与功能演进">十、进阶研究与功能演进</a> </li><li> <a href="#主要参考源码">主要参考源码</a> </li> </ol> </nav> <div class="prose"> <p>这份笔记把仓库里已有的 Mooncake 学习和 vLLM KV Connector 材料收成一条阅读线。第四、五、六章是正文，先把普通 Mooncake Connector 的调用链和地址算清，再看 Layerwise，最后才进 Transfer Engine 的通信实现。</p>
+<p>版本锁定：<strong>vLLM-Ascend <code>v0.34.0rc1</code></strong>。下面的函数表来自公开接口和本仓库旧笔记，<strong>还没有逐个对过这个 tag 里的函数体</strong>。正式往下写源码时，只引用该 tag，不跟 <code>main</code> 漂移。</p>
+<p>社区重构任务仍开着：<a href="https://github.com/vllm-project/vllm-ascend/issues/10651">vllm-ascend#10651</a>（拆自 <a href="https://github.com/vllm-project/vllm-ascend/issues/9079">#9079</a>）。它要求 <code>mooncake_connector.py</code> 与 <code>mooncake_layerwise_connector.py</code> 按 vLLM 主仓 NIXL 的方式拆开 Scheduler / Worker，并理清 metadata、handshake、收发生命周期。读 0.34.0rc1 时先看这套拆分是否已经落地，再决定类图按重构前还是重构后画。</p>
+<hr>
+<h2 id="两套实现不要写成一条调用链">两套实现不要写成一条调用链</h2>
+<table>
+<thead>
+<tr>
+<th>材料</th>
+<th>代码</th>
+<th>数据方向</th>
+<th>在本笔记里的位置</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td><a href="/posts/mooncake-learning-plan-plan-03-vllm-kv-connector/">Mooncake 学习计划 · Connector</a></td>
+<td>Mooncake 仓库 <code>mooncake-wheel/mooncake/mooncake_connector_v1.py</code></td>
+<td>Prefill <strong>WRITE</strong> 到 Decode</td>
+<td>方法名对照。不是 v0.34.0rc1 的正文</td>
+</tr>
+<tr>
+<td><a href="/posts/kv-connector-v1/">KV Connector V1</a></td>
+<td>vLLM <code>KVConnectorBase_V1</code></td>
+<td>不规定 READ/WRITE</td>
+<td>第三章接口</td>
+</tr>
+<tr>
+<td>本大纲第四至六章</td>
+<td>vLLM-Ascend <a href="https://github.com/vllm-project/vllm-ascend/blob/v0.34.0rc1/vllm_ascend/distributed/kv_transfer/kv_p2p/mooncake_connector.py"><code>mooncake_connector.py</code></a></td>
+<td>普通路径按 <strong>D 侧 Pull</strong> 学</td>
+<td>待核源码后写成正文</td>
+</tr>
+<tr>
+<td>第七章</td>
+<td><a href="https://github.com/vllm-project/vllm-ascend/blob/v0.34.0rc1/vllm_ascend/distributed/kv_transfer/kv_p2p/mooncake_layerwise_connector.py"><code>mooncake_layerwise_connector.py</code></a></td>
+<td><strong>P 侧 Push</strong>，逐层</td>
+<td>普通路径吃透后再写</td>
+</tr>
+<tr>
+<td><a href="/posts/mooncake-learning-plan-plan-04-mooncake-store/">Store 阶段</a></td>
+<td>Mooncake Store Put/Get</td>
+<td>Master 管地址，Client 的 TE 搬数据</td>
+<td>1.3、10.6。不是 P2P Connector</td>
+</tr>
+</tbody>
+</table>
+<p>旧笔记里的 <code>send_kv_to_decode</code> → <code>batch_transfer_sync_write</code> 只描述 Mooncake wheel 那份实现。vLLM-Ascend 普通 Connector 的大纲按 Pull 写。两边方法名相近，传输方向和握手载体都要在 v0.34.0rc1 上重新对。</p>
+<hr>
+<h2 id="已有笔记怎么并进来">已有笔记怎么并进来</h2>
+<table>
+<thead>
+<tr>
+<th>现有文档</th>
+<th>并入</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td><a href="/posts/mooncake-learning-plan-plan-01-concepts/">概念</a></td>
+<td>第一章</td>
+</tr>
+<tr>
+<td><a href="/posts/mooncake-learning-plan-plan-02-transfer-engine/">Transfer Engine</a></td>
+<td>第八章前半。协议当时只分了 RDMA / TCP，Ascend transport 还没写</td>
+</tr>
+<tr>
+<td><a href="/posts/mooncake-learning-plan-plan-03-vllm-kv-connector/">Mooncake wheel Connector</a></td>
+<td>第四、五章的方法名对照</td>
+</tr>
+<tr>
+<td><a href="/posts/mooncake-learning-plan-plan-04-mooncake-store/">Store</a></td>
+<td>1.3、10.6</td>
+</tr>
+<tr>
+<td><a href="/posts/kv-connector-v1-01-interfaces/">接口</a>、<a href="/posts/kv-connector-v1-02-minimal-diy/">最小实现</a></td>
+<td>第三章</td>
+</tr>
+<tr>
+<td><a href="/posts/ascend-qwen35-122b-opt-11-layerwise-cpcd/">先 P 后 D</a></td>
+<td>第七章的调度时序，不是 Connector 源码</td>
+</tr>
+<tr>
+<td><a href="/posts/ascend-qwen35-122b-opt-12-kv-batch-sync/">KV batch sync</a></td>
+<td>7.3、9.7。攒层再 sync，不是 Layerwise Connector 全文</td>
+</tr>
+</tbody>
+</table>
+<hr>
+<h2 id="建议的源码阅读顺序">建议的源码阅读顺序</h2>
+<ol>
+<li><strong>KV Connector Base</strong> — 接口和职责边界。材料：<a href="/posts/kv-connector-v1-01-interfaces/">01-interfaces.md</a>。</li>
+<li><strong>MooncakeConnectorScheduler</strong> — 请求和 block 生命周期。</li>
+<li><strong>MooncakeConnectorMetadata</strong> — Scheduler 交给 Worker 的内容。</li>
+<li><strong>MooncakeConnectorWorker</strong> — 内存注册和传输任务。</li>
+<li><strong>Sending / Recving Thread</strong> — 异步传输和地址计算。</li>
+<li><strong>Mooncake Transfer Engine</strong> — 底层搬运。材料先读 <a href="/posts/mooncake-learning-plan-plan-02-transfer-engine/">TE 阶段</a>。</li>
+<li><strong>MooncakeLayerwiseConnector</strong> — 逐层传输和计算通信重叠。</li>
+</ol>
+<hr>
+<h2 id="一背景与整体架构">一、背景与整体架构</h2>
+<h3 id="11-pd-分离架构与-kv-cache-传输需求">1.1 PD 分离架构与 KV Cache 传输需求</h3>
+<p>已有结论见 <a href="/posts/mooncake-learning-plan-plan-01-concepts/">概念</a>。Prefill 一次吃完 prompt，产出 KV，算力密、吞吐优先。Decode 按 token 自回归，延迟敏感。拆开之后，Decode 开跑前缺的是整段 prompt 的 KV。这块数据随上下文和层数变大，不能靠 NCCL/Gloo 凑合：对象大，路径要拓扑感知，还要和推理流水重叠。</p>
+<h3 id="12-mooncake-的整体架构">1.2 Mooncake 的整体架构</h3>
+<p>同一篇概念笔记里的三块：Transfer Engine、Mooncake Store、EP/PG。本笔记只用前两块。Proxy 把请求拆成 Prefill 和 Decode；KV 离开 GPU block pool 之后才进入 Connector。</p>
+<h3 id="13-mooncake-transfer-engine-与-mooncake-store-的区别">1.3 Mooncake Transfer Engine 与 Mooncake Store 的区别</h3>
+<table>
+<thead>
+<tr>
+<th></th>
+<th>Transfer Engine</th>
+<th>Mooncake Store</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>角色</td>
+<td>搬运工。注册内存、选网卡、批量读写</td>
+<td>带 Master 的对象池</td>
+</tr>
+<tr>
+<td>知不知道 prompt</td>
+<td>不知道</td>
+<td>Key 由上层 block hash 给定</td>
+</tr>
+<tr>
+<td>和 Connector 的关系</td>
+<td>P2P Connector 的数据面</td>
+<td><code>MooncakeStoreConnector</code> / Ascend Store 的 Put/Get</td>
+</tr>
+<tr>
+<td>Master</td>
+<td>P2P 用 <code>P2PHANDSHAKE</code>，不单独起 etcd</td>
+<td>Master 管元数据，不搬字节</td>
+</tr>
+</tbody>
+</table>
+<p>细节在 <a href="/posts/mooncake-learning-plan-plan-04-mooncake-store/">Store 阶段</a>。Store 的 Put 是 <code>PutStart</code> → TE WRITE → <code>PutEnd</code>；Get 是先问副本位置，再 TE READ。</p>
+<h3 id="14-vllm-kv-connector-的定位与作用">1.4 vLLM KV Connector 的定位与作用</h3>
+<p>已有结论见 <a href="/posts/kv-connector-v1/">KV Connector V1</a>。Connector 是 vLLM 的插件：Scheduler 决定要远程命中或写出哪些 token / block，Worker 把这些 block 写成对端 paged KV。TE、RDMA、磁盘都不是接口的一部分。</p>
+<h3 id="15-schedulerworkerconnectortransfer-engine-之间的关系">1.5 Scheduler、Worker、Connector、Transfer Engine 之间的关系</h3>
+<pre class="astro-code astro-code-themes github-light github-dark-dimmed" style="background-color:#fff;--shiki-dark-bg:#22272e;color:#24292e;--shiki-dark:#adbac7; overflow-x: auto;" tabindex="0" data-language="text"><code><span class="line"><span>Scheduler 进程</span></span>
+<span class="line"><span>  Connector Scheduler：匹配 token、记下 block、打包 metadata</span></span>
+<span class="line"><span>        │  KVConnectorMetadata（随 SchedulerOutput）</span></span>
+<span class="line"><span>Worker 进程</span></span>
+<span class="line"><span>  Connector Worker：register_kv_caches、start_load_kv、收发线程</span></span>
+<span class="line"><span>        │  只在这里创建 Transfer Engine</span></span>
+<span class="line"><span>Transfer Engine</span></span>
+<span class="line"><span>  registerLocalMemory / submitTransfer</span></span></code></pre>
+<p>Scheduler 不碰 RDMA，也不碰 GPU tensor。两边不共享 Python 内存。</p>
+<hr>
+<h2 id="二kv-cache-基础知识">二、KV Cache 基础知识</h2>
+<p>这一章仓库里还没有独立笔记。写源码前要先能画出 block 到 tensor 下标，否则第六章的地址会对不上。</p>
+<ul>
+<li><strong>2.1 KV Cache 的内存布局</strong> — 待写。paged KV 的 tensor 形状、K/V 或 MLA 压缩态放在哪一维。</li>
+<li><strong>2.2 Physical Block、Logical Block、Block Table</strong> — 待写。引擎分配的是物理 block；请求看到的是逻辑序列；block table 把两者接上。Connector 传的是 block id，TE 要的是地址。</li>
+<li><strong>2.3 KV Cache Group 与 KV Cache Spec</strong> — 待写。一组层共享一种 spec 和 block 尺寸。<code>request_finished_all_groups</code> 按组释放。</li>
+<li><strong>2.4 Full Attention、SWA、MLA、SFA、GDN 的缓存结构差异</strong> — 待写。Full attention 是按 token 的 K/V。SWA 只留窗口。MLA 是压缩 KV。SFA 还有 indexer / sparse 结构。GDN / Mamba 传的是卷积和循环状态，不是 attention block。形状不同，地址公式不能共用。</li>
+<li><strong>2.5 TP/DP 并行下的 KV Cache 分布</strong> — 待写。TP 切 head 还是切 hidden，决定 P/D 的 rank 能不能一一对应。</li>
+<li><strong>2.6 Prefix Cache 与跨实例 KV Cache 复用</strong> — 本地 prefix cache 只在本实例的 block pool 里。跨实例复用有两条：P2P 把这一次请求的 block 交给对端；Store 按 hash 让后来的请求命中。旧笔记的口径：被问到 prefix 跨实例命中时，回答走 Store，而不是 P2P Connector。见 <a href="/posts/mooncake-learning-plan-plan-03-vllm-kv-connector/">Connector 阶段自测第 10 题</a>。</li>
+</ul>
+<hr>
+<h2 id="三vllm-kv-connector-框架">三、vLLM KV Connector 框架</h2>
+<p>材料已经写在 <a href="/posts/kv-connector-v1-01-interfaces/">接口</a> 和 <a href="/posts/kv-connector-v1-02-minimal-diy/">最小实现</a>。这里只留和 Mooncake 源码对接时要用的骨架。v0.34.0rc1 若跟过主仓 NIXL 重构，方法名可能加了 <code>get_transfer_results</code>、<code>request_finished_all_groups</code> 这一层，写第四章前先在该 tag 的 <code>KVConnectorBase_V1</code> 上对一遍。</p>
+<h3 id="31-kv-connector-接口定义">3.1 KV Connector 接口定义</h3>
+<p>必须实现的 7 个方法：</p>
+<table>
+<thead>
+<tr>
+<th>侧</th>
+<th>方法</th>
+<th>最小合法行为</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>Scheduler</td>
+<td><code>get_num_new_matched_tokens</code></td>
+<td><code>(0, False)</code>。返回值是比本地已算 token <strong>多出来</strong> 的数量</td>
+</tr>
+<tr>
+<td>Scheduler</td>
+<td><code>update_state_after_alloc</code></td>
+<td>无外部 token 时不要建立传输任务</td>
+</tr>
+<tr>
+<td>Scheduler</td>
+<td><code>build_connector_meta</code></td>
+<td>返回 metadata，并清空本 step 的 pending</td>
+</tr>
+<tr>
+<td>Worker</td>
+<td><code>start_load_kv</code></td>
+<td>当前 forward 要用的 KV 在此前提交</td>
+</tr>
+<tr>
+<td>Worker</td>
+<td><code>wait_for_layer_load</code></td>
+<td>整请求搬运可以是空的</td>
+</tr>
+<tr>
+<td>Worker</td>
+<td><code>save_kv_layer</code></td>
+<td>同上</td>
+</tr>
+<tr>
+<td>Worker</td>
+<td><code>wait_for_save</code></td>
+<td>没活就返回</td>
+</tr>
+</tbody>
+</table>
+<p><code>get_num_new_matched_tokens</code> 可能对同一请求调用多次，不应在这里改状态。记账放在 <code>update_state_after_alloc</code>。返回 0 个 token 时第二个 bool 必须是 <code>False</code>。</p>
+<h3 id="32-scheduler-connector-与-worker-connector">3.2 Scheduler Connector 与 Worker Connector</h3>
+<p>同一个类构造两次：<code>role=SCHEDULER</code> 和 <code>role=WORKER</code>。外壳按 role 转给 <code>*Scheduler</code> / <code>*Worker</code>。TE 只出现在 Worker。</p>
+<h3 id="33-connector-的初始化与生命周期">3.3 Connector 的初始化与生命周期</h3>
+<p><code>KVConnectorFactory.create_connector(config, role, kv_cache_config)</code>。构造函数是 <code>(vllm_config, role, kv_cache_config)</code>。<code>register_kv_caches</code> 在 Worker 进程生命周期里调用，不是每个 step。请求结束走 <code>request_finished</code>；异步保存要等 <code>get_finished</code> 报完成才能释放 block。</p>
+<h3 id="34-kv-connector-metadata-的构建与传递">3.4 KV Connector Metadata 的构建与传递</h3>
+<p><code>build_connector_meta</code> 生产 <code>KVConnectorMetadata</code>。Model runner 在 forward 前 <code>bind_connector_metadata</code>，forward 后清掉。Worker 用 <code>_get_connector_metadata()</code> 取，不要在外壳类上再藏一份 dict。</p>
+<p>另两类元数据：Worker→Scheduler 的 <code>KVConnectorWorkerMetadata</code>（多 Worker 用 <code>aggregate</code>）；P/D 带外握手的 <code>KVConnectorHandshakeMetadata</code>。Mooncake 的 <code>MooncakeAgentMetadata</code> 属于握手或 side channel，和每 step 的 connector meta 不是同一份。</p>
+<h3 id="35-kv-cache-manager-与-connector-的交互">3.5 KV Cache Manager 与 Connector 的交互</h3>
+<p>顺序是：<code>get_num_new_matched_tokens</code> → CacheManager 分配 GPU block → <code>update_state_after_alloc</code>。看 <code>num_external_tokens</code> 决定要不要传输。<code>blocks</code> 非空不代表要 load，<code>MultiConnector</code> 里落选的子 connector 也会收到真实 block。</p>
+<h3 id="36-请求调度异步传输与完成通知机制">3.6 请求调度、异步传输与完成通知机制</h3>
+<p>异步 load 时，第二个返回值是 <code>True</code>，block 先占上，传输跨 step 完成。完成集合从 Worker 的 <code>get_finished</code> / <code>get_transfer_results</code> 回到 Scheduler 的 <code>update_connector_output</code>。<code>request_finished</code> 返回 <code>True</code> 表示 Connector 暂扣 block，直到发送完成。失败的接收也要出现在完成集合里，否则请求会停在等待传输。</p>
+<hr>
+<h2 id="四mooncake-connector-源码解析核心">四、Mooncake Connector 源码解析（核心）</h2>
+<p>对照文件：vLLM-Ascend <code>v0.34.0rc1</code> 的 <code>vllm_ascend/distributed/kv_transfer/kv_p2p/mooncake_connector.py</code>。</p>
+<p>下面的类名和方法名是阅读清单。<strong>函数体尚未按该 tag 核验。</strong> Mooncake wheel 笔记里同名方法的行为写在每一小节后面，只作对照。</p>
+<h3 id="41-类结构与职责划分">4.1 类结构与职责划分</h3>
+<table>
+<thead>
+<tr>
+<th>类</th>
+<th>要看清的职责</th>
+<th>状态</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td><code>MooncakeConnector</code></td>
+<td>外壳。按 role 转发，自己不搬数据</td>
+<td>待核</td>
+</tr>
+<tr>
+<td><code>MooncakeConnectorScheduler</code></td>
+<td>命中、记账、metadata、延迟释放</td>
+<td>待核</td>
+</tr>
+<tr>
+<td><code>MooncakeConnectorWorker</code></td>
+<td>注册 KV、握手、收发线程</td>
+<td>待核</td>
+</tr>
+<tr>
+<td><code>MooncakeConnectorMetadata</code></td>
+<td>本 step 的 <code>reqs_to_recv</code> / <code>reqs_to_send</code> 一类计划</td>
+<td>待核。wheel 笔记里就是这两类列表</td>
+</tr>
+<tr>
+<td><code>MooncakeAgentMetadata</code></td>
+<td>对端 KV 基址、block 列表、hostname、rpc port</td>
+<td>待核。wheel 笔记里由 ZMQ 传递</td>
+</tr>
+<tr>
+<td>KV Cache 收发线程</td>
+<td>发送侧生命周期、接收侧真正 submit</td>
+<td>待核</td>
+</tr>
+</tbody>
+</table>
+<p>#10651 若已进这个 tag，类会再拆成与 NIXL 对齐的 scheduler 模块和 worker 模块。读文件时先看是单文件还是已经拆包。</p>
+<h3 id="42-scheduler-侧逻辑">4.2 Scheduler 侧逻辑</h3>
+<table>
+<thead>
+<tr>
+<th>函数</th>
+<th>学习重点</th>
+<th>wheel 笔记里的对照（不是 v0.34 结论）</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td><code>get_num_new_matched_tokens</code></td>
+<td>远端还有多少 KV token 可以复用</td>
+<td>Decode 在 <code>do_remote_prefill</code> 时返回整段 prompt，第二个值表示异步</td>
+</tr>
+<tr>
+<td><code>update_state_after_alloc</code></td>
+<td>本地 block 分好之后，把传输任务记下来</td>
+<td>记下 local block id 和远端地址</td>
+</tr>
+<tr>
+<td><code>build_connector_meta</code></td>
+<td>打成 Worker 能独立执行的 metadata</td>
+<td><code>MooncakeConnectorMetadata</code>，调用后应清空暂存</td>
+</tr>
+<tr>
+<td><code>request_finished</code></td>
+<td>请求结束后谁负责这些 block</td>
+<td>Prefill 返回延迟释放，并把 host/port 交给下游</td>
+</tr>
+<tr>
+<td><code>request_finished_all_groups</code></td>
+<td>多 KV group 一起结束时怎么释放</td>
+<td>wheel 笔记未写。vLLM 基类里这是 HMA 路径</td>
+</tr>
+</tbody>
+</table>
+<p>待核的问题：v0.34 的 Pull 路径上，<code>get_num_new_matched_tokens</code> 的 token 数从 <code>kv_transfer_params</code> 来，还是从 block hash 来；<code>request_finished</code> 返回的 dict 里哪些 key 是 Proxy 必须往 Decode 贴的。</p>
+<h3 id="43-worker-侧逻辑">4.3 Worker 侧逻辑</h3>
+<table>
+<thead>
+<tr>
+<th>函数或模块</th>
+<th>学习重点</th>
+<th>状态</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td><code>register_kv_caches</code></td>
+<td>每层 KV tensor 基址注册给 TE</td>
+<td>wheel：<code>batch_register_memory</code>；<code>block_len = tensor_size // num_blocks</code></td>
+</tr>
+<tr>
+<td><code>start_load_kv</code></td>
+<td>按 metadata 启动加载</td>
+<td>待核是 Pull 提交，还是通知对端来写</td>
+</tr>
+<tr>
+<td><code>get_finished</code></td>
+<td>哪些请求发完、收完</td>
+<td>异步路径必须把 id 交回 Scheduler</td>
+</tr>
+<tr>
+<td>Handshake</td>
+<td>P/D 交换基址、block、端口</td>
+<td>wheel：ZMQ，<code>VLLM_MOONCAKE_SIDE_CHANNEL_PORT</code>（默认 6557）+ tp_rank</td>
+</tr>
+<tr>
+<td>Sending Thread</td>
+<td>发送侧控制和退出</td>
+<td>待核</td>
+</tr>
+<tr>
+<td>Recving Thread</td>
+<td>接收侧执行传输</td>
+<td>待核</td>
+</tr>
+<tr>
+<td>Transfer Engine</td>
+<td><code>initialize</code>、注册、批量读写</td>
+<td>见第八章</td>
+</tr>
+</tbody>
+</table>
+<p>wheel 笔记钉死的三点，只能当作假设去 v0.34 上验证，不能直接抄进正文：</p>
+<ol>
+<li>TE 只在 Worker 里创建。</li>
+<li>握手走 side channel，KV 走 TE。Decode 发给 Prefill 的是 hostname、TE rpc port、各层基址、block id。</li>
+<li>wheel 的数据方向是 Prefill <code>batch_transfer_sync_write</code>。Ascend 普通 Connector 的大纲按 D 侧 Pull 学，方向要在源码里单独确认。</li>
+</ol>
+<h3 id="44-核心数据结构">4.4 核心数据结构</h3>
+<p>每个字段要写成三列：谁生成、谁传递、谁拿去算地址。下表先占位。</p>
+<table>
+<thead>
+<tr>
+<th>字段</th>
+<th>要回答的问题</th>
+<th>状态</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td><code>kv_transfer_params</code></td>
+<td>Proxy 在 P 结束时贴上哪些 key，D 的 Scheduler 读哪些 key</td>
+<td>待核</td>
+</tr>
+<tr>
+<td><code>local_block_ids</code> / <code>remote_block_ids</code></td>
+<td>哪一侧的 block 空间</td>
+<td>待核</td>
+</tr>
+<tr>
+<td><code>kv_caches_base_addr</code></td>
+<td>哪一次 register 写入，handshake 的哪一字段带走</td>
+<td>待核</td>
+</tr>
+<tr>
+<td><code>block_lens</code> / <code>block_strides</code></td>
+<td>与 tensor shape、block size 的对应</td>
+<td>待核</td>
+</tr>
+<tr>
+<td><code>kv_group2layeridx</code></td>
+<td>group 如何落到 layer 下标</td>
+<td>待核</td>
+</tr>
+<tr>
+<td><code>engine_id</code> / <code>remote_engine_id</code></td>
+<td>和 HTTP 端口、TE rpc port、side channel port 各是什么</td>
+<td>待核</td>
+</tr>
+</tbody>
+</table>
+<p>wheel 笔记里已经能说清的只有一件事：<code>remote_session = f"{hostname}:{rpc_port}"</code> 的 port 是 TE RPC，给 <code>openSegment</code> 用；<code>side_channel_port + tp_rank</code> 是握手端口。这两套端口在 v0.34 里是否还这样分，待核。</p>
+<hr>
+<h2 id="五端到端-kv-cache-传输流程核心">五、端到端 KV Cache 传输流程（核心）</h2>
+<p>以一次标准 PD 请求为例，把 v0.34.0rc1 的调用链串起来。下面是普通 Pull 的阅读提纲，省略异步调度和一部分控制消息。步骤标题固定，内容等对完源码再填。</p>
+<p>对照用的 wheel 流程（WRITE，不是本提纲的数据方向）见 <a href="/posts/mooncake-learning-plan-plan-03-vllm-kv-connector/">阶段 3</a>：Proxy 带 <code>do_remote_decode</code> 打到 Prefill；Prefill <code>request_finished</code> 延迟释放并带回 <code>do_remote_prefill</code> 与地址；Decode 分配 block 后用 ZMQ 把基址发给 Prefill；Prefill WRITE。</p>
+<ul>
+<li><strong>5.1 服务启动与内存注册</strong> — Worker <code>register_kv_caches</code>，TE 注册每层基址。待核。</li>
+<li><strong>5.2 P 侧请求调度与 KV Cache 生成</strong> — Prefill 本地算 KV，Connector 此时通常不搬。待核。</li>
+<li><strong>5.3 P 侧请求结束与 Block 延迟释放</strong> — <code>request_finished</code>。待核返回值和 <code>kv_transfer_params</code>。</li>
+<li><strong>5.4 D 侧请求接收与远端 KV 命中判断</strong> — <code>get_num_new_matched_tokens</code>。待核。</li>
+<li><strong>5.5 D 侧本地 Block 分配</strong> — CacheManager 分配后 <code>update_state_after_alloc</code>。待核。</li>
+<li><strong>5.6 P/D Handshake 与元数据交换</strong> — 基址、block、端口。待核对端是谁发起。</li>
+<li><strong>5.7 KV Cache 传输任务构建</strong> — block id 变成 src/dst/len。这是第六章的入口。待核。</li>
+<li><strong>5.8 Transfer Engine 执行数据传输</strong> — Pull 对应的 opcode。待核。</li>
+<li><strong>5.9 D 侧传输完成与恢复调度</strong> — <code>get_finished</code> 之后请求离开等待传输状态。待核。</li>
+<li><strong>5.10 P 侧 Block 释放与异常回收</strong> — 正常完成通知释放；超时或 D 失败时谁回收。待核。<code>VLLM_MOONCAKE_ABORT_REQUEST_TIMEOUT</code> 是否仍是这个名字，也要在该 tag 里查。</li>
+</ul>
+<hr>
+<h2 id="六kv-cache-传输地址计算核心">六、KV Cache 传输地址计算（核心）</h2>
+<p>这一章是数据面。建议在第五章的任务构建函数里逐项填，不要先写通信库。</p>
+<p>最简单的连续布局：</p>
+<span class="katex-display"><span class="katex"><span class="katex-mathml"><math xmlns="http://www.w3.org/1998/Math/MathML" display="block"><semantics><mrow><mi>A</mi><mi>d</mi><mi>d</mi><mi>r</mi><mo>=</mo><mi>B</mi><mi>a</mi><mi>s</mi><mi>e</mi><mi>A</mi><mi>d</mi><mi>d</mi><mi>r</mi><mo>+</mo><mi>B</mi><mi>l</mi><mi>o</mi><mi>c</mi><mi>k</mi><mi>I</mi><mi>D</mi><mo>×</mo><mi>B</mi><mi>l</mi><mi>o</mi><mi>c</mi><mi>k</mi><mi>S</mi><mi>t</mi><mi>r</mi><mi>i</mi><mi>d</mi><mi>e</mi></mrow><annotation encoding="application/x-tex">Addr = BaseAddr + BlockID \times BlockStride</annotation></semantics></math></span><span class="katex-html" aria-hidden="true"><span class="base"><span class="strut" style="height:0.6944em;"></span><span class="mord mathnormal">A</span><span class="mord mathnormal">dd</span><span class="mord mathnormal" style="margin-right:0.0278em;">r</span><span class="mspace" style="margin-right:0.2778em;"></span><span class="mrel">=</span><span class="mspace" style="margin-right:0.2778em;"></span></span><span class="base"><span class="strut" style="height:0.7778em;vertical-align:-0.0833em;"></span><span class="mord mathnormal" style="margin-right:0.0502em;">B</span><span class="mord mathnormal">a</span><span class="mord mathnormal">se</span><span class="mord mathnormal">A</span><span class="mord mathnormal">dd</span><span class="mord mathnormal" style="margin-right:0.0278em;">r</span><span class="mspace" style="margin-right:0.2222em;"></span><span class="mbin">+</span><span class="mspace" style="margin-right:0.2222em;"></span></span><span class="base"><span class="strut" style="height:0.7778em;vertical-align:-0.0833em;"></span><span class="mord mathnormal" style="margin-right:0.0502em;">B</span><span class="mord mathnormal" style="margin-right:0.0197em;">l</span><span class="mord mathnormal">oc</span><span class="mord mathnormal" style="margin-right:0.0315em;">k</span><span class="mord mathnormal" style="margin-right:0.0785em;">I</span><span class="mord mathnormal" style="margin-right:0.0278em;">D</span><span class="mspace" style="margin-right:0.2222em;"></span><span class="mbin">×</span><span class="mspace" style="margin-right:0.2222em;"></span></span><span class="base"><span class="strut" style="height:0.6944em;"></span><span class="mord mathnormal" style="margin-right:0.0502em;">B</span><span class="mord mathnormal" style="margin-right:0.0197em;">l</span><span class="mord mathnormal">oc</span><span class="mord mathnormal" style="margin-right:0.0315em;">k</span><span class="mord mathnormal" style="margin-right:0.0576em;">S</span><span class="mord mathnormal">t</span><span class="mord mathnormal" style="margin-right:0.0278em;">r</span><span class="mord mathnormal">i</span><span class="mord mathnormal">d</span><span class="mord mathnormal">e</span></span></span></span></span>
+<p>源码里还要叠 TP 切分、KV Cache Group、Plane、block size、P/D block 尺寸是否相同。正式笔记里的每一条公式都要标出对应函数和 shape 注释。</p>
+<ul>
+<li><strong>6.1 Block ID 如何映射到物理地址</strong> — 待核。<code>register_kv_caches</code> 里的 <code>block_len</code> 是否仍等于 <code>tensor_bytes // num_blocks</code>。</li>
+<li><strong>6.2 Layer、Group、Plane、Block 之间的关系</strong> — 待核。group 决定 spec，layer 决定基址，plane 决定 K/V 或 MLA 的分量，block 决定段内偏移。</li>
+<li><strong>6.3 源地址、目标地址及传输长度计算</strong> — 待核。Pull 时源在 P、目标在 D，长度按 token 还是按整 block。</li>
+<li><strong>6.4 连续 Block 合并传输</strong> — 待核。相邻 block 并成一段的条件。</li>
+<li><strong>6.5 多 Layer、多 Plane 批量传输</strong> — 待核。一次 batch 里有多少条 descriptor。</li>
+<li><strong>6.6 P/D 不同 TP 配置下的 Rank 映射</strong> — 待核。不等 TP 时一个 P rank 对应哪些 D rank。</li>
+<li><strong>6.7 KV Head 切分与复制</strong> — 待核。GQA 的 head 不够分时是切还是复制。</li>
+<li><strong>6.8 异构 KV Cache 布局与 Resharding</strong> — 待核。HND / NHD / LBHNC 是否在 Connector 里改，还是要求两边启动时就一致。</li>
+<li><strong>6.9 混合 Attention 模型的传输适配</strong> — 待核。attention block 和 Mamba/GDN state 是不是分属不同 group、不同长度。</li>
+</ul>
+<hr>
+<h2 id="七普通-connector-与-layerwise-connector-对比">七、普通 Connector 与 Layerwise Connector 对比</h2>
+<p>普通 Connector 看 <code>mooncake_connector.py</code>，Layerwise 看 <code>mooncake_layerwise_connector.py</code>。对比表是阅读目标，方向和时机等对完两个文件再定稿。</p>
+<table>
+<thead>
+<tr>
+<th>分析维度</th>
+<th>普通 Connector</th>
+<th>Layerwise Connector</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>典型传输方向</td>
+<td>D 侧主动 Pull</td>
+<td>P 侧主动 Push</td>
+</tr>
+<tr>
+<td>传输时机</td>
+<td>Prefill 完成后</td>
+<td>逐层计算过程中</td>
+</tr>
+<tr>
+<td>计算通信重叠</td>
+<td>相对有限</td>
+<td>Layerwise overlap</td>
+</tr>
+<tr>
+<td>Block 生命周期</td>
+<td>延迟释放，直到整段传完</td>
+<td>逐层传输完成</td>
+</tr>
+<tr>
+<td>性能瓶颈</td>
+<td>集中传输</td>
+<td>逐层调度和同步</td>
+</tr>
+</tbody>
+</table>
+<ul>
+<li><strong>7.1 两种 Connector 的完整调用链对比</strong> — 待写。普通路径 <code>save_kv_layer</code> 往往是空的；Layerwise 的正文在 <code>save_kv_layer</code> / <code>wait_for_layer_load</code>。</li>
+<li><strong>7.2 Layerwise 计算通信重叠机制</strong> — 待写。</li>
+<li><strong>7.3 NPU Stream 与 Event 同步</strong> — 已有一条性能笔记，不是 Connector 源码。<a href="/posts/ascend-qwen35-122b-opt-12-kv-batch-sync/">KV batch sync</a>：每层 <code>Event::sync</code> 约 4ms，enqueue 间隙占 84.4%。改法是每 N 层才 sync，再 <code>batch_transfer_sync_write</code>。开关 <code>VLLM_CLOUD_KV_BATCH_SIZE</code>。这解释「同步粒度」，不代替 Layerwise Connector 的调用链。</li>
+<li><strong>7.4 Buffer 管理与数据重排</strong> — 待写。batch sync 笔记里 Prefill 有一层 buffer，用来把 sync 从每层挪走。</li>
+<li><strong>7.5 不同负载下的适用场景</strong> — 待写。和调度时序是两件事：<a href="/posts/ascend-qwen35-122b-opt-11-layerwise-cpcd/">先 P 后 D</a> 改的是首 token 是否被 Decode 启动堵住，不改每层 sync。</li>
+</ul>
+<hr>
+<h2 id="八mooncake-transfer-engine-底层机制">八、Mooncake Transfer Engine 底层机制</h2>
+<p>从这里进入 <a href="https://github.com/kvcache-ai/Mooncake">Mooncake 仓库</a>。抽象已经在 <a href="/posts/mooncake-learning-plan-plan-02-transfer-engine/">TE 阶段</a>，Ascend 传输和异常路径还没写。</p>
+<p>一次搬运的心智模型：</p>
+<pre class="astro-code astro-code-themes github-light github-dark-dimmed" style="background-color:#fff;--shiki-dark-bg:#22272e;color:#24292e;--shiki-dark:#adbac7; overflow-x: auto;" tabindex="0" data-language="text"><code><span class="line"><span>init</span></span>
+<span class="line"><span>  → registerLocalMemory</span></span>
+<span class="line"><span>  → openSegment(对端)</span></span>
+<span class="line"><span>  → allocateBatchID</span></span>
+<span class="line"><span>  → submitTransfer</span></span>
+<span class="line"><span>  → getTransferStatus 直到完成</span></span></code></pre>
+<ul>
+<li><strong>8.1 Transfer Engine 初始化</strong> — 已有。<code>init(metadata, local_server_name)</code>。P2P Connector 用 <code>P2PHANDSHAKE</code>。元数据服务只交换 segment、rkey、拓扑。</li>
+<li><strong>8.2 内存注册与注销</strong> — 已有。没注册的地址，对端写不进去。注销、sleep 之后重新注册：待核 v0.34 的 <code>unregister_kv_caches</code> / <code>restore_kv_caches</code>。</li>
+<li><strong>8.3 Segment 与 Endpoint 管理</strong> — 已有。Segment 是可被远程读写的地址空间；Buffer 是其中一段已注册区间。<code>openSegment</code> 不拷贝 KV。</li>
+<li><strong>8.4 控制面与数据面</strong> — 已有。握手和 Master 都不走 payload。<code>WRITE</code> 是本地 source 写到远端 <code>target_id + offset</code>；<code>READ</code> 相反。主语是本地。</li>
+<li><strong>8.5 Ascend Transport 传输机制</strong> — 待写。旧笔记只分了 RDMA 和 TCP。vLLM-Ascend 调用 TE 时协议字符串要在 v0.34 的 Worker 里确认。</li>
+<li><strong>8.6 批量传输与并发控制</strong> — 已有概念：128 个不连续 block 是 128 个 <code>TransferRequest</code>，放进一个 batch。多 NIC 按 NUMA / GPU 亲和选 HCA。和 Connector 线程池怎么配合：待核。</li>
+<li><strong>8.7 传输完成检测</strong> — 已有。<code>PENDING</code> 继续等，<code>COMPLETED</code> 才能把 request id 放进 <code>get_finished</code>。</li>
+<li><strong>8.8 超时、重试与异常处理</strong> — 待写。换路径重试是 TE 的行为；请求级超时和 block 回收是 Connector 的行为。两边分开记。</li>
+</ul>
+<hr>
+<h2 id="九性能分析与优化">九、性能分析与优化</h2>
+<p>仓库里还没有按模型、序列长度、并发、TP 扫过的传输剖面。已有的只有 batch sync 那一个点。</p>
+<ul>
+<li><strong>9.1 KV Cache 传输数据量计算</strong> — 待写。层数 × block × block stride，再按 TP 切分后的本地份额。</li>
+<li><strong>9.2 Handshake 与 Metadata 开销</strong> — 待写。</li>
+<li><strong>9.3 Python 传输任务构建开销</strong> — 待写。地址列表在哪一层组出来。</li>
+<li><strong>9.4 Block 合并与批量传输优化</strong> — 待写。对应 6.4。</li>
+<li><strong>9.5 多 Attention Layer 的 Plane 分组复用</strong> — 待写。</li>
+<li><strong>9.6 传输线程与队列调度优化</strong> — 待写。</li>
+<li><strong>9.7 计算通信重叠优化</strong> — 见 7.3。batch sync 把每层 sync 收成每 N 层一次，TTFT 606ms → 531ms（2P1D，输入均长 8k）。</li>
+<li><strong>9.8 Profiling 与性能瓶颈定位</strong> — 已有方法：先看 Event sync 和 enqueue 间隙，不要先假设是 RDMA 带宽。</li>
+<li><strong>9.9 不同模型、序列长度、并发及 TP 配置下的性能差异</strong> — 待测。</li>
+</ul>
+<hr>
+<h2 id="十进阶研究与功能演进">十、进阶研究与功能演进</h2>
+<p>普通调用链和地址公式稳定之后再开。</p>
+<ul>
+<li><strong>10.1 KV Cache 双向传输（P→D、D→P）</strong> — 待写。</li>
+<li><strong>10.2 PD 动态角色切换与 Connector 生命周期</strong> — 待写。<code>kv_both</code> 只在旧笔记里知道「同一实例既能产又能消」。</li>
+<li><strong>10.3 D 侧 Prefix Cache 增量复用</strong> — 待写。本地命中的前缀不再向 P 要；外部 token 只覆盖未命中的那段。</li>
+<li><strong>10.4 Agentic 多轮请求的 KV Cache 迁移</strong> — 待写。</li>
+<li><strong>10.5 GDN/Mamba State 跨实例传输</strong> — 待写。对应 2.4 和 6.9。状态张量不是 block 行。</li>
+<li><strong>10.6 Mooncake Store 与 P2P 传输协同</strong> — 已有关系，没有配置步骤。P2P 不会自动把 KV 写进 Store。跨实例复用 prefix 要另走 Put/Get，或 <code>MultiConnector</code> 叠两条。见 <a href="/posts/mooncake-learning-plan-plan-04-mooncake-store/">Store 阶段</a>。</li>
+<li><strong>10.7 KV Cache Event 与 Router 协同</strong> — 待写。基类有 <code>take_events()</code>。和负载均衡怎么用，本仓库还没有 Connector 侧笔记。</li>
+<li><strong>10.8 Scheduler/Worker 解耦与架构重构</strong> — 阅读 <a href="https://github.com/vllm-project/vllm-ascend/issues/10651">vllm-ascend#10651</a>。验收标准包括：两个 Connector 的 Scheduler/Worker 边界与主仓 NIXL 一致；metadata、handshake、收发线程、block 选择的职责写清；PD 和 layerwise 行为不回退。</li>
+<li><strong>10.9 与 NIXL Connector 的实现对比</strong> — 待写。#10651 把 NIXL 当作结构样板。对比时只对职责划分和生命周期，不先比传输库。</li>
+</ul>
+<hr>
+<h2 id="主要参考源码">主要参考源码</h2>
+<table>
+<thead>
+<tr>
+<th>仓库</th>
+<th>入口</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>vLLM-Ascend</td>
+<td><a href="https://github.com/vllm-project/vllm-ascend/tree/v0.34.0rc1">v0.34.0rc1</a></td>
+</tr>
+<tr>
+<td>vLLM-Ascend</td>
+<td><a href="https://github.com/vllm-project/vllm-ascend/blob/v0.34.0rc1/vllm_ascend/distributed/kv_transfer/kv_p2p/mooncake_connector.py">mooncake_connector.py</a></td>
+</tr>
+<tr>
+<td>vLLM-Ascend</td>
+<td><a href="https://github.com/vllm-project/vllm-ascend/blob/v0.34.0rc1/vllm_ascend/distributed/kv_transfer/kv_p2p/mooncake_layerwise_connector.py">mooncake_layerwise_connector.py</a></td>
+</tr>
+<tr>
+<td>vLLM</td>
+<td><a href="https://github.com/vllm-project/vllm/tree/main/vllm/distributed/kv_transfer/kv_connector/v1">KV Connector V1</a></td>
+</tr>
+<tr>
+<td>Mooncake</td>
+<td><a href="https://github.com/kvcache-ai/Mooncake">kvcache-ai/Mooncake</a></td>
+</tr>
+</tbody>
+</table>
+<p>vLLM 主仓链接先指 <code>main</code> 上的接口目录。写第三章定稿时，改成与 vLLM-Ascend <code>v0.34.0rc1</code> 所对齐的 vLLM tag。</p> </div> </article>  </main> <footer class="site-footer">© 2026 caocheng</footer> </div> <script>
+      (function () {
+        var button = document.getElementById('theme-toggle');
+        if (!button) return;
+        var colors = { light: '#f4f0e8', dark: '#141210' };
+        var sync = function (theme) {
+          document.documentElement.dataset.theme = theme;
+          localStorage.setItem('theme', theme);
+          button.setAttribute('aria-pressed', theme === 'dark' ? 'true' : 'false');
+          var meta = document.querySelector('meta[name="theme-color"]');
+          if (meta) meta.setAttribute('content', colors[theme]);
+        };
+        button.addEventListener('click', function () {
+          var next = document.documentElement.dataset.theme === 'dark' ? 'light' : 'dark';
+          sync(next);
+        });
+      })();
+    </script> </body> </html> <script type="module" src="/_astro/_slug_.astro_astro_type_script_index_0_lang.Dj5ilyM3.js"></script>
