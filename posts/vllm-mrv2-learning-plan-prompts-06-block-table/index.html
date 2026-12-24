@@ -1,0 +1,172 @@
+<!DOCTYPE html><html lang="zh-CN"> <head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>06 · block table 与注意力元数据 · Pinocchio</title><meta name="description" content="> 轴一 · 持久化批处理与输入准备"><meta name="author" content="caocheng"><meta name="theme-color" content="#f4f0e8"><link rel="canonical" href="https://heckletbot.github.io/posts/vllm-mrv2-learning-plan-prompts-06-block-table/"><link rel="icon" href="/favicon.svg" type="image/svg+xml"><meta property="og:type" content="article"><meta property="og:title" content="06 · block table 与注意力元数据 · Pinocchio"><meta property="og:description" content="> 轴一 · 持久化批处理与输入准备"><meta property="og:url" content="https://heckletbot.github.io/posts/vllm-mrv2-learning-plan-prompts-06-block-table/"><meta property="og:site_name" content="Pinocchio"><meta property="og:locale" content="zh_CN"><script>
+      (function () {
+        var stored = localStorage.getItem('theme');
+        var theme = stored === 'light' || stored === 'dark'
+          ? stored
+          : (window.matchMedia('(prefers-color-scheme: dark)').matches ? 'dark' : 'light');
+        document.documentElement.dataset.theme = theme;
+        var meta = document.querySelector('meta[name="theme-color"]');
+        if (meta) meta.setAttribute('content', theme === 'dark' ? '#141210' : '#f4f0e8');
+      })();
+    </script><link rel="stylesheet" href="/_astro/about.D8P7ObAV.css"></head> <body> <a class="skip" href="#content">跳到正文</a> <div class="shell"> <header class="site-header"> <a class="brand" href="/"> <span class="brand-mark">P</span> <span class="brand-name">Pinocchio</span> </a> <nav class="nav" aria-label="站内"> <a href="/">文章</a><a href="/archive/">归档</a> <button id="theme-toggle" class="theme-toggle" type="button" aria-label="切换浅色或深色外观" aria-pressed="false"> <svg class="icon-moon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" aria-hidden="true"> <path d="M21 14.5A8.5 8.5 0 1 1 9.5 3 7 7 0 0 0 21 14.5z" stroke-linejoin="round"></path> </svg> <svg class="icon-sun" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" aria-hidden="true"> <circle cx="12" cy="12" r="4"></circle> <path d="M12 3v1.5M12 19.5V21M4.9 4.9l1.1 1.1M18 18l1.1 1.1M3 12h1.5M19.5 12H21M4.9 19.1 6 18M18 6l1.1-1.1" stroke-linecap="round"></path> </svg> </button> </nav> </header> <main id="content">  <article> <header class="post-header"> <p class="post-kicker"> <time datetime="2026-10-18">2026年10月18日</time>  ·   <a href="/tags/vLLM/">vLLM</a>  </p> <h1 class="post-title">06 · block table 与注意力元数据</h1> </header> <nav class="toc" aria-label="目录"> <p>目录</p> <ol> <li> <a href="#两边的锚点">两边的锚点</a> </li><li> <a href="#差异的因果">差异的因果</a> </li><li class="toc-sub"> <a href="#move_row--swap_row-是第-04-章的尾巴">move_row / swap_row 是第 04 章的尾巴</a> </li><li class="toc-sub"> <a href="#commit_block_table-vs-apply_staged_writes">commit_block_table vs apply_staged_writes</a> </li><li class="toc-sub"> <a href="#get_device_tensor-vs-gather_block_tables">get_device_tensor vs gather_block_tables</a> </li><li class="toc-sub"> <a href="#多-kv-cache-group">多 KV cache group</a> </li><li> <a href="#prompt">Prompt</a> </li> </ol> </nav> <div class="prose"> <blockquote>
+<p>轴一 · 持久化批处理与输入准备</p>
+</blockquote>
+<p><strong>对照的那件事</strong>：block table 这张最大的持久表怎么维护，以及每步的注意力元数据怎么从它派生出来。</p>
+<p>这一章是第 04、05 两章的合流点：block table 既是「挪行成本最高的表」，又是「全量拷贝最贵的表」。</p>
+<hr>
+<h2 id="两边的锚点">两边的锚点</h2>
+<table>
+<thead>
+<tr>
+<th></th>
+<th>V1</th>
+<th>V2</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>文件</td>
+<td><code>vllm/v1/worker/block_table.py</code></td>
+<td><code>vllm/v1/worker/gpu/block_table.py</code></td>
+</tr>
+<tr>
+<td>类</td>
+<td><code>BlockTable</code> + <code>MultiGroupBlockTable</code></td>
+<td><code>BlockTables</code>（单类直接管多 group）</td>
+</tr>
+<tr>
+<td>追加</td>
+<td><code>append_row()</code> / <code>add_row()</code></td>
+<td><code>append_block_ids()</code>（staged）</td>
+</tr>
+<tr>
+<td>腾挪</td>
+<td><code>move_row()</code> / <code>swap_row()</code> / <code>clear_row()</code></td>
+<td><strong>没有</strong></td>
+</tr>
+<tr>
+<td>生效</td>
+<td><code>commit_block_table(num_reqs)</code>（前 n 行全量 H2D）</td>
+<td><code>apply_staged_writes()</code>（只拷 diff + 一个 kernel）</td>
+</tr>
+<tr>
+<td>取用</td>
+<td><code>get_device_tensor(num_reqs)</code>，直接把前 n 行喂给后端</td>
+<td><code>gather_block_tables()</code>，按本步顺序 gather 出新张量</td>
+</tr>
+<tr>
+<td>slot mapping</td>
+<td><code>compute_slot_mapping()</code> + <code>ComputeSlotMappingKernel</code></td>
+<td><code>compute_slot_mappings()</code> + <code>_compute_slot_mappings_kernel</code></td>
+</tr>
+<tr>
+<td>多 group</td>
+<td><code>MultiGroupBlockTable</code> 持有多个 <code>BlockTable</code>，逐个转发</td>
+<td>指针张量（<code>_make_ptr_tensor</code> / <code>init_block_table_layout_tensors</code>）交给同一个 kernel</td>
+</tr>
+<tr>
+<td>注意力元数据</td>
+<td><code>gpu_model_runner.py</code> · <code>_build_attention_metadata()</code>（约 330 行）</td>
+<td><code>gpu/attn_utils.py</code> · <code>build_attn_metadata()</code> + <code>build_slot_mappings_by_layer()</code></td>
+</tr>
+</tbody>
+</table>
+<hr>
+<h2 id="差异的因果">差异的因果</h2>
+<h3 id="move_row--swap_row-是第-04-章的尾巴"><code>move_row</code> / <code>swap_row</code> 是第 04 章的尾巴</h3>
+<p>V1 的 <code>condense()</code> 要挪行，block table 作为持久张量之一必须跟着挪——于是 <code>BlockTable</code> 不得不暴露 <code>move_row</code> / <code>swap_row</code>。表越宽，挪一行越贵。<code>MultiGroupBlockTable</code> 把这个成本乘以 group 数。</p>
+<p>V2 的行号不变，这组方法整个消失。</p>
+<h3 id="commit_block_table-vs-apply_staged_writes"><code>commit_block_table</code> vs <code>apply_staged_writes</code></h3>
+<p>V1 的 <code>commit_block_table(num_reqs)</code> 把 CPU 侧前 <code>num_reqs</code> 行整体拷到 GPU。一步里可能只有几个请求各追加了一个 block，但拷的是 <code>num_reqs × max_num_blocks</code> 个 int32。</p>
+<p>V2 用第 05 章的 <code>StagedWriteTensor</code>：只打包真正改动的片段。block table 是设计文档点名的 <code>StagedWriteTensor</code> 头号场景。</p>
+<h3 id="get_device_tensor-vs-gather_block_tables"><code>get_device_tensor</code> vs <code>gather_block_tables</code></h3>
+<p>这是第 04 章解耦的直接体现。V1 把持久表的前 n 行<strong>原样</strong>交给注意力后端，所以持久表的行顺序必须<strong>就是</strong>后端要的顺序——这是 <code>condense</code> 存在的根本原因。</p>
+<p>V2 多了一次 gather：持久表按行号存，每步按 <code>idx_mapping</code> 的顺序 gather 出一张本步用的表。多出来的是一次 GPU gather kernel，换掉的是 CPU 上的整表重排。</p>
+<h3 id="多-kv-cache-group">多 KV cache group</h3>
+<p>两边都要处理「不同层有不同 KV 规格」（滑窗 vs 全注意力、Mamba 状态等）。V1 用组合：<code>MultiGroupBlockTable</code> 持有 N 个 <code>BlockTable</code>，每个方法循环转发。V2 用指针张量：把 N 张表的地址打包成一个指针张量，一个 kernel 处理全部 group。</p>
+<p>对比这两种做法时注意看 kernel launch 次数的差异。</p>
+<hr>
+<h2 id="prompt">Prompt</h2>
+<pre class="astro-code astro-code-themes github-light github-dark-dimmed" style="background-color:#fff;--shiki-dark-bg:#22272e;color:#24292e;--shiki-dark:#adbac7; overflow-x: auto;" tabindex="0" data-language="text"><code><span class="line"><span>你是 vLLM 源码对比助手。仓库在 &#x3C;VLLM_REPO>。</span></span>
+<span class="line"><span></span></span>
+<span class="line"><span>本轮任务：对比 V1 和 V2 的 block table 维护方式与注意力元数据构造。</span></span>
+<span class="line"><span>V1 = vllm/v1/worker/block_table.py + gpu_model_runner.py 的 _build_attention_metadata</span></span>
+<span class="line"><span>V2 = vllm/v1/worker/gpu/block_table.py + gpu/attn_utils.py</span></span>
+<span class="line"><span></span></span>
+<span class="line"><span>=== 第一部分：block table 本身 ===</span></span>
+<span class="line"><span>1. 一张表逐方法对照：</span></span>
+<span class="line"><span>   V1 的 append_row / add_row / clear_row / move_row / swap_row /</span></span>
+<span class="line"><span>   compute_slot_mapping / commit_block_table / get_device_tensor / get_cpu_tensor</span></span>
+<span class="line"><span>   ↔ V2 的 append_block_ids / apply_staged_writes / gather_block_tables /</span></span>
+<span class="line"><span>   compute_slot_mappings / get_dummy_block_tables / get_dummy_slot_mappings。</span></span>
+<span class="line"><span>   对每一行标注："行为相同 / 行为不同 / V1 独有 / V2 独有"，独有的说明为什么另一边不需要。</span></span>
+<span class="line"><span>2. 重点讲 move_row / swap_row：</span></span>
+<span class="line"><span>   - 它们被谁调用（顺着 condense / swap_states 追上去）？</span></span>
+<span class="line"><span>   - 一次调用要搬多少字节（用 max_num_blocks、group 数表达）？</span></span>
+<span class="line"><span>   - V2 为什么完全不需要它们？把因果一路追回第 04 章的解耦。</span></span>
+<span class="line"><span>3. 重点对比 commit_block_table(num_reqs) 和 apply_staged_writes()：</span></span>
+<span class="line"><span>   - 各自的 H2D 字节数（给公式）；</span></span>
+<span class="line"><span>   - 各自的 kernel launch 次数；</span></span>
+<span class="line"><span>   - 在"100 个请求、这一步只有 3 个请求各追加 1 个 block"这个具体场景下，</span></span>
+<span class="line"><span>     两者的实际拷贝量差多少倍？</span></span>
+<span class="line"><span>4. 重点对比 get_device_tensor(num_reqs) 和 gather_block_tables()：</span></span>
+<span class="line"><span>   - V1 为什么可以直接把持久表的前 n 行交给注意力后端？这对持久表的行顺序提了什么要求？</span></span>
+<span class="line"><span>   - V2 多出来的这次 gather 代价是什么、换掉了什么？</span></span>
+<span class="line"><span>   - 讲 _gather_block_tables_kernel 的 grid 划分和 program_id 含义。</span></span>
+<span class="line"><span></span></span>
+<span class="line"><span>=== 第二部分：多 KV cache group ===</span></span>
+<span class="line"><span>5. 讲 V1 的 MultiGroupBlockTable：它怎么组织多个 BlockTable，</span></span>
+<span class="line"><span>   每个方法是不是都要循环 N 次，slot mapping 是怎么分组计算的。</span></span>
+<span class="line"><span>6. 讲 V2 的指针张量方案：_make_ptr_tensor() 和 init_block_table_layout_tensors()</span></span>
+<span class="line"><span>   打包了什么，_compute_slot_mappings_kernel 怎么在一个 kernel 里处理所有 group，</span></span>
+<span class="line"><span>   _load_ptr 这类辅助函数在 Triton 里怎么解引用。</span></span>
+<span class="line"><span>7. 对比两者在 group 数为 N 时的 kernel launch 次数和 Python 开销。</span></span>
+<span class="line"><span></span></span>
+<span class="line"><span>=== 第三部分：注意力元数据 ===</span></span>
+<span class="line"><span>8. 对比 V1 的 _build_attention_metadata()（gpu_model_runner.py）和</span></span>
+<span class="line"><span>   V2 的 attn_utils.build_attn_metadata()：</span></span>
+<span class="line"><span>   - 各自有多少行、各自从哪里取输入；</span></span>
+<span class="line"><span>   - V1 从 self.* 上直接读了多少个属性？V2 从 InputBatch 这一个对象里取了多少个字段？</span></span>
+<span class="line"><span>     （这条用来量化设计文档第 7 节说的"减少 model runner 属性耦合"。）</span></span>
+<span class="line"><span>   - 两边分别怎么把 slot mapping 按层分发（V2 看 build_slot_mappings_by_layer）。</span></span>
+<span class="line"><span>9. 对比两边怎么处理注意力后端对批顺序的要求：</span></span>
+<span class="line"><span>   V1 的 _may_reorder_batch() / calculate_reorder_batch_threshold() ↔</span></span>
+<span class="line"><span>   V2 的 sort_batch_req_ids()。</span></span>
+<span class="line"><span>   说清楚一个关键差异：V1 的重排作用在持久状态上还是只作用在本步视图上？V2 呢？</span></span>
+<span class="line"><span>10. 对比 seq_lens 相关：V2 的 InputBatch 为什么要同时有 seq_lens 和</span></span>
+<span class="line"><span>    seq_lens_cpu_upper_bound？V1 对应的是什么？</span></span>
+<span class="line"><span></span></span>
+<span class="line"><span>=== 第四部分：收敛 ===</span></span>
+<span class="line"><span>11. 一张表总结 block table 这条线上 V1 → V2 的全部变化，每行写：</span></span>
+<span class="line"><span>    变化点 | V1 做法 | V2 做法 | 收益 | 这个收益依赖第 04 章的哪个前提。</span></span>
+<span class="line"><span>12. 回答：如果只把 V1 的 CpuGpuBuffer 换成 StagedWriteTensor，</span></span>
+<span class="line"><span>    但保留 condense()，能拿到多少收益？卡在哪？</span></span>
+<span class="line"><span></span></span>
+<span class="line"><span>约束：</span></span>
+<span class="line"><span>- 这是一次 V1 与 V2 的对比，不是 V1 代码导读。任何只讲 V1 内部细节而不落到</span></span>
+<span class="line"><span>  "V2 把它改成了什么、为什么" 的段落，请直接砍掉。</span></span>
+<span class="line"><span>- 只依据我给的仓库里的真实代码回答，不要凭记忆补全 vLLM 历史版本的行为。</span></span>
+<span class="line"><span>- 每个结论都要同时给出 V1 和 V2 的 文件路径:行号；只找到一边就明说另一边没找到。</span></span>
+<span class="line"><span>- 讲 Triton kernel 时必须说清楚 program_id 的维度含义。</span></span>
+<span class="line"><span>- 涉及数据量对比的，一律给出公式和一个代入具体数字的例子。</span></span>
+<span class="line"><span>- 先给 10 行以内的结论，再展开细节。</span></span>
+<span class="line"><span>- 不要贴超过 40 行的大段源码，只贴关键几行并解释。</span></span>
+<span class="line"><span>- V1 的类叫 BlockTable / MultiGroupBlockTable，V2 的叫 BlockTables（复数），</span></span>
+<span class="line"><span>  每次提到都要写清楚是哪一个。</span></span></code></pre> </div> </article>  </main> <footer class="site-footer">© 2026 caocheng</footer> </div> <script>
+      (function () {
+        var button = document.getElementById('theme-toggle');
+        if (!button) return;
+        var colors = { light: '#f4f0e8', dark: '#141210' };
+        var sync = function (theme) {
+          document.documentElement.dataset.theme = theme;
+          localStorage.setItem('theme', theme);
+          button.setAttribute('aria-pressed', theme === 'dark' ? 'true' : 'false');
+          var meta = document.querySelector('meta[name="theme-color"]');
+          if (meta) meta.setAttribute('content', colors[theme]);
+        };
+        button.addEventListener('click', function () {
+          var next = document.documentElement.dataset.theme === 'dark' ? 'light' : 'dark';
+          sync(next);
+        });
+      })();
+    </script> </body> </html> <script type="module" src="/_astro/_slug_.astro_astro_type_script_index_0_lang.Dj5ilyM3.js"></script>

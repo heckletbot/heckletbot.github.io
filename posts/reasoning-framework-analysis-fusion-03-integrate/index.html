@@ -1,0 +1,136 @@
+<!DOCTYPE html><html lang="zh-CN"> <head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>接到 vllm-ascend：A 调通、B 换层、C 改图 · Pinocchio</title><meta name="description" content="阶段 6。kernel 有了不等于 Serving 会走。三条路径从人接到自动。"><meta name="author" content="caocheng"><meta name="theme-color" content="#f4f0e8"><link rel="canonical" href="https://heckletbot.github.io/posts/reasoning-framework-analysis-fusion-03-integrate/"><link rel="icon" href="/favicon.svg" type="image/svg+xml"><meta property="og:type" content="article"><meta property="og:title" content="接到 vllm-ascend：A 调通、B 换层、C 改图 · Pinocchio"><meta property="og:description" content="阶段 6。kernel 有了不等于 Serving 会走。三条路径从人接到自动。"><meta property="og:url" content="https://heckletbot.github.io/posts/reasoning-framework-analysis-fusion-03-integrate/"><meta property="og:site_name" content="Pinocchio"><meta property="og:locale" content="zh_CN"><script>
+      (function () {
+        var stored = localStorage.getItem('theme');
+        var theme = stored === 'light' || stored === 'dark'
+          ? stored
+          : (window.matchMedia('(prefers-color-scheme: dark)').matches ? 'dark' : 'light');
+        document.documentElement.dataset.theme = theme;
+        var meta = document.querySelector('meta[name="theme-color"]');
+        if (meta) meta.setAttribute('content', theme === 'dark' ? '#141210' : '#f4f0e8');
+      })();
+    </script><link rel="stylesheet" href="/_astro/about.D8P7ObAV.css"></head> <body> <a class="skip" href="#content">跳到正文</a> <div class="shell"> <header class="site-header"> <a class="brand" href="/"> <span class="brand-mark">P</span> <span class="brand-name">Pinocchio</span> </a> <nav class="nav" aria-label="站内"> <a href="/">文章</a><a href="/archive/">归档</a> <button id="theme-toggle" class="theme-toggle" type="button" aria-label="切换浅色或深色外观" aria-pressed="false"> <svg class="icon-moon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" aria-hidden="true"> <path d="M21 14.5A8.5 8.5 0 1 1 9.5 3 7 7 0 0 0 21 14.5z" stroke-linejoin="round"></path> </svg> <svg class="icon-sun" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" aria-hidden="true"> <circle cx="12" cy="12" r="4"></circle> <path d="M12 3v1.5M12 19.5V21M4.9 4.9l1.1 1.1M18 18l1.1 1.1M3 12h1.5M19.5 12H21M4.9 19.1 6 18M18 6l1.1-1.1" stroke-linecap="round"></path> </svg> </button> </nav> </header> <main id="content">  <article> <header class="post-header"> <p class="post-kicker"> <time datetime="2026-08-27">2026年08月27日</time>  ·   <a href="/tags/推理/">推理</a>  </p> <h1 class="post-title">接到 vllm-ascend：A 调通、B 换层、C 改图</h1> </header> <nav class="toc" aria-label="目录"> <p>目录</p> <ol> <li> <a href="#c-落地链缺一环图上就没有">C++ 落地链（缺一环图上就没有）</a> </li><li> <a href="#和模式怎么对应举例">和模式怎么对应（举例）</a> </li><li> <a href="#仓库里已经有的图-pass先查再写新的">仓库里已经有的图 pass（先查再写新的）</a> </li><li> <a href="#新增时的-10-步对应-a-必做bc-可选">新增时的 10 步（对应 A 必做，B/C 可选）</a> </li> </ol> </nav> <div class="prose"> <p>阶段 6。kernel 有了不等于 Serving 会走。三条路径从人接到自动。</p>
+<table>
+<thead>
+<tr>
+<th>路径</th>
+<th>机制</th>
+<th>何时</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>A</td>
+<td><code>direct_register_custom_op</code> → <code>torch.ops.vllm.*</code> 调 <code>_C_ascend</code></td>
+<td>先验证正确性和单算子加速</td>
+</tr>
+<tr>
+<td>B</td>
+<td><code>CustomOp.forward_oot</code> 在 NPU 上顶掉 <code>forward_cuda</code>，可回退 CANN</td>
+<td>融合固定在某一层（如 RMSNorm）</td>
+</tr>
+<tr>
+<td>C</td>
+<td>FX <code>pattern_matcher</code>：序列换成融合 op</td>
+<td>序列跨多个 op，靠编译期发现</td>
+</tr>
+</tbody>
+</table>
+<p>口头纪律：A → B → C。C 的 pass 要开门控（架构、量化模式、<code>compile_range</code>）。<code>fake_impl</code> 必须返回对的 shape，否则 Dynamo 追踪挂。</p>
+<hr>
+<h2 id="c-落地链缺一环图上就没有">C++ 落地链（缺一环图上就没有）</h2>
+<p><code>csrc/moe/&#x3C;op>/</code>：<code>op_host</code>（OpDef、tiling、<code>EXEC_NPU_CMD</code> adapter）+ <code>op_kernel</code>（入口、模板、<code>arch35/</code>）。</p>
+<p>然后：CMake <code>add_op_to_compiled_list</code> → <code>torch_binding.cpp</code> 里 <code>m.def</code> → Python 封装 →（可选）<code>graph_fusion_pass_manager</code> 注册 pass。</p>
+<p>OpDef 要为每个目标架构 <code>AddConfig</code>（<code>ascend910b</code> / <code>ascend910_93</code> / 需要时 <code>ascend310p</code>）。kernel 入口用 <code>__DAV_C310__</code> 分 Regbase / Membase；大 hidden 用 <code>SetTilingKey</code> 走 split_d。</p>
+<hr>
+<h2 id="和模式怎么对应举例">和模式怎么对应（举例）</h2>
+<ul>
+<li>Residual+RMSNorm：路径 B（<code>layernorm.py</code>）</li>
+<li>RMSNorm+Quant、AllReduce+RMSNorm、QK-RMSNorm+RoPE：路径 C（各 <code>*_fusion_pass.py</code>）</li>
+<li>MoE gating / dequant_swiglu：主要是 C++ op + Python 在 MoE 层显式调（偏 A/B）</li>
+</ul>
+<p>图 pass 的 <code>get_pattern</code> / <code>get_replacement</code> 必须和真实图上的 op 名一致（例如已经是 <code>npu_add_rms_norm_bias</code> 再接 <code>quantize</code>，而不是再写一遍 naive RMSNorm）。</p>
+<p>路径 B 注册名要用 <code>@CustomOp.register_oot(name="original_op_name")</code>，对上 vllm 原层名字，否则 <code>forward_oot</code> 顶不掉。</p>
+<hr>
+<h2 id="仓库里已经有的图-pass先查再写新的">仓库里已经有的图 pass（先查再写新的）</h2>
+<table>
+<thead>
+<tr>
+<th>Pass</th>
+<th>融什么</th>
+<th>文件</th>
+<th>为何门控</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td><code>AddRMSNormQuantFusionPass</code></td>
+<td>add-rms → quant</td>
+<td><code>norm_quant_fusion_pass.py</code></td>
+<td>310P 无这条 BF16/量化链；还要 <code>enable_custom_op()</code></td>
+</tr>
+<tr>
+<td><code>QKNormRopeFusionPass</code></td>
+<td>QKV split → Q/K RMSNorm → RoPE</td>
+<td><code>qknorm_rope_fusion_pass.py</code></td>
+<td>只覆盖 <code>head_size==128</code> 且 BF16</td>
+</tr>
+<tr>
+<td><code>MatmulAllReduceAddRMSNormPass</code></td>
+<td>Gemm → AllReduce → AddRMSNorm</td>
+<td><code>allreduce_rmsnorm_fusion_pass.py</code></td>
+<td><code>compile_range.start > 512</code>，batch 太小重叠没意义</td>
+</tr>
+<tr>
+<td><code>MulsAddFusionPass</code></td>
+<td><code>x * scale + y</code></td>
+<td><code>muls_add_pass.py</code></td>
+<td>非 310P</td>
+</tr>
+<tr>
+<td><code>NoOpEliminationPass</code></td>
+<td>删 no-op</td>
+<td><code>noop_elimination.py</code></td>
+<td>总是；给后面 pattern 清场</td>
+</tr>
+<tr>
+<td><code>AllGatherChunkNoopPass</code></td>
+<td>Chunk+AllGather 的空操作</td>
+<td><code>allgather_chunk_noop_pass.py</code></td>
+<td>总是</td>
+</tr>
+</tbody>
+</table>
+<p>开口：新模型先说「这些 pass 开了没、门控过不过」，再决定是调开关还是新写 kernel。No-op 两类不是性能融合，但会改变图，配 pattern 时要按消掉之后的图来写。</p>
+<hr>
+<h2 id="新增时的-10-步对应-a-必做bc-可选">新增时的 10 步（对应 A 必做，B/C 可选）</h2>
+<ol>
+<li><code>csrc/moe/&#x3C;op>/{op_host,op_kernel}</code></li>
+<li>OpDef：输入输出属性 + 每架构 <code>AddConfig</code> + <code>OP_ADD</code></li>
+<li>Tiling：硬件用 Platform API 读；设 BlockDim、TilingKey、workspace</li>
+<li>Kernel：<code>GET_TILING_DATA</code>、<code>TILING_KEY_IS</code>、<code>__DAV_C310__</code>、TPipe 做融合</li>
+<li>torch adapter：<code>EXEC_NPU_CMD</code>；多输出 <code>std::tuple</code></li>
+<li>两级 CMake：<code>add_op_to_compiled_list</code> / <code>add_subdirectory</code></li>
+<li><code>torch_binding.cpp</code>：<code>m.def("npu_…")</code></li>
+<li>Python：<code>_impl</code> + <code>_fake</code> + <code>direct_register_custom_op</code>（路径 A）</li>
+<li>可选：<code>CustomOp</code> + <code>forward_oot</code> + <code>@register_oot</code>（路径 B）</li>
+<li>可选：<code>BasePattern</code> + <code>VllmInductorPass</code> + <code>GraphFusionPassManager.configure</code>（路径 C）</li>
+</ol>
+<p>1–8 缺一环 Python 调不通。9/10 决定 Serving 会不会自动走。步骤 10 的 <code>is_applicable_for_range</code> 就是 AllReduce+RMSNorm 那种 batch 门槛。</p>
+<p>下一篇：<a href="/posts/reasoning-framework-analysis-fusion-04-profile-arch/">profiling 与跨架构</a>。</p> </div> </article>  </main> <footer class="site-footer">© 2026 caocheng</footer> </div> <script>
+      (function () {
+        var button = document.getElementById('theme-toggle');
+        if (!button) return;
+        var colors = { light: '#f4f0e8', dark: '#141210' };
+        var sync = function (theme) {
+          document.documentElement.dataset.theme = theme;
+          localStorage.setItem('theme', theme);
+          button.setAttribute('aria-pressed', theme === 'dark' ? 'true' : 'false');
+          var meta = document.querySelector('meta[name="theme-color"]');
+          if (meta) meta.setAttribute('content', colors[theme]);
+        };
+        button.addEventListener('click', function () {
+          var next = document.documentElement.dataset.theme === 'dark' ? 'light' : 'dark';
+          sync(next);
+        });
+      })();
+    </script> </body> </html> <script type="module" src="/_astro/_slug_.astro_astro_type_script_index_0_lang.Dj5ilyM3.js"></script>

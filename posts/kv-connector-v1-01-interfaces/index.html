@@ -1,0 +1,373 @@
+<!DOCTYPE html><html lang="zh-CN"> <head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>KV Connector V1 接口 · Pinocchio</title><meta name="description" content="源码：vllm/distributed/kvtransfer/kvconnector/v1/base.py。"><meta name="author" content="caocheng"><meta name="theme-color" content="#f4f0e8"><link rel="canonical" href="https://heckletbot.github.io/posts/kv-connector-v1-01-interfaces/"><link rel="icon" href="/favicon.svg" type="image/svg+xml"><meta property="og:type" content="article"><meta property="og:title" content="KV Connector V1 接口 · Pinocchio"><meta property="og:description" content="源码：vllm/distributed/kvtransfer/kvconnector/v1/base.py。"><meta property="og:url" content="https://heckletbot.github.io/posts/kv-connector-v1-01-interfaces/"><meta property="og:site_name" content="Pinocchio"><meta property="og:locale" content="zh_CN"><script>
+      (function () {
+        var stored = localStorage.getItem('theme');
+        var theme = stored === 'light' || stored === 'dark'
+          ? stored
+          : (window.matchMedia('(prefers-color-scheme: dark)').matches ? 'dark' : 'light');
+        document.documentElement.dataset.theme = theme;
+        var meta = document.querySelector('meta[name="theme-color"]');
+        if (meta) meta.setAttribute('content', theme === 'dark' ? '#141210' : '#f4f0e8');
+      })();
+    </script><link rel="stylesheet" href="/_astro/about.D8P7ObAV.css"></head> <body> <a class="skip" href="#content">跳到正文</a> <div class="shell"> <header class="site-header"> <a class="brand" href="/"> <span class="brand-mark">P</span> <span class="brand-name">Pinocchio</span> </a> <nav class="nav" aria-label="站内"> <a href="/">文章</a><a href="/archive/">归档</a> <button id="theme-toggle" class="theme-toggle" type="button" aria-label="切换浅色或深色外观" aria-pressed="false"> <svg class="icon-moon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" aria-hidden="true"> <path d="M21 14.5A8.5 8.5 0 1 1 9.5 3 7 7 0 0 0 21 14.5z" stroke-linejoin="round"></path> </svg> <svg class="icon-sun" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" aria-hidden="true"> <circle cx="12" cy="12" r="4"></circle> <path d="M12 3v1.5M12 19.5V21M4.9 4.9l1.1 1.1M18 18l1.1 1.1M3 12h1.5M19.5 12H21M4.9 19.1 6 18M18 6l1.1-1.1" stroke-linecap="round"></path> </svg> </button> </nav> </header> <main id="content">  <article> <header class="post-header"> <p class="post-kicker"> <time datetime="2026-11-13">2026年11月13日</time>  ·   <a href="/tags/vLLM/">vLLM</a> 、 <a href="/tags/KV cache/">KV cache</a>  </p> <h1 class="post-title">KV Connector V1 接口</h1> </header> <nav class="toc" aria-label="目录"> <p>目录</p> <ol> <li> <a href="#必须实现的-7-个方法">必须实现的 7 个方法</a> </li><li class="toc-sub"> <a href="#scheduler-侧3">Scheduler 侧（3）</a> </li><li class="toc-sub"> <a href="#worker-侧4">Worker 侧（4）</a> </li><li> <a href="#元数据三类">元数据三类</a> </li><li> <a href="#一次请求的调用顺序">一次请求的调用顺序</a> </li><li> <a href="#常用可选方法按需要实现">常用可选方法（按需要实现）</a> </li><li class="toc-sub"> <a href="#worker">Worker</a> </li><li class="toc-sub"> <a href="#scheduler">Scheduler</a> </li><li> <a href="#配置kvtransferconfig">配置：KVTransferConfig</a> </li><li> <a href="#内置-connector-对照学习时选谁看">内置 connector 对照（学习时选谁看）</a> </li><li> <a href="#和传输库的边界">和传输库的边界</a> </li> </ol> </nav> <div class="prose"> <p>源码：<code>vllm/distributed/kv_transfer/kv_connector/v1/base.py</code>。</p>
+<p>引擎会为<strong>同一个类</strong>构造两次：一次 <code>role=SCHEDULER</code>（调度进程），一次 <code>role=WORKER</code>（每个 Worker 进程）。常见写法是外壳类按 role 把调用转给内部的 <code>*Scheduler</code> / <code>*Worker</code>，Mooncake、DecodeBench、NIXL 都是这个结构。</p>
+<pre class="astro-code astro-code-themes github-light github-dark-dimmed" style="background-color:#fff;--shiki-dark-bg:#22272e;color:#24292e;--shiki-dark:#adbac7; overflow-x: auto;" tabindex="0" data-language="text"><code><span class="line"><span>KVConnectorFactory.create_connector(config, role, kv_cache_config)</span></span>
+<span class="line"><span>        │</span></span>
+<span class="line"><span>        ├─ Scheduler 进程：只跑 scheduler-side 方法，产出 KVConnectorMetadata</span></span>
+<span class="line"><span>        └─ Worker 进程：只跑 worker-side 方法，搬 tensor</span></span></code></pre>
+<hr>
+<h2 id="必须实现的-7-个方法">必须实现的 7 个方法</h2>
+<p><code>@abstractmethod</code>，漏一个不能实例化。</p>
+<h3 id="scheduler-侧3">Scheduler 侧（3）</h3>
+<table>
+<thead>
+<tr>
+<th>方法</th>
+<th>引擎在问什么</th>
+<th>最小合法返回</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td><code>get_num_new_matched_tokens(request, num_computed_tokens) -> (int | None, bool)</code></td>
+<td>在本地已经算过 / 命中的 token 之外，外部 KV 还能再补多少</td>
+<td><code>(0, False)</code></td>
+</tr>
+<tr>
+<td><code>update_state_after_alloc(request, blocks, num_external_tokens)</code></td>
+<td>CacheManager 已经把 GPU block 分好了，把要 load 的请求记下来</td>
+<td><code>pass</code></td>
+</tr>
+<tr>
+<td><code>build_connector_meta(scheduler_output) -> KVConnectorMetadata</code></td>
+<td>本 step 打包给 Worker 的计划；<strong>调用后应清空 scheduler 暂存</strong></td>
+<td>空的 metadata 子类实例</td>
+</tr>
+</tbody>
+</table>
+<p><code>get_num_new_matched_tokens</code> 的契约最容易写错：</p>
+<ul>
+<li>第一个返回值是 <strong>「比 <code>num_computed_tokens</code> 多出来」的 token 数</strong>，不是外部缓存的总长。</li>
+<li>只统计<strong>当前确实能 load 的最长 prompt 前缀</strong>。连不上、被淘汰的 token 不能算命中。</li>
+<li><code>None</code> = 这次还不知道，调度器稍后会再问（defer）。</li>
+<li>第二个 <code>bool</code>：<code>True</code> = 异步 load（跨 step）；返回 0 个 token 时必须是 <code>False</code>。</li>
+<li>该方法可能对同一请求调用多次，<strong>应无副作用</strong>。真正记下 block 的地方是 <code>update_state_after_alloc</code>。</li>
+<li>若上次返回了异步 load，<code>update_state_after_alloc</code> 可能被调两次：先为异步 load 分配 block，完成后再为后续计算分配。</li>
+</ul>
+<p><code>update_state_after_alloc</code> 看不看 <code>num_external_tokens</code>，不要看 <code>blocks</code> 是否为空。<code>MultiConnector</code> 里落选的子 connector 仍会收到真实 block，但 <code>num_external_tokens == 0</code>，这时<strong>不要 load</strong>。</p>
+<p><code>build_connector_meta</code> 不要改 <code>scheduler_output</code>（文档里唯一例外：同步 READ 且本 step 会整块覆盖的 attention block，可从 <code>new_block_ids_to_zero</code> 拿掉）。</p>
+<h3 id="worker-侧4">Worker 侧（4）</h3>
+<table>
+<thead>
+<tr>
+<th>方法</th>
+<th>引擎在问什么</th>
+<th>最小合法行为</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td><code>start_load_kv(forward_context, **kwargs)</code></td>
+<td>forward 前开始把外部 KV 写入 paged buffer。当前 forward 要用的必须先提交；其它异步 load 可以随后再发</td>
+<td><code>pass</code></td>
+</tr>
+<tr>
+<td><code>wait_for_layer_load(layer_name)</code></td>
+<td>进入该层 attention 前，这一层的 load 必须完成</td>
+<td><code>pass</code></td>
+</tr>
+<tr>
+<td><code>save_kv_layer(layer_name, kv_layer, attn_metadata, **kwargs)</code></td>
+<td>该层算完，可以把这一层 KV 往外写（可异步）</td>
+<td><code>pass</code></td>
+</tr>
+<tr>
+<td><code>wait_for_save()</code></td>
+<td>本 step 所有 forward 之后提交写出并做必要同步；空 step 也会调。没活就直接返回</td>
+<td><code>pass</code></td>
+</tr>
+</tbody>
+</table>
+<p>分层接口（<code>wait_for_layer_load</code> / <code>save_kv_layer</code>）是给 <strong>layerwise 流水</strong> 用的。Mooncake P2P 整请求搬运时这两个是空的：它在 <code>start_load_kv</code> 里一次 WRITE 完。若你真的在 attention 层里做异步拷贝，通常还要让 <code>requires_piecewise_for_cudagraph</code> 返回 <code>True</code>，否则 CUDA Graph 回放会跳过 Python 同步。</p>
+<hr>
+<h2 id="元数据三类">元数据三类</h2>
+<table>
+<thead>
+<tr>
+<th>类型</th>
+<th>方向</th>
+<th>作用</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td><code>KVConnectorMetadata</code></td>
+<td>Scheduler → Worker</td>
+<td>本 step 的 load/save 计划。<code>build_connector_meta</code> 生产，model runner 在 forward 前 <code>bind_connector_metadata</code>，forward 后 <code>clear_connector_metadata</code></td>
+</tr>
+<tr>
+<td><code>KVConnectorWorkerMetadata</code></td>
+<td>Worker → Scheduler</td>
+<td>Worker 回传；多 Worker 时用 <code>aggregate()</code> 合成一份再交给 scheduler</td>
+</tr>
+<tr>
+<td><code>KVConnectorHandshakeMetadata</code></td>
+<td>P/D Worker 带外握手</td>
+<td>进程起来时交换地址 / rkey / 端口，不走每 step 的 meta</td>
+</tr>
+</tbody>
+</table>
+<p>自己实现时至少要有一个空的 <code>KVConnectorMetadata</code> 子类，否则 <code>build_connector_meta</code> 没东西可返回。Worker 里用 <code>_get_connector_metadata()</code> 取，不要自己藏一份。</p>
+<hr>
+<h2 id="一次请求的调用顺序">一次请求的调用顺序</h2>
+<pre class="astro-code astro-code-themes github-light github-dark-dimmed" style="background-color:#fff;--shiki-dark-bg:#22272e;color:#24292e;--shiki-dark:#adbac7; overflow-x: auto;" tabindex="0" data-language="text"><code><span class="line"><span>Scheduler.schedule()</span></span>
+<span class="line"><span>  │</span></span>
+<span class="line"><span>  ├─ (新请求) on_new_request                  # 可选</span></span>
+<span class="line"><span>  ├─ get_num_new_matched_tokens               # 可返回 None 推迟</span></span>
+<span class="line"><span>  ├─ KVCacheManager 分配 GPU blocks</span></span>
+<span class="line"><span>  ├─ update_state_after_alloc</span></span>
+<span class="line"><span>  └─ build_connector_meta  ──►  随 SchedulerOutput 到 Worker</span></span>
+<span class="line"><span></span></span>
+<span class="line"><span>Worker.forward</span></span>
+<span class="line"><span>  │</span></span>
+<span class="line"><span>  ├─ bind_connector_metadata</span></span>
+<span class="line"><span>  ├─ register_kv_caches                       # 进程生命周期内，不是每 step</span></span>
+<span class="line"><span>  ├─ handle_preemptions                       # 若有抢占 / 驱逐</span></span>
+<span class="line"><span>  ├─ start_load_kv</span></span>
+<span class="line"><span>  ├─ 对每一层: wait_for_layer_load → attention → save_kv_layer</span></span>
+<span class="line"><span>  ├─ wait_for_save</span></span>
+<span class="line"><span>  ├─ get_transfer_results / get_finished</span></span>
+<span class="line"><span>  └─ clear_connector_metadata</span></span>
+<span class="line"><span></span></span>
+<span class="line"><span>Scheduler 收到 KVConnectorOutput</span></span>
+<span class="line"><span>  ├─ update_connector_output                  # 可选</span></span>
+<span class="line"><span>  └─ 请求结束: request_finished</span></span>
+<span class="line"><span>         返回 (delay_free_blocks, kv_transfer_params)</span></span></code></pre>
+<p>PD 分离时，Prefill 的 <code>request_finished</code> 常返回 <code>delay_free_blocks=True</code>，并带上 <code>remote_host</code> / <code>remote_port</code> / <code>remote_block_ids</code> 这类 <code>kv_transfer_params</code>。Proxy 把这份 dict 贴到 Decode 请求上；Decode 的 <code>get_num_new_matched_tokens</code> 看到 <code>do_remote_prefill=True</code> 才去拉。</p>
+<hr>
+<h2 id="常用可选方法按需要实现">常用可选方法（按需要实现）</h2>
+<p>不是 abstract，默认空。真做传输时这几条几乎总会碰到。</p>
+<h3 id="worker">Worker</h3>
+<table>
+<thead>
+<tr>
+<th>方法</th>
+<th>什么时候要实现</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td><code>register_kv_caches(kv_caches)</code></td>
+<td>RDMA / NIXL / Mooncake：把每层 KV tensor 基址注册给传输引擎</td>
+</tr>
+<tr>
+<td><code>get_finished(finished_req_ids) -> (sending_ids, recving_ids)</code></td>
+<td>异步 save/load。返回的 sending id 必须属于某次传入的 <code>finished_req_ids</code></td>
+</tr>
+<tr>
+<td><code>get_transfer_results(...)</code></td>
+<td>新接口：一次给出 send 完成、recv 完成、recv 失败。默认转调 <code>get_finished</code></td>
+</tr>
+<tr>
+<td><code>get_block_ids_with_load_errors()</code></td>
+<td>load 失败的 block。异步路径最迟要在该请求出现在 <code>finished_recving</code> 的那一轮报出来</td>
+</tr>
+<tr>
+<td><code>handle_preemptions(meta)</code></td>
+<td>异步 save 时，block 被抢占覆盖前把没写完的处理掉</td>
+</tr>
+<tr>
+<td><code>shutdown()</code></td>
+<td>Worker 退出前排空异步操作</td>
+</tr>
+<tr>
+<td><code>get_handshake_metadata()</code> / <code>set_xfer_handshake_metadata(...)</code></td>
+<td>P/D 带外握手</td>
+</tr>
+<tr>
+<td><code>build_connector_worker_meta()</code></td>
+<td>需要 Worker→Scheduler 回传时</td>
+</tr>
+<tr>
+<td><code>kv_cache_access()</code>（classmethod）</td>
+<td>默认 <code>IN_PROCESS</code>。要用 RDMA 注册内存则返回 <code>REGISTERS</code>，引擎会按「每段单一物理分配」来分配 KV</td>
+</tr>
+</tbody>
+</table>
+<h3 id="scheduler">Scheduler</h3>
+<table>
+<thead>
+<tr>
+<th>方法</th>
+<th>什么时候要实现</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td><code>request_finished(request, block_ids) -> (bool, dict | None)</code></td>
+<td>PD producer：<code>True</code> 表示你暂时接管这些 block，直到 <code>get_finished</code> 报发送完成。dict 是给下游 Decode / Proxy 的 <code>kv_transfer_params</code></td>
+</tr>
+<tr>
+<td><code>update_connector_output(output)</code></td>
+<td>根据 Worker 的完成 / 失败集合更新本地状态</td>
+</tr>
+<tr>
+<td><code>take_events()</code></td>
+<td>对外发 KV cache 事件（命中、淘汰）</td>
+</tr>
+<tr>
+<td><code>may_load_async(request)</code></td>
+<td>默认看 <code>do_remote_prefill</code>。和 <code>--max-num-inflight-kv-loads</code> 一起决定能不能在 running batch 已满时先发起 load</td>
+</tr>
+<tr>
+<td><code>has_pending_push_work()</code></td>
+<td>Prefill 还在等把 KV WRITE 到 Decode 时返回 True，让主循环继续转</td>
+</tr>
+<tr>
+<td><code>get_loaded_kv_cache_group_ids(request)</code></td>
+<td>默认 prefix-cacheable groups。PD 直传通常覆盖全部 transfer groups</td>
+</tr>
+<tr>
+<td><code>get_required_kvcache_layout(vllm_config)</code></td>
+<td>需要固定 <code>HND</code> / <code>NHD</code> 时</td>
+</tr>
+</tbody>
+</table>
+<p>异步 save 的 block <strong>在 <code>get_finished</code> 报完成之前不能被引擎回收</strong>。这就是 <code>request_finished</code> 返回 <code>True</code>（delay free）的原因。</p>
+<hr>
+<h2 id="配置kvtransferconfig">配置：<code>KVTransferConfig</code></h2>
+<p>命令行 <code>--kv-transfer-config</code> 是一段 JSON，对应 <code>vllm/config/kv_transfer.py</code>。</p>
+<table>
+<thead>
+<tr>
+<th>字段</th>
+<th>作用</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td><code>kv_connector</code></td>
+<td>类名。内置走 registry；配了 <code>kv_connector_module_path</code> 则按这个名字从模块里 <code>getattr</code></td>
+</tr>
+<tr>
+<td><code>kv_connector_module_path</code></td>
+<td>动态 import 外部模块，优先于内置表</td>
+</tr>
+<tr>
+<td><code>kv_role</code></td>
+<td><code>kv_producer</code> / <code>kv_consumer</code> / <code>kv_both</code>。设了 connector 就必须设 role</td>
+</tr>
+<tr>
+<td><code>kv_connector_extra_config</code></td>
+<td>插件私有 dict，用 <code>self._kv_transfer_config.get_from_extra_config(key, default)</code> 读</td>
+</tr>
+<tr>
+<td><code>engine_id</code></td>
+<td>实例身份，默认 uuid</td>
+</tr>
+<tr>
+<td><code>kv_port</code></td>
+<td>部分 connector 的监听端口，默认 14579</td>
+</tr>
+<tr>
+<td><code>kv_load_failure_policy</code></td>
+<td><code>fail</code>（默认）或 <code>recompute</code></td>
+</tr>
+</tbody>
+</table>
+<p><code>kv_role</code> 怎么选：</p>
+<table>
+<thead>
+<tr>
+<th>role</th>
+<th>典型场景</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td><code>kv_producer</code></td>
+<td>Prefill：算完往外推</td>
+</tr>
+<tr>
+<td><code>kv_consumer</code></td>
+<td>Decode：启动前从外拉</td>
+</tr>
+<tr>
+<td><code>kv_both</code></td>
+<td>单实例 offload / prefix 共享 / 学习用的 ExampleConnector、DecodeBench</td>
+</tr>
+</tbody>
+</table>
+<p>工厂还强制一件事：<strong>默认开着 Hybrid KV Cache Manager (HMA)</strong>。connector 若没混入 <code>SupportsHMA</code>（并实现 <code>request_finished_all_groups</code>），启动会直接报错。学习阶段最省事的办法是命令行加 <code>--disable-hybrid-kv-cache-manager</code>。</p>
+<p>构造函数签名必须是：</p>
+<pre class="astro-code astro-code-themes github-light github-dark-dimmed" style="background-color:#fff;--shiki-dark-bg:#22272e;color:#24292e;--shiki-dark:#adbac7; overflow-x: auto;" tabindex="0" data-language="python"><code><span class="line"><span style="color:#D73A49;--shiki-dark:#F47067">def</span><span style="color:#005CC5;--shiki-dark:#6CB6FF"> __init__</span><span style="color:#24292E;--shiki-dark:#ADBAC7">(self, vllm_config, role, kv_cache_config):</span></span>
+<span class="line"><span style="color:#005CC5;--shiki-dark:#6CB6FF">    super</span><span style="color:#24292E;--shiki-dark:#ADBAC7">().</span><span style="color:#005CC5;--shiki-dark:#6CB6FF">__init__</span><span style="color:#24292E;--shiki-dark:#ADBAC7">(vllm_config, role, kv_cache_config)</span></span></code></pre>
+<p>缺 <code>kv_cache_config</code> 的旧两参数签名会被工厂拒绝。</p>
+<hr>
+<h2 id="内置-connector-对照学习时选谁看">内置 connector 对照（学习时选谁看）</h2>
+<p><code>factory.py</code> 末尾的 registry。只挑几条建立地图，不必全读。</p>
+<table>
+<thead>
+<tr>
+<th>名字</th>
+<th>适合用来学什么</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td><code>ExampleConnector</code></td>
+<td>save + load 的最小真实路径（磁盘）</td>
+</tr>
+<tr>
+<td><code>DecodeBenchConnector</code></td>
+<td>只有 load 计划、Worker 填假 KV；看 meta 怎么从 Scheduler 走到 Worker</td>
+</tr>
+<tr>
+<td><code>MooncakeConnector</code></td>
+<td>PD P2P：ZMQ 握手 + TE WRITE</td>
+</tr>
+<tr>
+<td><code>NixlConnector</code> / Pull / Push</td>
+<td>另一套 PD；能对照 pull vs push</td>
+</tr>
+<tr>
+<td><code>MooncakeStoreConnector</code> / <code>LMCacheConnectorV1</code></td>
+<td>按 hash 的共享池</td>
+</tr>
+<tr>
+<td><code>SimpleCPUOffloadConnector</code></td>
+<td>本机 GPU↔CPU，还示范了 HMA</td>
+</tr>
+<tr>
+<td><code>MultiConnector</code></td>
+<td>一个实例同时挂直传 + 共享池</td>
+</tr>
+</tbody>
+</table>
+<p>自己的类<strong>不必</strong>改 registry。外部模块用 <code>kv_connector_module_path</code> 即可。</p>
+<hr>
+<h2 id="和传输库的边界">和传输库的边界</h2>
+<p>Connector 接口保证的是：</p>
+<ol>
+<li>Scheduler 选出要 load/save 的 token / block；</li>
+<li>这些信息能完整到达 Worker；</li>
+<li>Worker 在 forward 前后把 paged KV 写成对端期望的布局；</li>
+<li>异步完成通过 <code>get_finished</code> 回到 Scheduler，决定何时释放 block。</li>
+</ol>
+<p>它<strong>不保证</strong>：用 RDMA 还是 TCP、谁 READ 谁 WRITE、要不要 etcd、layerwise 还是整请求。那些是 Worker 内部的选择。所以最小实现可以是 <code>pass</code>，也可以是 <code>tensor.copy_</code>，不必先有 Transfer Engine。</p> </div> </article>  </main> <footer class="site-footer">© 2026 caocheng</footer> </div> <script>
+      (function () {
+        var button = document.getElementById('theme-toggle');
+        if (!button) return;
+        var colors = { light: '#f4f0e8', dark: '#141210' };
+        var sync = function (theme) {
+          document.documentElement.dataset.theme = theme;
+          localStorage.setItem('theme', theme);
+          button.setAttribute('aria-pressed', theme === 'dark' ? 'true' : 'false');
+          var meta = document.querySelector('meta[name="theme-color"]');
+          if (meta) meta.setAttribute('content', colors[theme]);
+        };
+        button.addEventListener('click', function () {
+          var next = document.documentElement.dataset.theme === 'dark' ? 'light' : 'dark';
+          sync(next);
+        });
+      })();
+    </script> </body> </html> <script type="module" src="/_astro/_slug_.astro_astro_type_script_index_0_lang.Dj5ilyM3.js"></script>

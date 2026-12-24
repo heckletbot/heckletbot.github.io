@@ -1,0 +1,209 @@
+<!DOCTYPE html><html lang="zh-CN"> <head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>11 · 采样参数怎么组织、怎么采 · Pinocchio</title><meta name="description" content="> 轴三 · 采样器与模块化抽象"><meta name="author" content="caocheng"><meta name="theme-color" content="#f4f0e8"><link rel="canonical" href="https://heckletbot.github.io/posts/vllm-mrv2-learning-plan-prompts-11-sampler/"><link rel="icon" href="/favicon.svg" type="image/svg+xml"><meta property="og:type" content="article"><meta property="og:title" content="11 · 采样参数怎么组织、怎么采 · Pinocchio"><meta property="og:description" content="> 轴三 · 采样器与模块化抽象"><meta property="og:url" content="https://heckletbot.github.io/posts/vllm-mrv2-learning-plan-prompts-11-sampler/"><meta property="og:site_name" content="Pinocchio"><meta property="og:locale" content="zh_CN"><script>
+      (function () {
+        var stored = localStorage.getItem('theme');
+        var theme = stored === 'light' || stored === 'dark'
+          ? stored
+          : (window.matchMedia('(prefers-color-scheme: dark)').matches ? 'dark' : 'light');
+        document.documentElement.dataset.theme = theme;
+        var meta = document.querySelector('meta[name="theme-color"]');
+        if (meta) meta.setAttribute('content', theme === 'dark' ? '#141210' : '#f4f0e8');
+      })();
+    </script><link rel="stylesheet" href="/_astro/about.D8P7ObAV.css"></head> <body> <a class="skip" href="#content">跳到正文</a> <div class="shell"> <header class="site-header"> <a class="brand" href="/"> <span class="brand-mark">P</span> <span class="brand-name">Pinocchio</span> </a> <nav class="nav" aria-label="站内"> <a href="/">文章</a><a href="/archive/">归档</a> <button id="theme-toggle" class="theme-toggle" type="button" aria-label="切换浅色或深色外观" aria-pressed="false"> <svg class="icon-moon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" aria-hidden="true"> <path d="M21 14.5A8.5 8.5 0 1 1 9.5 3 7 7 0 0 0 21 14.5z" stroke-linejoin="round"></path> </svg> <svg class="icon-sun" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" aria-hidden="true"> <circle cx="12" cy="12" r="4"></circle> <path d="M12 3v1.5M12 19.5V21M4.9 4.9l1.1 1.1M18 18l1.1 1.1M3 12h1.5M19.5 12H21M4.9 19.1 6 18M18 6l1.1-1.1" stroke-linecap="round"></path> </svg> </button> </nav> </header> <main id="content">  <article> <header class="post-header"> <p class="post-kicker"> <time datetime="2026-10-18">2026年10月18日</time>  ·   <a href="/tags/vLLM/">vLLM</a>  </p> <h1 class="post-title">11 · 采样参数怎么组织、怎么采</h1> </header> <nav class="toc" aria-label="目录"> <p>目录</p> <ol> <li> <a href="#两边的锚点">两边的锚点</a> </li><li> <a href="#差异的因果">差异的因果</a> </li><li class="toc-sub"> <a href="#samplingmetadata-的问题">SamplingMetadata 的问题</a> </li><li class="toc-sub"> <a href="#v2-的两点替换">V2 的两点替换</a> </li><li class="toc-sub"> <a href="#logprobs-的顺序反转">logprobs 的顺序反转</a> </li><li> <a href="#prompt">Prompt</a> </li> </ol> </nav> <div class="prose"> <blockquote>
+<p>轴三 · 采样器与模块化抽象</p>
+</blockquote>
+<p><strong>对照的那件事</strong>：每请求的采样参数怎么存、怎么对齐到 logits、随机数从哪来、logprobs 怎么算。</p>
+<p>对应设计文档第 6 条。这是三条轴里唯一一条「两边代码几乎没有共同祖先」的——V2 的采样器是重写的，不是重构的。</p>
+<hr>
+<h2 id="两边的锚点">两边的锚点</h2>
+<table>
+<thead>
+<tr>
+<th></th>
+<th>V1</th>
+<th>V2</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>目录</td>
+<td><code>vllm/v1/sample/</code>（<code>sampler.py</code>、<code>metadata.py</code>、<code>ops/</code>、<code>logits_processor/</code>、<code>rejection_sampler.py</code>）</td>
+<td><code>vllm/v1/worker/gpu/sample/</code> 整个子包</td>
+</tr>
+<tr>
+<td>参数载体</td>
+<td><code>SamplingMetadata</code>（dataclass，<strong>每步从批状态重建</strong>，见 <code>_make_sampling_metadata()</code>）</td>
+<td><code>SamplingStates</code> 等一组每请求一行的持久状态</td>
+</tr>
+<tr>
+<td>对齐方式</td>
+<td>张量按 batch 行对齐；投机解码下<strong>展开</strong>成 per-logit 形状</td>
+<td><code>idx_mapping</code> / <code>expanded_idx_mapping</code> 在 kernel 内<strong>间接寻址</strong></td>
+</tr>
+<tr>
+<td>快路径标志</td>
+<td><code>all_greedy</code> / <code>all_random</code> / <code>no_top_p</code> / <code>no_top_k</code> / <code>no_penalties</code> 等布尔属性</td>
+<td><code>any_greedy(idx_mapping_np)</code> / <code>needs_logits_processing</code> 等按本批计算</td>
+</tr>
+<tr>
+<td>随机数</td>
+<td><code>generators: dict[int, torch.Generator]</code>，<strong>有状态</strong>、每请求一个</td>
+<td><code>murmur3_*</code> 系列，<strong>无状态</strong>，从 <code>(seed, pos, offset, domain)</code> 现算</td>
+</tr>
+<tr>
+<td>随机采样</td>
+<td><code>sample_with_exponential_noise()</code> / <code>random_sample()</code>（<code>ops/topk_topp_sampler.py</code>）</td>
+<td><code>gumbel_sample()</code> / <code>gumbel_noised_argmax()</code>（<code>sample/gumbel.py</code>）</td>
+</tr>
+<tr>
+<td>logprobs</td>
+<td><code>compute_logprobs()</code> 全词表 log_softmax，再 <code>gather_logprobs()</code></td>
+<td><code>compute_topk_scores()</code> 先选 top-k，再只算选中的</td>
+</tr>
+<tr>
+<td>投机对接</td>
+<td><code>_combine_outputs_with_spec_tokens()</code></td>
+<td><code>expanded_idx_mapping</code> + <code>expanded_local_pos</code></td>
+</tr>
+<tr>
+<td>实现语言</td>
+<td>PyTorch 算子为主（部分 Triton：<code>ops/topk_topp_triton.py</code>）</td>
+<td>Triton 为主</td>
+</tr>
+</tbody>
+</table>
+<hr>
+<h2 id="差异的因果">差异的因果</h2>
+<h3 id="samplingmetadata-的问题"><code>SamplingMetadata</code> 的问题</h3>
+<p>它是每步（或每次批变动后）重建的 dataclass，字段里混着三类东西：GPU 张量（<code>temperature</code>、<code>top_p</code>）、Python 结构（<code>output_token_ids: list[list[int]]</code>、<code>bad_words_token_ids: dict</code>）、以及全局布尔快路径标志（<code>all_greedy</code>、<code>no_penalties</code>）。</p>
+<p>三个连带后果：</p>
+<ol>
+<li><strong>重建成本</strong>。<code>_make_sampling_metadata()</code> 在 <code>refresh_metadata()</code> 里被调用，批一变就要重来。</li>
+<li><strong>形状绑死</strong>。张量按 batch 行排列，所以投机解码时每请求有多条 logits，就必须把采样状态<strong>展开</strong>到 logits 的形状。新增一个采样参数就要考虑一遍展开逻辑。</li>
+<li><strong>快路径是全局的</strong>。<code>all_greedy</code> 是「整批都 greedy」才为真，粒度很粗。</li>
+</ol>
+<h3 id="v2-的两点替换">V2 的两点替换</h3>
+<p><strong>每请求一行 + 间接寻址</strong>。采样参数和第 04 章的 <code>RequestState</code> 同构：<code>add_request(req_idx, params)</code> 写一行，<code>apply_staged_writes()</code> 兑现。采样时 kernel 收到 <code>expanded_idx_mapping</code>，每条 logits 自己查表找到所属请求的参数行。投机解码的展开问题就此消失——这正是设计文档第 6 节最后一段讲的。</p>
+<p><strong>无状态 RNG</strong>。V1 每请求持有一个 <code>torch.Generator</code>（有状态，要维护、要在请求移动时跟着走、对 CUDA graph 不友好）。V2 改成 in-kernel 的 murmur3 哈希，从 <code>(seed, pos, offset, domain)</code> 直接算，<code>spec_step_seed(seed, step)</code> 给投机的每一步派生 seed。无状态带来可复现、无需维护、图友好三个好处。</p>
+<h3 id="logprobs-的顺序反转">logprobs 的顺序反转</h3>
+<p>V1：全词表 <code>log_softmax</code> → <code>gather</code>。峰值显存约 <code>O(B × V)</code>（V 是词表，可能十几万）。
+V2：先从 logits 选 top-k → 只对选中的算 logprob。峰值降到 <code>O(B × k)</code>。</p>
+<p><code>prompt_logprob.py</code> 还支持在<strong>单个 prompt 内部</strong>分块，避免长 prompt 的尖峰。</p>
+<hr>
+<h2 id="prompt">Prompt</h2>
+<pre class="astro-code astro-code-themes github-light github-dark-dimmed" style="background-color:#fff;--shiki-dark-bg:#22272e;color:#24292e;--shiki-dark:#adbac7; overflow-x: auto;" tabindex="0" data-language="text"><code><span class="line"><span>你是 vLLM 源码对比助手。仓库在 &#x3C;VLLM_REPO>。</span></span>
+<span class="line"><span></span></span>
+<span class="line"><span>本轮任务：对比 V1 和 V2 的采样器实现。</span></span>
+<span class="line"><span>V1 = vllm/v1/sample/（sampler.py、metadata.py、ops/、logits_processor/）</span></span>
+<span class="line"><span>     + vllm/v1/worker/gpu_input_batch.py 的 _make_sampling_metadata / refresh_metadata</span></span>
+<span class="line"><span>V2 = vllm/v1/worker/gpu/sample/ 整个子包</span></span>
+<span class="line"><span></span></span>
+<span class="line"><span>=== 第一部分：参数怎么存 ===</span></span>
+<span class="line"><span>1. 讲 V1 的 SamplingMetadata（vllm/v1/sample/metadata.py）：</span></span>
+<span class="line"><span>   把所有字段按"GPU 张量 / Python 结构 / 全局布尔标志"三类分组列出。</span></span>
+<span class="line"><span>   对每个 Python 结构字段（output_token_ids、bad_words_token_ids、generators、</span></span>
+<span class="line"><span>   logprob_token_ids、logitsprocs 等）回答：它为什么没法做成张量？</span></span>
+<span class="line"><span>2. 讲 _make_sampling_metadata() 和 refresh_metadata()：</span></span>
+<span class="line"><span>   什么时候触发重建？一次重建要做多少工作？</span></span>
+<span class="line"><span>   把它和第 04 章的 condense() 联系起来——两者是不是同一个根因的两个症状？</span></span>
+<span class="line"><span>3. 讲 V2 的对应物：SamplingStates（gpu/sample/states.py）和</span></span>
+<span class="line"><span>   Sampler.__init__ 里装配的那一堆子状态（PenaltiesState / LogitBiasState /</span></span>
+<span class="line"><span>   BadWordsState / LogprobTokenIdsState / ThinkingBudgetState / TraceReplayState）。</span></span>
+<span class="line"><span>   说明 add_request / apply_staged_writes 的两段式，以及它和 RequestState 的同构之处。</span></span>
+<span class="line"><span>4. 一张表对照：每一个采样参数（temperature / top_p / top_k / min_p /</span></span>
+<span class="line"><span>   各种 penalty / bad_words / allowed_token_ids / logprobs 相关 / thinking budget）</span></span>
+<span class="line"><span>   在 V1 存在哪、在 V2 存在哪、存储形态有什么不同。</span></span>
+<span class="line"><span>5. 对比快路径标志：V1 的 all_greedy / all_random / no_top_p / no_top_k /</span></span>
+<span class="line"><span>   no_penalties（整批粒度）↔ V2 的 any_greedy(idx_mapping_np) /</span></span>
+<span class="line"><span>   needs_logits_processing（按本批请求算）。</span></span>
+<span class="line"><span>   说明粒度差异带来的实际影响。</span></span>
+<span class="line"><span></span></span>
+<span class="line"><span>=== 第二部分：投机解码下的对齐（本章重点）===</span></span>
+<span class="line"><span>6. 讲 V1 在投机解码下怎么把采样状态对齐到 logits：</span></span>
+<span class="line"><span>   找到展开（expand / repeat_interleave 之类）的具体代码，</span></span>
+<span class="line"><span>   说明每新增一个采样参数，开发者要在哪里补展开逻辑。</span></span>
+<span class="line"><span>   _combine_outputs_with_spec_tokens() 在这条链上的位置是什么？</span></span>
+<span class="line"><span>7. 讲 V2 的 idx_mapping 间接寻址：</span></span>
+<span class="line"><span>   - expanded_idx_mapping 和 expanded_local_pos 分别是什么（定义域、值域）？</span></span>
+<span class="line"><span>   - 举一个具体例子：3 个请求、其中 2 个带 2 个草稿 token，</span></span>
+<span class="line"><span>     把 idx_mapping / expanded_idx_mapping / expanded_local_pos / cu_num_logits</span></span>
+<span class="line"><span>     的实际数值全写出来。</span></span>
+<span class="line"><span>   - 在 V2 的采样 kernel 里找出至少三处真正用它做间接寻址的地方，</span></span>
+<span class="line"><span>     说明 kernel 内部是怎么从一条 logits 查到参数行的。</span></span>
+<span class="line"><span>8. 对照 docs/design/model_runner_v2.md 第 6 节 "Better Compatibility with</span></span>
+<span class="line"><span>   Speculative Decoding"，回答：新增一个复杂采样参数时，</span></span>
+<span class="line"><span>   V1 要改几处、V2 要改几处？各举一个真实的参数作为例子走一遍。</span></span>
+<span class="line"><span></span></span>
+<span class="line"><span>=== 第三部分：随机数与采样算法 ===</span></span>
+<span class="line"><span>9. 对比随机数来源：</span></span>
+<span class="line"><span>   - V1 的 generators: dict[int, torch.Generator]：谁创建、存在哪、</span></span>
+<span class="line"><span>     请求在批里移动时它怎么办、CUDA graph 捕获时它有什么问题？</span></span>
+<span class="line"><span>   - V2 的 murmur3_hash32 / murmur3_uniform32 / murmur3_uniform64：</span></span>
+<span class="line"><span>     输入是哪几个量？为什么说它无状态？</span></span>
+<span class="line"><span>   - 逐条验证无状态的三个好处（可复现 / 无需维护 / 图友好），每条给代码证据。</span></span>
+<span class="line"><span>   - spec_step_seed(seed, step) 为什么必须存在？所有草稿步共用一个 seed 会怎样？</span></span>
+<span class="line"><span>10. 对比采样算法：</span></span>
+<span class="line"><span>    V1 的 random_sample / sample_with_exponential_noise / empty_exponential_noise_like</span></span>
+<span class="line"><span>    ↔ V2 的 gumbel_sample / gumbel_noised_argmax / gumbel_block_argmax。</span></span>
+<span class="line"><span>    - 写出两者的数学等价关系（指数噪声 vs Gumbel 噪声，各自和 softmax 采样的关系）。</span></span>
+<span class="line"><span>    - 哪一边需要物化 softmax / probs？给代码行号。</span></span>
+<span class="line"><span>    - V2 的 _log1p_neg_stable 在解决什么数值问题？V1 对应的地方怎么处理的？</span></span>
+<span class="line"><span>11. 对比 top-k / top-p 的实现：V1 的 apply_top_k_top_p /</span></span>
+<span class="line"><span>    apply_top_k_top_p_pytorch / apply_top_k_only / topk_topp_triton</span></span>
+<span class="line"><span>    ↔ V2 的 SamplingStates.apply_top_k_top_p / get_top_k_top_p。</span></span>
+<span class="line"><span>12. 对比后端选择：V1 的 flashinfer_sampler_supported / xpu_sampler_supported /</span></span>
+<span class="line"><span>    _aiter_raw_fused_sample / mixed_sample_eligible</span></span>
+<span class="line"><span>    ↔ V2 的 use_flashinfer / use_xpu_sampler / use_fp64_gumbel。</span></span>
+<span class="line"><span>    两边的互斥条件各是什么？</span></span>
+<span class="line"><span></span></span>
+<span class="line"><span>=== 第四部分：logprobs ===</span></span>
+<span class="line"><span>13. 对比 logprobs 路径：</span></span>
+<span class="line"><span>    V1 的 compute_logprobs（全词表 log_softmax）+ gather_logprobs +</span></span>
+<span class="line"><span>    gather_specific_token_logprobs</span></span>
+<span class="line"><span>    ↔ V2 的 compute_topk_scores + _topk_log_softmax_kernel + _ranks_kernel +</span></span>
+<span class="line"><span>      compute_token_logprobs。</span></span>
+<span class="line"><span>    - 用词表大小 V、批大小 B、请求的 k 写出两边的峰值显存量级。</span></span>
+<span class="line"><span>    - 说明 V2 "先选后算" 的正确性：从 logits 选 top-k 和从 logprobs 选 top-k</span></span>
+<span class="line"><span>      为什么结果一致？</span></span>
+<span class="line"><span>14. 对比 prompt logprobs：V1 的 _get_prompt_logprobs_dict ↔ V2 的</span></span>
+<span class="line"><span>    sample/prompt_logprob.py。V2 的"单个 prompt 内部分块"解决什么问题？</span></span>
+<span class="line"><span>15. 对比 logits processor 的接入：</span></span>
+<span class="line"><span>    V1 的 vllm/v1/sample/logits_processor/ + apply_logits_processors</span></span>
+<span class="line"><span>    ↔ V2 的 gpu/sample/logits_processor/ + Sampler.logits_processors 列表。</span></span>
+<span class="line"><span>    V2 注释说"bias adds, penalties scale, so the two do not commute"，</span></span>
+<span class="line"><span>    V1 有没有对应的顺序保证？在哪里？</span></span>
+<span class="line"><span></span></span>
+<span class="line"><span>=== 第五部分：收敛 ===</span></span>
+<span class="line"><span>16. 一张表总结采样器这条线上 V1 → V2 的全部变化，每行写：</span></span>
+<span class="line"><span>    变化点 | V1 做法 | V2 做法 | 收益 | 代价。</span></span>
+<span class="line"><span>17. 回答：V2 的采样器是"重构"还是"重写"？给出判断依据</span></span>
+<span class="line"><span>    （有多少代码/结构是可以一一对应的）。</span></span>
+<span class="line"><span>18. 回答：V2 采样器的改动里，有哪些**不依赖**第 04 章的解耦、</span></span>
+<span class="line"><span>    理论上可以单独移植回 V1？哪些不行？</span></span>
+<span class="line"><span></span></span>
+<span class="line"><span>约束：</span></span>
+<span class="line"><span>- 这是一次 V1 与 V2 的对比，不是 V1 代码导读。任何只讲 V1 内部细节而不落到</span></span>
+<span class="line"><span>  "V2 把它改成了什么、为什么" 的段落，请直接砍掉。</span></span>
+<span class="line"><span>- 只依据我给的仓库里的真实代码回答，不要凭记忆补全 vLLM 历史版本的行为。</span></span>
+<span class="line"><span>- 每个结论都要同时给出 V1 和 V2 的 文件路径:行号；只找到一边就明说另一边没找到。</span></span>
+<span class="line"><span>- 讲 Triton kernel 时必须说清楚 program_id 的维度含义。</span></span>
+<span class="line"><span>- 涉及数值精度的地方（fp32/fp64、log1p 稳定性、softmax 物化）要明确指出。</span></span>
+<span class="line"><span>- V1 和 V2 都有名为 Sampler / RejectionSampler 的类，每次提到都要写清楚是哪个路径下的。</span></span>
+<span class="line"><span>- 先给 10 行以内的结论，再展开细节。</span></span>
+<span class="line"><span>- 不要贴超过 40 行的大段源码，只贴关键几行并解释。</span></span></code></pre> </div> </article>  </main> <footer class="site-footer">© 2026 caocheng</footer> </div> <script>
+      (function () {
+        var button = document.getElementById('theme-toggle');
+        if (!button) return;
+        var colors = { light: '#f4f0e8', dark: '#141210' };
+        var sync = function (theme) {
+          document.documentElement.dataset.theme = theme;
+          localStorage.setItem('theme', theme);
+          button.setAttribute('aria-pressed', theme === 'dark' ? 'true' : 'false');
+          var meta = document.querySelector('meta[name="theme-color"]');
+          if (meta) meta.setAttribute('content', colors[theme]);
+        };
+        button.addEventListener('click', function () {
+          var next = document.documentElement.dataset.theme === 'dark' ? 'light' : 'dark';
+          sync(next);
+        });
+      })();
+    </script> </body> </html> <script type="module" src="/_astro/_slug_.astro_astro_type_script_index_0_lang.Dj5ilyM3.js"></script>

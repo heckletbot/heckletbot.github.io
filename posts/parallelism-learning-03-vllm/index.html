@@ -1,0 +1,475 @@
+<!DOCTYPE html><html lang="zh-CN"> <head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>vLLM 里怎么体现切分 · Pinocchio</title><meta name="description" content="配置进 ParallelConfig，进程按 world size 拉起来，Worker 建通信组，模型层里真正发集合通信。按这个顺序看，不会在类名里转晕。"><meta name="author" content="caocheng"><meta name="theme-color" content="#f4f0e8"><link rel="canonical" href="https://heckletbot.github.io/posts/parallelism-learning-03-vllm/"><link rel="icon" href="/favicon.svg" type="image/svg+xml"><meta property="og:type" content="article"><meta property="og:title" content="vLLM 里怎么体现切分 · Pinocchio"><meta property="og:description" content="配置进 ParallelConfig，进程按 world size 拉起来，Worker 建通信组，模型层里真正发集合通信。按这个顺序看，不会在类名里转晕。"><meta property="og:url" content="https://heckletbot.github.io/posts/parallelism-learning-03-vllm/"><meta property="og:site_name" content="Pinocchio"><meta property="og:locale" content="zh_CN"><script>
+      (function () {
+        var stored = localStorage.getItem('theme');
+        var theme = stored === 'light' || stored === 'dark'
+          ? stored
+          : (window.matchMedia('(prefers-color-scheme: dark)').matches ? 'dark' : 'light');
+        document.documentElement.dataset.theme = theme;
+        var meta = document.querySelector('meta[name="theme-color"]');
+        if (meta) meta.setAttribute('content', theme === 'dark' ? '#141210' : '#f4f0e8');
+      })();
+    </script><link rel="stylesheet" href="/_astro/about.D8P7ObAV.css"></head> <body> <a class="skip" href="#content">跳到正文</a> <div class="shell"> <header class="site-header"> <a class="brand" href="/"> <span class="brand-mark">P</span> <span class="brand-name">Pinocchio</span> </a> <nav class="nav" aria-label="站内"> <a href="/">文章</a><a href="/archive/">归档</a> <button id="theme-toggle" class="theme-toggle" type="button" aria-label="切换浅色或深色外观" aria-pressed="false"> <svg class="icon-moon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" aria-hidden="true"> <path d="M21 14.5A8.5 8.5 0 1 1 9.5 3 7 7 0 0 0 21 14.5z" stroke-linejoin="round"></path> </svg> <svg class="icon-sun" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" aria-hidden="true"> <circle cx="12" cy="12" r="4"></circle> <path d="M12 3v1.5M12 19.5V21M4.9 4.9l1.1 1.1M18 18l1.1 1.1M3 12h1.5M19.5 12H21M4.9 19.1 6 18M18 6l1.1-1.1" stroke-linecap="round"></path> </svg> </button> </nav> </header> <main id="content">  <article> <header class="post-header"> <p class="post-kicker"> <time datetime="2026-09-14">2026年09月14日</time>  ·   <a href="/tags/推理/">推理</a> 、 <a href="/tags/并行/">并行</a>  </p> <h1 class="post-title">vLLM 里怎么体现切分</h1> </header> <nav class="toc" aria-label="目录"> <p>目录</p> <ol> <li> <a href="#启动参数落到哪">启动参数落到哪</a> </li><li> <a href="#进程怎么长出来">进程怎么长出来</a> </li><li> <a href="#worker-里建组">Worker 里建组</a> </li><li> <a href="#前向里各策略落在哪">前向里各策略落在哪</a> </li><li class="toc-sub"> <a href="#tp线性层">TP：线性层</a> </li><li class="toc-sub"> <a href="#pp层列表和中间张量">PP：层列表和中间张量</a> </li><li class="toc-sub"> <a href="#dp调度而不是层">DP：调度而不是层</a> </li><li class="toc-sub"> <a href="#epfusedmoe">EP：FusedMoE</a> </li><li class="toc-sub"> <a href="#sp编译期改图">SP：编译期改图</a> </li><li class="toc-sub"> <a href="#cpkv-布局--attention-backend">CP：KV 布局 + Attention backend</a> </li><li> <a href="#前向通信地图一层-transformer">前向通信地图（一层 Transformer）</a> </li><li> <a href="#对推理指标的影响">对推理指标的影响</a> </li><li> <a href="#关键代码索引">关键代码索引</a> </li> </ol> </nav> <div class="prose"> <p>配置进 <code>ParallelConfig</code>，进程按 world size 拉起来，Worker 建通信组，模型层里真正发集合通信。按这个顺序看，不会在类名里转晕。</p>
+<h2 id="启动参数落到哪">启动参数落到哪</h2>
+<pre class="astro-code astro-code-themes github-light github-dark-dimmed" style="background-color:#fff;--shiki-dark-bg:#22272e;color:#24292e;--shiki-dark:#adbac7; overflow-x: auto;" tabindex="0" data-language="text"><code><span class="line"><span>vllm serve $MODEL \</span></span>
+<span class="line"><span>  --tensor-parallel-size 4 \              # TP</span></span>
+<span class="line"><span>  --pipeline-parallel-size 2 \            # PP</span></span>
+<span class="line"><span>  --data-parallel-size 2 \                # DP</span></span>
+<span class="line"><span>  --enable-expert-parallel \              # EP，大小 = TP×DP，不能单独设</span></span>
+<span class="line"><span>  --decode-context-parallel-size 2 \      # DCP，不增卡</span></span>
+<span class="line"><span>  --prefill-context-parallel-size 1 \     # PCP，会乘进 world_size</span></span>
+<span class="line"><span>  --all2all-backend deepep_low_latency    # EP 的 AllToAll 实现</span></span></code></pre>
+<p>对应 <code>vllm/config/parallel.py</code> 的 <code>ParallelConfig</code>。两个 world size 不要混：</p>
+<pre class="astro-code astro-code-themes github-light github-dark-dimmed" style="background-color:#fff;--shiki-dark-bg:#22272e;color:#24292e;--shiki-dark:#adbac7; overflow-x: auto;" tabindex="0" data-language="text"><code><span class="line"><span>world_size            = TP × PP × PCP</span></span>
+<span class="line"><span>                        ↑ 一个 EngineCore 拉起来的 Worker 数</span></span>
+<span class="line"><span></span></span>
+<span class="line"><span>world_size_across_dp  = world_size × DP</span></span>
+<span class="line"><span>                        ↑ 整次部署的 GPU 数（external_launcher 时 DP 也会乘进 world_size）</span></span>
+<span class="line"><span></span></span>
+<span class="line"><span>DCP 不出现在乘法里：它把已有的 TP 组再逻辑切一刀。</span></span></code></pre>
+<p>约束在 <code>__post_init__</code> 里检查，常见坑：</p>
+<ul>
+<li><code>tp_size % dcp_size == 0</code>，否则直接报错。</li>
+<li>开 EPLB 必须先开 EP，且 <code>TP × DP > 1</code>。</li>
+<li>稠密模型开外部 DP CLI 不受支持，独立起多个 <code>vllm serve</code> 即可。</li>
+</ul>
+<h2 id="进程怎么长出来">进程怎么长出来</h2>
+<pre class="astro-code astro-code-themes github-light github-dark-dimmed" style="background-color:#fff;--shiki-dark-bg:#22272e;color:#24292e;--shiki-dark:#adbac7; overflow-x: auto;" tabindex="0" data-language="text"><code><span class="line"><span>API Server（可 --api-server-count 横向扩）</span></span>
+<span class="line"><span>    │ ZMQ</span></span>
+<span class="line"><span>    ▼</span></span>
+<span class="line"><span>EngineCore × DP                         ← 每个 DP rank 一个调度/执行核</span></span>
+<span class="line"><span>    │</span></span>
+<span class="line"><span>    ├─ DP Coordinator（MoE 才需要）     ← dummy forward、空闲暂停</span></span>
+<span class="line"><span>    │</span></span>
+<span class="line"><span>    └─ Executor</span></span>
+<span class="line"><span>         MultiprocExecutor / Ray</span></span>
+<span class="line"><span>         Worker × (TP × PP × PCP)       ← 真正占 GPU</span></span>
+<span class="line"><span>              GPUWorker.init_device</span></span>
+<span class="line"><span>              GPUWorker.load_model</span></span>
+<span class="line"><span>              GPUWorker.determine_available_memory</span></span></code></pre>
+<p>单机 <code>DP=2 TP=2</code>：2 个 EngineCore，每个底下 2 个 Worker，共 4 卡。多节点内部 DP 要在每个节点写 <code>--data-parallel-size-local</code>、<code>--data-parallel-start-rank</code>、<code>--headless</code>；外部 DP 则每个 rank 一次 <code>vllm serve --data-parallel-rank i</code>。</p>
+<h2 id="worker-里建组">Worker 里建组</h2>
+<p>入口：<code>vllm/v1/worker/gpu_worker.py</code> → <code>init_worker_distributed_environment</code>。</p>
+<pre class="astro-code astro-code-themes github-light github-dark-dimmed" style="background-color:#fff;--shiki-dark-bg:#22272e;color:#24292e;--shiki-dark:#adbac7; overflow-x: auto;" tabindex="0" data-language="text"><code><span class="line"><span>1. set_custom_all_reduce(...)                  # 可选自定义 AllReduce kernel</span></span>
+<span class="line"><span>2. init_distributed_environment(world_size, rank, ...)</span></span>
+<span class="line"><span>3. ensure_model_parallel_initialized(</span></span>
+<span class="line"><span>       tp, pp, prefill_cp, decode_cp)</span></span>
+<span class="line"><span>     └─ initialize_model_parallel(...)         # vllm/distributed/parallel_state.py</span></span>
+<span class="line"><span>4. ensure_kv_transfer_initialized(...)         # P/D 分离才有</span></span></code></pre>
+<p><code>initialize_model_parallel</code> 按全局 rank 切出这些 <code>GroupCoordinator</code>：</p>
+<table>
+<thead>
+<tr>
+<th>组</th>
+<th>getter</th>
+<th>谁在一个组里</th>
+<th>典型集合通信</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>TP</td>
+<td><code>get_tp_group()</code></td>
+<td>相邻 <code>tp_size</code> 张卡</td>
+<td>AllReduce / AllGather / ReduceScatter</td>
+</tr>
+<tr>
+<td>PP</td>
+<td><code>get_pp_group()</code></td>
+<td>同一条流水线上的 stage</td>
+<td>Send / Recv / Broadcast</td>
+</tr>
+<tr>
+<td>DP</td>
+<td><code>get_dp_group()</code></td>
+<td>同一 TP 位置、不同数据副本</td>
+<td>MoE dummy、状态 AllReduce</td>
+</tr>
+<tr>
+<td>EP</td>
+<td><code>get_ep_group()</code></td>
+<td><code>TP × DP</code>（MoE 才建）</td>
+<td>AllToAll / AllGather / ReduceScatter</td>
+</tr>
+<tr>
+<td>PCP</td>
+<td><code>get_pcp_group()</code></td>
+<td>Prefill 上下文并行</td>
+<td>AllGather KV 或 ring</td>
+</tr>
+<tr>
+<td>DCP</td>
+<td><code>get_dcp_group()</code></td>
+<td>从 TP 组里再切</td>
+<td>AllGather Q，ReduceScatter output</td>
+</tr>
+</tbody>
+</table>
+<p>官方注释里的 8 卡例子（TP=2，PP=4）：</p>
+<pre class="astro-code astro-code-themes github-light github-dark-dimmed" style="background-color:#fff;--shiki-dark-bg:#22272e;color:#24292e;--shiki-dark:#adbac7; overflow-x: auto;" tabindex="0" data-language="text"><code><span class="line"><span>GPU:  g0 g1 g2 g3 g4 g5 g6 g7</span></span>
+<span class="line"><span></span></span>
+<span class="line"><span>TP 组: [g0,g1] [g2,g3] [g4,g5] [g6,g7]</span></span>
+<span class="line"><span>PP 组: [g0,g2,g4,g6] 和 [g1,g3,g5,g7]</span></span></code></pre>
+<p>封装集合通信的薄层在 <code>vllm/distributed/communication_op.py</code>，TP 侧就这几个：</p>
+<table>
+<thead>
+<tr>
+<th>函数</th>
+<th>底层</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td><code>tensor_model_parallel_all_reduce</code></td>
+<td><code>get_tp_group().all_reduce</code></td>
+</tr>
+<tr>
+<td><code>tensor_model_parallel_all_gather</code></td>
+<td><code>get_tp_group().all_gather</code></td>
+</tr>
+<tr>
+<td><code>tensor_model_parallel_reduce_scatter</code></td>
+<td><code>get_tp_group().reduce_scatter</code></td>
+</tr>
+<tr>
+<td><code>tensor_model_parallel_gather</code></td>
+<td><code>get_tp_group().gather</code></td>
+</tr>
+<tr>
+<td><code>broadcast_tensor_dict</code></td>
+<td><code>get_tp_group().broadcast_tensor_dict</code></td>
+</tr>
+</tbody>
+</table>
+<p>PP 不走这层，直接 <code>get_pp_group().send_tensor_dict</code> / <code>recv_tensor_dict</code>。EP 走 <code>get_ep_group().dispatch</code> / <code>combine</code>，backend 在 <code>vllm/distributed/device_communicators/all2all.py</code>。</p>
+<h2 id="前向里各策略落在哪">前向里各策略落在哪</h2>
+<h3 id="tp线性层">TP：线性层</h3>
+<p><code>vllm/model_executor/layers/linear.py</code></p>
+<table>
+<thead>
+<tr>
+<th>类</th>
+<th>切法</th>
+<th>前向通信</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td><code>ColumnParallelLinear</code></td>
+<td>W 按列（输出维）</td>
+<td><code>gather_output=True</code> 时 AllGather</td>
+</tr>
+<tr>
+<td><code>MergedColumnParallelLinear</code></td>
+<td>gate/up 熔在一起再按列切</td>
+<td>同上</td>
+</tr>
+<tr>
+<td><code>QKVParallelLinear</code></td>
+<td>按头切，GQA 自动复制 KV 头</td>
+<td>通常不 gather</td>
+</tr>
+<tr>
+<td><code>RowParallelLinear</code></td>
+<td>W 按行（输入维）</td>
+<td><code>reduce_results=True</code> 时 AllReduce</td>
+</tr>
+<tr>
+<td><code>ReplicatedLinear</code></td>
+<td>不切</td>
+<td>无</td>
+</tr>
+</tbody>
+</table>
+<p>词表：<code>vllm/model_executor/layers/vocab_parallel_embedding.py</code> 的 <code>VocabParallelEmbedding</code> / <code>ParallelLMHead</code>。</p>
+<p>Llama 一类模型里就是：</p>
+<pre class="astro-code astro-code-themes github-light github-dark-dimmed" style="background-color:#fff;--shiki-dark-bg:#22272e;color:#24292e;--shiki-dark:#adbac7; overflow-x: auto;" tabindex="0" data-language="text"><code><span class="line"><span>qkv_proj = QKVParallelLinear</span></span>
+<span class="line"><span>o_proj   = RowParallelLinear          # AllReduce</span></span>
+<span class="line"><span>gate_up  = MergedColumnParallelLinear</span></span>
+<span class="line"><span>down_proj= RowParallelLinear          # AllReduce</span></span></code></pre>
+<p>自定义 AllReduce 比 NCCL 快时默认开着，<code>--disable-custom-all-reduce</code> 关掉。跨节点 IB 要确认 NCCL 日志里是 <code>NET/IB/GDRDMA</code> 而不是 <code>NET/Socket</code>。</p>
+<h3 id="pp层列表和中间张量">PP：层列表和中间张量</h3>
+<p>建层：<code>vllm/model_executor/models/utils.py</code> 的 <code>make_layers</code>。当前 stage 以外全部换成 <code>PPMissingLayer()</code>，<code>is_pp_missing_parameter</code> 让 weight loader 跳过。</p>
+<p>Llama 骨架（<code>vllm/model_executor/models/llama.py</code>）：</p>
+<pre class="astro-code astro-code-themes github-light github-dark-dimmed" style="background-color:#fff;--shiki-dark-bg:#22272e;color:#24292e;--shiki-dark:#adbac7; overflow-x: auto;" tabindex="0" data-language="text"><code><span class="line"><span>first rank:  VocabParallelEmbedding</span></span>
+<span class="line"><span>其他 rank:   PPMissingLayer</span></span>
+<span class="line"><span></span></span>
+<span class="line"><span>make_layers(...)     # 只物化 [start_layer, end_layer)</span></span>
+<span class="line"><span></span></span>
+<span class="line"><span>last rank:   RMSNorm + lm_head</span></span>
+<span class="line"><span>其他 rank:   PPMissingLayer</span></span></code></pre>
+<p>阶段之间传 <code>IntermediateTensors</code>（<code>hidden_states</code> + <code>residual</code>）。Runner V2 里 <code>PPHandler</code>：</p>
+<ul>
+<li>非末 stage：<code>forward</code> 返回中间张量，Send 给下一 stage</li>
+<li>末 stage：采样，再 Broadcast <code>sampled_token_ids</code> 给前面各 stage</li>
+</ul>
+<p>异步 Send 默认开，<code>--disable-pp-async-send</code> 关掉。</p>
+<h3 id="dp调度而不是层">DP：调度而不是层</h3>
+<p>稠密 DP 没有模型层分支，详细逐步方法见 <a href="/posts/parallelism-learning-02-strategies/">02-strategies.md</a>。这里只钉文件：</p>
+<pre class="astro-code astro-code-themes github-light github-dark-dimmed" style="background-color:#fff;--shiki-dark-bg:#22272e;color:#24292e;--shiki-dark:#adbac7; overflow-x: auto;" tabindex="0" data-language="text"><code><span class="line"><span>launch_core_engines</span></span>
+<span class="line"><span>    CoreEngineProcManager  fork  EngineCore × DP</span></span>
+<span class="line"><span>    handshake ROUTER 发 ZMQ input/output 地址</span></span>
+<span class="line"><span>    rank0 起 DPCoordinator</span></span>
+<span class="line"><span></span></span>
+<span class="line"><span>run_engine_core</span></span>
+<span class="line"><span>    稠密: reconfigure_for_independent_dp_rank() → EngineCoreProc</span></span>
+<span class="line"><span>          init_distributed_environment 只含本 TP 组</span></span>
+<span class="line"><span>    MoE:  DPEngineCoreProc._init_data_parallel()</span></span>
+<span class="line"><span>          stateless_init_dp_group() 才有跨 rank 的 dp_group</span></span>
+<span class="line"><span></span></span>
+<span class="line"><span>DPLBAsyncMPClient.get_core_engine_for_request</span></span>
+<span class="line"><span>    score = waiting×4 + running，ZMQ ADD 到选中的 engine</span></span>
+<span class="line"><span></span></span>
+<span class="line"><span>gpu_worker.init_device</span></span>
+<span class="line"><span>    local_rank += data_parallel_rank_local * TP * PP</span></span>
+<span class="line"><span>    cuda:{local_rank}</span></span>
+<span class="line"><span></span></span>
+<span class="line"><span>DPEngineCoreProc.run_busy_loop（仅 MoE）</span></span>
+<span class="line"><span>    空闲 → execute_dummy_batch</span></span>
+<span class="line"><span>    每 32 步 sync_dp_state：2-int AllReduce</span></span>
+<span class="line"><span>    全 idle → wave++，等 START_DP_WAVE</span></span></code></pre>
+<p>稠密跨 DP 组零 NCCL。MoE 的 dummy / <code>sync_dp_state</code> 是 EP 对齐，不是稠密 DP。</p>
+<h3 id="epfusedmoe">EP：FusedMoE</h3>
+<p>三维切分（<code>moe_ep</code> / <code>moe_tp</code> / <code>moe_dp</code>）的概念见 <a href="/posts/parallelism-learning-02-strategies/">02-strategies.md</a>。vLLM 的暴露更窄：</p>
+<pre class="astro-code astro-code-themes github-light github-dark-dimmed" style="background-color:#fff;--shiki-dark-bg:#22272e;color:#24292e;--shiki-dark:#adbac7; overflow-x: auto;" tabindex="0" data-language="text"><code><span class="line"><span>不开 --enable-expert-parallel</span></span>
+<span class="line"><span>  moe_ep = 1，moe_tp = 展平后的 TP（含 DP）</span></span>
+<span class="line"><span>  每张卡持有全部 expert，矩阵按列/行切   ← Mixtral 那种「少而大」</span></span>
+<span class="line"><span></span></span>
+<span class="line"><span>打开 --enable-expert-parallel</span></span>
+<span class="line"><span>  moe_ep = TP × DP，moe_tp = 1</span></span>
+<span class="line"><span>  每张卡持有一组完整 expert，不再切单个 expert 的矩阵  ← DeepSeek 那种「多而小」</span></span></code></pre>
+<p>对应 <code>FusedMoEParallelConfig</code>：<code>use_ep=True</code> 时把 <code>tp_size</code> 改写成 1，把原来的 TP rank 当成 EP rank。vLLM <strong>没有</strong> SGLang 那种独立的 <code>--ep-size</code> / <code>--moe-data-parallel-size</code>。</p>
+<p>路径：</p>
+<pre class="astro-code astro-code-themes github-light github-dark-dimmed" style="background-color:#fff;--shiki-dark-bg:#22272e;color:#24292e;--shiki-dark:#adbac7; overflow-x: auto;" tabindex="0" data-language="text"><code><span class="line"><span>Router  →  Quantize + dispatch  →  Expert GEMM  →  combine</span></span></code></pre>
+<p>dispatch/combine 三套实现都走同一对 API：</p>
+<table>
+<thead>
+<tr>
+<th>文件</th>
+<th>看什么</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td><code>vllm/model_executor/layers/fused_moe/modular_kernel.py</code></td>
+<td>四段流水</td>
+</tr>
+<tr>
+<td><code>vllm/model_executor/layers/fused_moe/all2all_utils.py</code></td>
+<td>按 <code>--all2all-backend</code> 选 PrepareAndFinalize</td>
+</tr>
+<tr>
+<td><code>.../prepare_finalize/naive_dp_ep.py</code></td>
+<td>默认：<code>get_ep_group().dispatch</code> / <code>combine</code> = AllGather + ReduceScatter</td>
+</tr>
+<tr>
+<td><code>vllm/distributed/device_communicators/all2all.py</code></td>
+<td>DeepEP / FlashInfer 的真 AllToAll</td>
+</tr>
+</tbody>
+</table>
+<p><code>--enable-ep-weight-filter</code>：每张卡磁盘上只读自己那份 expert，大 MoE 加载会快一截。</p>
+<h3 id="sp编译期改图">SP：编译期改图</h3>
+<p><code>vllm/compilation/passes/fusion/sequence_parallelism.py</code> 的 <code>SequenceParallelismPass</code>：</p>
+<pre class="astro-code astro-code-themes github-light github-dark-dimmed" style="background-color:#fff;--shiki-dark-bg:#22272e;color:#24292e;--shiki-dark:#adbac7; overflow-x: auto;" tabindex="0" data-language="text"><code><span class="line"><span>AllReduce → RMSNorm (→ FP8 quant)</span></span>
+<span class="line"><span>改成</span></span>
+<span class="line"><span>ReduceScatter → 本地 RMSNorm (→ quant) → AllGather</span></span></code></pre>
+<p><code>PassConfig.enable_sp</code> 打开；<code>fuse_gemm_comms=True</code> 会强制连带打开，因为 AsyncTP 建立在这次改写上。只在 token 数超过阈值、且通常 <code>hidden_size >= 8192</code> 时应用。</p>
+<p>MoE 那条 SP 不是这个 pass，是 <code>ParallelConfig.use_sequence_parallel_moe</code>：EP + TP>1 + DP>1 时，专家输入沿序列切开，避免 TP 组内重复 token。</p>
+<h3 id="cpkv-布局--attention-backend">CP：KV 布局 + Attention backend</h3>
+<table>
+<thead>
+<tr>
+<th>文件</th>
+<th>看什么</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td><code>vllm/v1/worker/block_table.py</code></td>
+<td>按 <code>cp_kv_cache_interleave_size</code> 算本地 slot；<code>max_model_len / (dcp×pcp)</code> 才是每卡要存的 token</td>
+</tr>
+<tr>
+<td>Attention backend（FlashMLA / GQA）</td>
+<td><code>get_dcp_group().all_gather</code> 拼 Q 或 KV，再本地 attention</td>
+</tr>
+<tr>
+<td>环境变量 <code>VLLM_DCP_Q_REPLICATE=1</code></td>
+<td>MLA 可在加载时复制 Q 投影，decode 省掉 Q 的 AllGather</td>
+</tr>
+</tbody>
+</table>
+<p><code>--dcp-comm-backend a2a</code> 把默认的 AllGather+ReduceScatter 换成 AllToAll，MLA 每层 NCCL 次数从 3 降到 2。</p>
+<h2 id="前向通信地图一层-transformer">前向通信地图（一层 Transformer）</h2>
+<p>稠密 + TP（最常见）：</p>
+<pre class="astro-code astro-code-themes github-light github-dark-dimmed" style="background-color:#fff;--shiki-dark-bg:#22272e;color:#24292e;--shiki-dark:#adbac7; overflow-x: auto;" tabindex="0" data-language="text"><code><span class="line"><span>RMSNorm（无通信，或 SP 时前面刚 AllGather 完）</span></span>
+<span class="line"><span>QKVParallelLinear          无</span></span>
+<span class="line"><span>Attention                  无（DCP 时 AllGather Q / 合并 output）</span></span>
+<span class="line"><span>RowParallelLinear o_proj   AllReduce          ← TP 主成本</span></span>
+<span class="line"><span>RMSNorm</span></span>
+<span class="line"><span>MergedColumnParallelLinear 无</span></span>
+<span class="line"><span>SiLU                       无</span></span>
+<span class="line"><span>RowParallelLinear down     AllReduce          ← TP 主成本</span></span></code></pre>
+<p>MoE + DP + EP：</p>
+<pre class="astro-code astro-code-themes github-light github-dark-dimmed" style="background-color:#fff;--shiki-dark-bg:#22272e;color:#24292e;--shiki-dark:#adbac7; overflow-x: auto;" tabindex="0" data-language="text"><code><span class="line"><span>Attention 同 TP/DP</span></span>
+<span class="line"><span>Router                     无</span></span>
+<span class="line"><span>dispatch                   AllToAll 或 AllGather     ← EP 主成本</span></span>
+<span class="line"><span>Expert GEMM                只算本地 expert</span></span>
+<span class="line"><span>combine                    AllToAll 或 ReduceScatter</span></span></code></pre>
+<p>PP 叠在外面：本 stage 算完上述一整段后，Send hidden 到下一 stage，本层内部的 TP/EP 通信不变。</p>
+<h2 id="对推理指标的影响">对推理指标的影响</h2>
+<p>切分不是免费的。看它换到的是显存、TTFT 还是 TPOT。</p>
+<table>
+<thead>
+<tr>
+<th>策略</th>
+<th>主要换到什么</th>
+<th>典型代价</th>
+<th>何时会变慢</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>TP</td>
+<td>单卡放得下权重；decode 多卡算一层</td>
+<td>每层 AllReduce</td>
+<td>TP 过大、GQA 头已切光还在复制 KV；跨节点无 NVLink</td>
+</tr>
+<tr>
+<td>PP</td>
+<td>层拆开装得下；跨节点/无 NVLink</td>
+<td>Send/Recv 轻；decode 空泡重</td>
+<td>量化后单机已能装下时还开 PP，TPOT 往往差过纯 TP</td>
+</tr>
+<tr>
+<td>DP</td>
+<td>吞吐近线性；每 rank 一份 KV</td>
+<td>调度、MoE dummy</td>
+<td>负载不均、prefix cache 被打散</td>
+</tr>
+<tr>
+<td>EP</td>
+<td>专家局部性、Attention 可 DP</td>
+<td>每层 AllToAll</td>
+<td>backend 和 P/D 阶段不匹配；expert 热度倾斜（没 EPLB）</td>
+</tr>
+<tr>
+<td>SP</td>
+<td>大 batch 时 Norm/通信可重叠</td>
+<td>小 batch 额外切分</td>
+<td>token 数低于阈值仍强制开</td>
+</tr>
+<tr>
+<td>DCP</td>
+<td>去掉 KV 复制，decode batch 变大</td>
+<td>AllGather Q + 合并</td>
+<td>dcp 太大，通信吃掉省下的显存收益</td>
+</tr>
+<tr>
+<td>PCP</td>
+<td>长 prefill 的 TTFT 摊到多卡</td>
+<td>AllGather KV 或 ring</td>
+<td>中等长度 prompt，通信 > 节省的计算</td>
+</tr>
+</tbody>
+</table>
+<p>官方推荐的加卡顺序（单副本）：</p>
+<pre class="astro-code astro-code-themes github-light github-dark-dimmed" style="background-color:#fff;--shiki-dark-bg:#22272e;color:#24292e;--shiki-dark:#adbac7; overflow-x: auto;" tabindex="0" data-language="text"><code><span class="line"><span>单卡装得下且延迟够用</span></span>
+<span class="line"><span>    → 停</span></span>
+<span class="line"><span>单机多卡、有 NVLink</span></span>
+<span class="line"><span>    → 加 TP，直到 KV 行数 / 并发够</span></span>
+<span class="line"><span>GQA/MLA 开始复制 KV</span></span>
+<span class="line"><span>    → 加 DCP，范围 [1, tp/H_kv]</span></span>
+<span class="line"><span>单机仍装不下（量化之后），或无 NVLink</span></span>
+<span class="line"><span>    → 才加 PP（跨节点：TP=每节点卡数，PP=节点数）</span></span>
+<span class="line"><span>要吞吐而不是单请求延迟</span></span>
+<span class="line"><span>    → 加 DP（MoE 再加 --enable-expert-parallel）</span></span></code></pre>
+<p>日志里两行是切完之后的体检：</p>
+<pre class="astro-code astro-code-themes github-light github-dark-dimmed" style="background-color:#fff;--shiki-dark-bg:#22272e;color:#24292e;--shiki-dark:#adbac7; overflow-x: auto;" tabindex="0" data-language="text"><code><span class="line"><span>GPU KV cache size: N tokens</span></span>
+<span class="line"><span>Maximum concurrency for max_model_len: Xx</span></span></code></pre>
+<p>KV 行数不够就继续加卡或加 DCP；行数很多但 TPOT 掉下去，多半是 TP/EP 通信，该减 TP 或换 AllToAll backend。</p>
+<p>仓库里 Qwen3.5-122B 的例子：SLO 从 TTFT 300ms 放到 500ms 后，部署从 TP8 改成 TP4（Prefill <code>2P(TP4)</code>，Decode <code>1D(TP4DP4)</code>）。TP 减小 → 单卡 KV 变大、通信变轻，QPS 上来；APC 的 block 对齐被连带打坏，那是另一条优化，不是切分本身。</p>
+<p>PD 分离是实例角色切分，不是这六种里的一种。P/D 各自内部仍用 TP/DP/EP；实例之间传 KV 走 Connector（Mooncake / NIXL），用的是 Send 语义的 RDMA，不是 NCCL AllReduce。</p>
+<h2 id="关键代码索引">关键代码索引</h2>
+<table>
+<thead>
+<tr>
+<th>主题</th>
+<th>路径</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>配置与 world_size</td>
+<td><code>vllm/config/parallel.py</code></td>
+</tr>
+<tr>
+<td>进程组</td>
+<td><code>vllm/distributed/parallel_state.py</code></td>
+</tr>
+<tr>
+<td>TP 集合通信封装</td>
+<td><code>vllm/distributed/communication_op.py</code></td>
+</tr>
+<tr>
+<td>线性层 TP</td>
+<td><code>vllm/model_executor/layers/linear.py</code></td>
+</tr>
+<tr>
+<td>词表 TP</td>
+<td><code>vllm/model_executor/layers/vocab_parallel_embedding.py</code></td>
+</tr>
+<tr>
+<td>PP 建层</td>
+<td><code>vllm/model_executor/models/utils.py</code> <code>make_layers</code></td>
+</tr>
+<tr>
+<td>PP 中间量</td>
+<td><code>IntermediateTensors</code>；Runner V2 的 <code>PPHandler</code></td>
+</tr>
+<tr>
+<td>Worker 初始化</td>
+<td><code>vllm/v1/worker/gpu_worker.py</code> <code>init_worker_distributed_environment</code></td>
+</tr>
+<tr>
+<td>DP 对齐</td>
+<td><code>vllm/v1/worker/dp_utils.py</code></td>
+</tr>
+<tr>
+<td>MoE AllToAll</td>
+<td><code>vllm/model_executor/layers/fused_moe/</code>、<code>device_communicators/all2all.py</code></td>
+</tr>
+<tr>
+<td>编译期 SP</td>
+<td><code>vllm/compilation/passes/fusion/sequence_parallelism.py</code></td>
+</tr>
+<tr>
+<td>DCP KV 布局</td>
+<td><code>vllm/v1/worker/block_table.py</code></td>
+</tr>
+</tbody>
+</table>
+<p>官方文档：</p>
+<ul>
+<li><a href="https://docs.vllm.ai/en/latest/serving/parallelism_scaling.html">Parallelism and Scaling</a></li>
+<li><a href="https://docs.vllm.ai/en/latest/serving/data_parallel_deployment.html">Data Parallel Deployment</a></li>
+<li><a href="https://docs.vllm.ai/en/latest/serving/expert_parallel_deployment.html">Expert Parallel Deployment</a></li>
+<li><a href="https://docs.vllm.ai/en/latest/serving/context_parallel_deployment.html">Context Parallel Deployment</a></li>
+<li><a href="https://blog.vllm.ai/2026/08/07/decode-context-parallelism.html">Decode Context Parallelism 博客</a></li>
+</ul> </div> </article>  </main> <footer class="site-footer">© 2026 caocheng</footer> </div> <script>
+      (function () {
+        var button = document.getElementById('theme-toggle');
+        if (!button) return;
+        var colors = { light: '#f4f0e8', dark: '#141210' };
+        var sync = function (theme) {
+          document.documentElement.dataset.theme = theme;
+          localStorage.setItem('theme', theme);
+          button.setAttribute('aria-pressed', theme === 'dark' ? 'true' : 'false');
+          var meta = document.querySelector('meta[name="theme-color"]');
+          if (meta) meta.setAttribute('content', colors[theme]);
+        };
+        button.addEventListener('click', function () {
+          var next = document.documentElement.dataset.theme === 'dark' ? 'light' : 'dark';
+          sync(next);
+        });
+      })();
+    </script> </body> </html> <script type="module" src="/_astro/_slug_.astro_astro_type_script_index_0_lang.Dj5ilyM3.js"></script>

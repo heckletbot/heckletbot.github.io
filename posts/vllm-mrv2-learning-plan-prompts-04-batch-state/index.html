@@ -1,0 +1,163 @@
+<!DOCTYPE html><html lang="zh-CN"> <head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>04 · 请求进出批时，状态怎么挪 · Pinocchio</title><meta name="description" content="> 轴一 · 持久化批处理与输入准备"><meta name="author" content="caocheng"><meta name="theme-color" content="#f4f0e8"><link rel="canonical" href="https://heckletbot.github.io/posts/vllm-mrv2-learning-plan-prompts-04-batch-state/"><link rel="icon" href="/favicon.svg" type="image/svg+xml"><meta property="og:type" content="article"><meta property="og:title" content="04 · 请求进出批时，状态怎么挪 · Pinocchio"><meta property="og:description" content="> 轴一 · 持久化批处理与输入准备"><meta property="og:url" content="https://heckletbot.github.io/posts/vllm-mrv2-learning-plan-prompts-04-batch-state/"><meta property="og:site_name" content="Pinocchio"><meta property="og:locale" content="zh_CN"><script>
+      (function () {
+        var stored = localStorage.getItem('theme');
+        var theme = stored === 'light' || stored === 'dark'
+          ? stored
+          : (window.matchMedia('(prefers-color-scheme: dark)').matches ? 'dark' : 'light');
+        document.documentElement.dataset.theme = theme;
+        var meta = document.querySelector('meta[name="theme-color"]');
+        if (meta) meta.setAttribute('content', theme === 'dark' ? '#141210' : '#f4f0e8');
+      })();
+    </script><link rel="stylesheet" href="/_astro/about.D8P7ObAV.css"></head> <body> <a class="skip" href="#content">跳到正文</a> <div class="shell"> <header class="site-header"> <a class="brand" href="/"> <span class="brand-mark">P</span> <span class="brand-name">Pinocchio</span> </a> <nav class="nav" aria-label="站内"> <a href="/">文章</a><a href="/archive/">归档</a> <button id="theme-toggle" class="theme-toggle" type="button" aria-label="切换浅色或深色外观" aria-pressed="false"> <svg class="icon-moon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" aria-hidden="true"> <path d="M21 14.5A8.5 8.5 0 1 1 9.5 3 7 7 0 0 0 21 14.5z" stroke-linejoin="round"></path> </svg> <svg class="icon-sun" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" aria-hidden="true"> <circle cx="12" cy="12" r="4"></circle> <path d="M12 3v1.5M12 19.5V21M4.9 4.9l1.1 1.1M18 18l1.1 1.1M3 12h1.5M19.5 12H21M4.9 19.1 6 18M18 6l1.1-1.1" stroke-linecap="round"></path> </svg> </button> </nav> </header> <main id="content">  <article> <header class="post-header"> <p class="post-kicker"> <time datetime="2026-10-18">2026年10月18日</time>  ·   <a href="/tags/vLLM/">vLLM</a>  </p> <h1 class="post-title">04 · 请求进出批时，状态怎么挪</h1> </header> <nav class="toc" aria-label="目录"> <p>目录</p> <ol> <li> <a href="#两边的锚点">两边的锚点</a> </li><li> <a href="#差异的因果">差异的因果</a> </li><li class="toc-sub"> <a href="#v1-为什么必须-condense">V1 为什么必须 condense()</a> </li><li class="toc-sub"> <a href="#cachedrequeststate-为什么必须存在">CachedRequestState 为什么必须存在</a> </li><li class="toc-sub"> <a href="#v2-的解法">V2 的解法</a> </li><li> <a href="#prompt">Prompt</a> </li> </ol> </nav> <div class="prose"> <blockquote>
+<p>轴一 · 持久化批处理与输入准备</p>
+</blockquote>
+<p><strong>对照的那件事</strong>：一个请求加入批、结束、被抢占时，持久状态张量里发生了什么。</p>
+<p>这是 V1 → V2 最根本的一刀。设计文档第 1 条，其余大半改动都是它的推论。</p>
+<hr>
+<h2 id="两边的锚点">两边的锚点</h2>
+<table>
+<thead>
+<tr>
+<th></th>
+<th>V1</th>
+<th>V2</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>文件</td>
+<td><code>vllm/v1/worker/gpu_input_batch.py</code></td>
+<td><code>vllm/v1/worker/gpu/states.py</code> + <code>gpu/input_batch.py</code></td>
+</tr>
+<tr>
+<td>请求状态</td>
+<td><code>CachedRequestState</code>（dataclass，<strong>每请求一份 Python 对象备份</strong>）</td>
+<td>无等价物（被消掉了）</td>
+</tr>
+<tr>
+<td>批状态</td>
+<td><code>InputBatch</code>（持久张量<strong>就是</strong>模型/采样器输入）</td>
+<td><code>RequestState</code>（持久）与 <code>InputBatch</code>（每步 dataclass 视图）<strong>分离</strong></td>
+</tr>
+<tr>
+<td>加入</td>
+<td><code>_register_add_request()</code> / <code>add_request()</code></td>
+<td><code>RequestState.add_request()</code>，从 <code>free_indices</code> 弹一个槽</td>
+</tr>
+<tr>
+<td>移除</td>
+<td><code>remove_request()</code></td>
+<td><code>RequestState.remove_request()</code>，槽位还回 <code>free_indices</code></td>
+</tr>
+<tr>
+<td>腾挪</td>
+<td><code>swap_states(i1, i2)</code>、<code>condense()</code></td>
+<td><strong>没有</strong>。行号在请求活跃期内不变</td>
+</tr>
+<tr>
+<td>抢占</td>
+<td>单独处理</td>
+<td>当作「结束」，恢复时按新请求重新加入</td>
+</tr>
+<tr>
+<td>元数据刷新</td>
+<td><code>refresh_metadata()</code> / <code>_make_sampling_metadata()</code></td>
+<td>每步 gather，无需刷新</td>
+</tr>
+<tr>
+<td>runner 侧</td>
+<td><code>_update_states()</code>（约 370 行）、<code>_may_reorder_batch()</code></td>
+<td><code>add_requests</code> / <code>update_requests</code> / <code>finish_requests</code> / <code>free_states</code> / <code>_remove_request</code></td>
+</tr>
+</tbody>
+</table>
+<hr>
+<h2 id="差异的因果">差异的因果</h2>
+<h3 id="v1-为什么必须-condense">V1 为什么必须 <code>condense()</code></h3>
+<p>V1 把持久张量<strong>直接当作模型和采样器的输入</strong>。模型输入要求前 <code>num_reqs</code> 行是紧凑的、顺序符合注意力后端的要求。于是一旦中间某行的请求结束，就必须把后面的行往下挪——<code>condense()</code> 的 docstring 写得很直白：「Slide non-empty requests down into lower, empty indices」。</p>
+<p>挪行意味着<strong>每一个</strong>持久张量（block table、采样参数、token ids……）都要跟着挪。<code>BlockTable.move_row()</code> / <code>swap_row()</code> 就是为这个存在的。</p>
+<h3 id="cachedrequeststate-为什么必须存在"><code>CachedRequestState</code> 为什么必须存在</h3>
+<p>因为持久张量的行会被覆盖，而请求可能还活着。V1 需要一份不会被覆盖的权威副本，这就是 <code>CachedRequestState</code>。设计文档把它称作 “a redundant backup copy of request state”。</p>
+<h3 id="v2-的解法">V2 的解法</h3>
+<p>解耦。持久状态（<code>RequestState</code>）<strong>不再是</strong>模型输入；每步按本步需要的顺序从持久状态 gather 出 <code>InputBatch</code>。于是：</p>
+<ul>
+<li>行号在请求活跃期内<strong>永不变化</strong> → 不需要 <code>condense</code> / <code>swap_states</code> / <code>move_row</code>。</li>
+<li>行不会被覆盖 → 不需要 <code>CachedRequestState</code>。</li>
+<li>批内顺序由谁决定？由本步的 gather 顺序决定，和持久布局无关（<code>sort_batch_req_ids()</code>）。</li>
+<li>大状态放 GPU，gather 由 GPU 并行做，代价很低。</li>
+</ul>
+<p>抢占当成「结束」是这个设计的配套简化：恢复时重新 <code>add_request</code>，拿到的可能是另一行，无所谓。</p>
+<hr>
+<h2 id="prompt">Prompt</h2>
+<pre class="astro-code astro-code-themes github-light github-dark-dimmed" style="background-color:#fff;--shiki-dark-bg:#22272e;color:#24292e;--shiki-dark:#adbac7; overflow-x: auto;" tabindex="0" data-language="text"><code><span class="line"><span>你是 vLLM 源码对比助手。仓库在 &#x3C;VLLM_REPO>。</span></span>
+<span class="line"><span></span></span>
+<span class="line"><span>本轮任务：对比 V1 和 V2 在"请求进出批"这件事上的状态管理差异。</span></span>
+<span class="line"><span>V1 = vllm/v1/worker/gpu_model_runner.py + vllm/v1/worker/gpu_input_batch.py</span></span>
+<span class="line"><span>V2 = vllm/v1/worker/gpu/ 这个包</span></span>
+<span class="line"><span></span></span>
+<span class="line"><span>=== 第一部分：V1 做了什么（只讲到足够对比为止）===</span></span>
+<span class="line"><span>1. 讲 CachedRequestState（gpu_input_batch.py）：它存了哪些字段，和 InputBatch 里的</span></span>
+<span class="line"><span>   持久张量有哪些是重复的。再回答：为什么它必须作为独立副本存在？</span></span>
+<span class="line"><span>2. 讲 InputBatch 的持久张量清单：列出 __init__ 里分配的所有张量，</span></span>
+<span class="line"><span>   标注它们是否被直接当作模型输入或采样器输入使用（给使用点行号）。</span></span>
+<span class="line"><span>   这一条是整章的关键证据，请找全。</span></span>
+<span class="line"><span>3. 讲 add_request / _register_add_request / remove_request / swap_states / condense</span></span>
+<span class="line"><span>   五个方法的协作：一次"中间某个请求结束"会触发哪些张量操作？</span></span>
+<span class="line"><span>   把 condense() 的 docstring 原样引用，并说明它要搬多少份数据</span></span>
+<span class="line"><span>   （把需要跟着搬的张量都列出来）。</span></span>
+<span class="line"><span>4. 讲 refresh_metadata() 和 _make_sampling_metadata()：</span></span>
+<span class="line"><span>   为什么每次批变动后都要重建元数据？</span></span>
+<span class="line"><span>5. 讲 gpu_model_runner.py 的 _update_states()：它有多少行，处理了哪几类事件</span></span>
+<span class="line"><span>   （新增 / 恢复 / 结束 / 抢占 / 草稿更新 ...），以及 _may_reorder_batch() 在做什么。</span></span>
+<span class="line"><span></span></span>
+<span class="line"><span>=== 第二部分：V2 改成了什么 ===</span></span>
+<span class="line"><span>6. 讲 vllm/v1/worker/gpu/states.py 的 RequestState：</span></span>
+<span class="line"><span>   req_id_to_index / index_to_req_id / free_indices 三件套怎么构成槽位分配器，</span></span>
+<span class="line"><span>   add_request / remove_request 的完整动作。明确回答：有没有任何张量被搬动？</span></span>
+<span class="line"><span>7. 讲 V2 的 InputBatch（gpu/input_batch.py）为什么是每步新建的 dataclass 而不是持久对象，</span></span>
+<span class="line"><span>   它和 InputBuffers、和 RequestState 分别是什么关系（这是三层，请讲清楚）。</span></span>
+<span class="line"><span>8. 在 V2 里找出"每步 gather"的实际代码：</span></span>
+<span class="line"><span>   gather_batch_req_state() / prepare_inputs() / BlockTables.gather_block_tables()，</span></span>
+<span class="line"><span>   说明本步的请求顺序由谁决定（提示：sort_batch_req_ids），</span></span>
+<span class="line"><span>   以及这个顺序和持久布局为什么可以完全无关。</span></span>
+<span class="line"><span>9. 讲 V2 的请求生命周期方法：model_runner.py 的 finish_requests / free_states /</span></span>
+<span class="line"><span>   add_requests / update_requests / _remove_request，说明调用顺序及其理由。</span></span>
+<span class="line"><span>10. 在 V2 里搜索 CachedRequestState 的等价物，确认它确实不存在，</span></span>
+<span class="line"><span>    并说明 V2 靠什么保证"行不会被覆盖而请求还活着"这个问题不再发生。</span></span>
+<span class="line"><span></span></span>
+<span class="line"><span>=== 第三部分：差异收敛 ===</span></span>
+<span class="line"><span>11. 用一张表对比三个事件在两边的操作成本：</span></span>
+<span class="line"><span>    事件（请求加入 / 中间请求结束 / 请求被抢占后恢复）</span></span>
+<span class="line"><span>    × V1 的动作与数据搬运量 × V2 的动作与数据搬运量。</span></span>
+<span class="line"><span>    搬运量请用"O(什么)"的形式表达，并说明常数项里有什么（比如要搬几张表）。</span></span>
+<span class="line"><span>12. 回答：V2 把搬运成本转移到哪里去了？（提示：每步 gather）</span></span>
+<span class="line"><span>    为什么这个转移是划算的？在什么情况下可能不划算？</span></span>
+<span class="line"><span>13. 对照 docs/design/model_runner_v2.md 第 1 节，</span></span>
+<span class="line"><span>    指出文档里的哪几句话分别对应你在代码里找到的哪个事实。</span></span>
+<span class="line"><span>14. 最后一句话总结：这一刀砍下去之后，后面哪些改动变成了"必然推论"？</span></span>
+<span class="line"><span></span></span>
+<span class="line"><span>约束：</span></span>
+<span class="line"><span>- 这是一次 V1 与 V2 的对比，不是 V1 代码导读。任何只讲 V1 内部细节而不落到</span></span>
+<span class="line"><span>  "V2 把它改成了什么、为什么" 的段落，请直接砍掉。</span></span>
+<span class="line"><span>- 只依据我给的仓库里的真实代码回答，不要凭记忆补全 vLLM 历史版本的行为。</span></span>
+<span class="line"><span>- 每个结论都要同时给出 V1 和 V2 的 文件路径:行号；只找到一边就明说另一边没找到。</span></span>
+<span class="line"><span>- 先给 10 行以内的结论，再展开细节。</span></span>
+<span class="line"><span>- 不要贴超过 40 行的大段源码，只贴关键几行并解释。</span></span>
+<span class="line"><span>- V1 和 V2 都有名为 GPUModelRunner / InputBatch 的类，每次提到都要写清楚是哪个路径下的。</span></span></code></pre> </div> </article>  </main> <footer class="site-footer">© 2026 caocheng</footer> </div> <script>
+      (function () {
+        var button = document.getElementById('theme-toggle');
+        if (!button) return;
+        var colors = { light: '#f4f0e8', dark: '#141210' };
+        var sync = function (theme) {
+          document.documentElement.dataset.theme = theme;
+          localStorage.setItem('theme', theme);
+          button.setAttribute('aria-pressed', theme === 'dark' ? 'true' : 'false');
+          var meta = document.querySelector('meta[name="theme-color"]');
+          if (meta) meta.setAttribute('content', colors[theme]);
+        };
+        button.addEventListener('click', function () {
+          var next = document.documentElement.dataset.theme === 'dark' ? 'light' : 'dark';
+          sync(next);
+        });
+      })();
+    </script> </body> </html> <script type="module" src="/_astro/_slug_.astro_astro_type_script_index_0_lang.Dj5ilyM3.js"></script>

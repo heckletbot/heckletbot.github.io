@@ -1,0 +1,263 @@
+<!DOCTYPE html><html lang="zh-CN"> <head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>推理优化现场 · Pinocchio</title><meta name="description" content="推理优化按五步走："><meta name="author" content="caocheng"><meta name="theme-color" content="#f4f0e8"><link rel="canonical" href="https://heckletbot.github.io/posts/reasoning-framework-analysis-notes-03-optimization-practice/"><link rel="icon" href="/favicon.svg" type="image/svg+xml"><meta property="og:type" content="article"><meta property="og:title" content="推理优化现场 · Pinocchio"><meta property="og:description" content="推理优化按五步走："><meta property="og:url" content="https://heckletbot.github.io/posts/reasoning-framework-analysis-notes-03-optimization-practice/"><meta property="og:site_name" content="Pinocchio"><meta property="og:locale" content="zh_CN"><script>
+      (function () {
+        var stored = localStorage.getItem('theme');
+        var theme = stored === 'light' || stored === 'dark'
+          ? stored
+          : (window.matchMedia('(prefers-color-scheme: dark)').matches ? 'dark' : 'light');
+        document.documentElement.dataset.theme = theme;
+        var meta = document.querySelector('meta[name="theme-color"]');
+        if (meta) meta.setAttribute('content', theme === 'dark' ? '#141210' : '#f4f0e8');
+      })();
+    </script><link rel="stylesheet" href="/_astro/about.D8P7ObAV.css"></head> <body> <a class="skip" href="#content">跳到正文</a> <div class="shell"> <header class="site-header"> <a class="brand" href="/"> <span class="brand-mark">P</span> <span class="brand-name">Pinocchio</span> </a> <nav class="nav" aria-label="站内"> <a href="/">文章</a><a href="/archive/">归档</a> <button id="theme-toggle" class="theme-toggle" type="button" aria-label="切换浅色或深色外观" aria-pressed="false"> <svg class="icon-moon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" aria-hidden="true"> <path d="M21 14.5A8.5 8.5 0 1 1 9.5 3 7 7 0 0 0 21 14.5z" stroke-linejoin="round"></path> </svg> <svg class="icon-sun" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" aria-hidden="true"> <circle cx="12" cy="12" r="4"></circle> <path d="M12 3v1.5M12 19.5V21M4.9 4.9l1.1 1.1M18 18l1.1 1.1M3 12h1.5M19.5 12H21M4.9 19.1 6 18M18 6l1.1-1.1" stroke-linecap="round"></path> </svg> </button> </nav> </header> <main id="content">  <article> <header class="post-header"> <p class="post-kicker"> <time datetime="2026-08-27">2026年08月27日</time>  ·   <a href="/tags/推理/">推理</a>  </p> <h1 class="post-title">推理优化现场</h1> </header> <nav class="toc" aria-label="目录"> <p>目录</p> <ol> <li> <a href="#分层诊断">分层诊断</a> </li><li class="toc-sub"> <a href="#端到端请求分析">端到端请求分析</a> </li><li class="toc-sub"> <a href="#框架启动项与调度">框架启动项与调度</a> </li><li class="toc-sub"> <a href="#队列">队列</a> </li><li class="toc-sub"> <a href="#pd-配比">PD 配比</a> </li><li class="toc-sub"> <a href="#并行和通信">并行和通信</a> </li><li class="toc-sub"> <a href="#内核优化">内核优化</a> </li><li> <a href="#其他">其他</a> </li><li class="toc-sub"> <a href="#精度分析">精度分析</a> </li><li class="toc-sub"> <a href="#内存分析">内存分析</a> </li><li> <a href="#工程师和智能体">工程师和智能体</a> </li><li> <a href="#参考文献">参考文献</a> </li> </ol> </nav> <div class="prose"> <p>推理优化按五步走：</p>
+<table>
+<thead>
+<tr>
+<th>阶段</th>
+<th>核心问题</th>
+<th>主要产物</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>场景建模</td>
+<td>优化什么场景、服务什么目标？</td>
+<td>模型、硬件、负载、SLO、部署方式</td>
+</tr>
+<tr>
+<td>建立基线</td>
+<td>当前性能到底怎么样？</td>
+<td>可复现配置与性能基线</td>
+</tr>
+<tr>
+<td>分层诊断</td>
+<td>时间消耗在哪里，为什么慢？</td>
+<td>瓶颈位置、Bound 类型和证据</td>
+</tr>
+<tr>
+<td>单点优化</td>
+<td>哪个改动最可能解决当前瓶颈？</td>
+<td>可证伪假设与最小改动</td>
+</tr>
+<tr>
+<td>回归验证</td>
+<td>改动是否真的有效且无副作用？</td>
+<td>保留、回退或进入下一轮</td>
+</tr>
+</tbody>
+</table>
+<p>前两点比较好理解。场景建模主要是跟需求侧对齐，明白模型结构（Dense/MoE、开源精度、需要的上下文）、硬件、客户的 SLO 需求、部署形态（PD / 混部）。建立基线需要产出 profiling、基线性能、基线精度。</p>
+<p>这五步和 <a href="/posts/reasoning-framework-analysis/">系统分析</a> 的定场景 → 基线 → 路径 → Bound → 杠杆是同一条线。下面按现场会碰到的诊断面展开。</p>
+<h2 id="分层诊断">分层诊断</h2>
+<h3 id="端到端请求分析">端到端请求分析</h3>
+<p>主要是做打点看每个阶段的时间，比如 3.5 之前对 TTFT 的分析。</p>
+<p><strong>API Server 层</strong></p>
+<ul>
+<li><code>api_request</code>：API 请求入口（收到 Chat Completion 请求）</li>
+<li><code>id_mapped_from_&#x3C;raw_id></code>：请求 ID 映射（raw UUID → chatcmpl-xxx）</li>
+<li><code>render_chat</code>：渲染聊天请求（参数校验 + 触发多模态渲染）</li>
+<li><code>tokenization</code> / <code>tokenization_async</code>：文本分词（Prompt → Token IDs，同步/异步）</li>
+<li><code>api_server_dispatch</code>：API Server → Engine 边界（API 层处理结束，转交引擎）</li>
+<li><code>first_token_api_yield</code>：API 层首次 yield Token（返回调用方）</li>
+</ul>
+<p><strong>多模态数据加载</strong></p>
+<ul>
+<li><code>http_download</code> / <code>http_download_async</code>：HTTP 下载图片（同步/异步）</li>
+<li><code>image_decode</code> / <code>image_decode_async</code>：图片解码（Bytes → Tensor）</li>
+<li><code>hf_multimodal_processor</code>：HF 多模态处理器（图像/视频预处理 → 模型输入）</li>
+</ul>
+<p><strong>Engine 前端</strong></p>
+<ul>
+<li><code>engine_generate</code>：引擎生成入口（<code>AsyncLLM.generate</code>）</li>
+<li><code>input_processing</code>：输入处理（<code>AsyncLLM.add_request</code>，请求参数封装）</li>
+<li><code>engine_core_dispatch</code>：引擎核心派发（<code>AsyncLLM._add_request</code>，发送到 EngineCore）</li>
+<li><code>engine_core_add_request</code>：EngineCore 接收请求并入队</li>
+<li><code>engine_core_step_start</code> / <code>engine_core_step_end</code>：EngineCore 调度步（Batch 级，每轮调度）</li>
+</ul>
+<p><strong>Scheduler（调度器）</strong></p>
+<ul>
+<li><code>scheduler_add_request</code>：调度器接收请求</li>
+<li><code>scheduler_enqueue_waiting</code>：请求进入 Waiting 队列，等待 Prefill</li>
+<li><code>scheduler_pickup_from_waiting</code>：请求从 Waiting 队列取出，被选中执行 Prefill</li>
+<li><code>scheduler_scheduled</code>：调度完成，请求被实际排入 Batch</li>
+<li><code>scheduler_encoder_scheduled</code>：多模态 Encoder 输入被排入 Batch</li>
+</ul>
+<p><strong>Model Runner（Worker 模型执行）</strong></p>
+<ul>
+<li><code>worker_model_exec_start</code> / <code>worker_model_exec_end</code>：模型执行整体起止</li>
+<li><code>worker_forward_pass_start</code> / <code>worker_forward_pass_end</code>：单次前向传播起止</li>
+<li><code>model_runner_mm_encoder_start</code> / <code>model_runner_mm_encoder_end</code>：ModelRunner 内多模态 Encoder 执行（Batch 级）</li>
+<li><code>encoder_runner_vit_start</code> / <code>encoder_runner_vit_end</code>：ViT 视觉编码器前向（Batch 级）</li>
+</ul>
+<p><strong>Sampling（采样）</strong></p>
+<ul>
+<li><code>sample_tokens</code>：采样入口（Logits → Token）</li>
+<li><code>sample_core</code>：核心采样逻辑</li>
+<li><code>grammar_bitmask</code>：结构化输出语法位掩码（JSON/Regex 约束）</li>
+<li><code>sampler_forward</code>：Sampler 前向（Penalties + Top-k/Top-p 整体处理）</li>
+<li><code>sampler_apply_logits_processors</code>：应用 Logits Processor，包括各类惩罚</li>
+<li><code>sampler_sample_topk_topp</code>：执行 Top-k/Top-p 采样</li>
+<li><code>ascend_topk_topp_sample</code>：Ascend NPU 原生 Top-k/Top-p 采样算子</li>
+</ul>
+<p><strong>Bookkeeping 与输出</strong></p>
+<ul>
+<li><code>bookkeeping_sync</code>：CPU 同步与 Token 回写，包括写 KV Cache、更新请求状态</li>
+<li><code>first_token_output</code>：OutputProcessor 检测到首个 Token 输出（TTFT 关键点）</li>
+</ul>
+<p><strong>分布式 KV 传输</strong></p>
+<ul>
+<li><code>mooncake_kv_load_start</code>：开始从 Prefill 节点加载 KV Cache（PD 分离场景）</li>
+<li><code>mooncake_kv_load_end</code>：KV Cache 加载完成</li>
+</ul>
+<p>TTFT 可以按这些点拆：进 API、预处理、分词、入队等待、Prefill 前向、采样、首 token 回传。PD 分离时再看 <code>mooncake_kv_load_*</code> 有没有挡在 Decode 开工前。路径上的阶段对照见 <a href="/posts/reasoning-framework-analysis-process-03-request-path/">请求路径</a>。</p>
+<h3 id="框架启动项与调度">框架启动项与调度</h3>
+<p>先确认能开的优化项都打开了，然后根据上面的打点信息和 profiling 信息，分析队列、P/D 比例、Continuous Batching、Prefix/KV 命中等。</p>
+<p>经常用的优化项有：</p>
+<ul>
+<li><code>--async-scheduling</code> 异步调度</li>
+<li><code>--enable-chunked-prefill</code> chunk prefill</li>
+<li><code>--long-prefill-token-threshold</code> 限制长 Prefill 单次占用，减少队头阻塞</li>
+<li><code>--enable-prefix-caching</code> 公共前缀复用</li>
+<li><code>--compilation-config</code> 图编译</li>
+</ul>
+<p>va 上还有：</p>
+<ul>
+<li>CPU 绑核：<code>export CPU_AFFINITY_CONF=1</code></li>
+<li>Context Parallel / DCP：分摊长上下文 Prefill 或 Decode KV</li>
+<li>Fine-grained TP：分别设置 LMHead、OProj、Embedding、MLP 的 TP</li>
+<li>Fused MC2：融合 MoE Dispatch、FFN、Combine 和通信</li>
+<li>FlashComm1：减少 MoE 重复计算和通信</li>
+<li>Shared Expert DP：共享专家采用 DP，降低 TP 通信</li>
+<li>Multistream Shared Expert：共享专家计算与其他计算并行</li>
+<li><code>VLLM_ASCEND_ENABLE_NZ</code>：数据转 NZ 格式</li>
+<li>EPLB：根据专家热度动态平衡专家部署</li>
+<li><code>export TASK_QUEUE_ENABLE=2</code> 开启二级流水。一级流水：框架逻辑、算子参数准备 → Task Queue；二级流水：aclnn 调用、Runtime 下发 → NPU 执行</li>
+<li><code>export PYTORCH_NPU_ALLOC_CONF=expandable_segments:True</code> 可扩展 segment，用于减少缓存碎片，降低 OOM 概率</li>
+<li><code>export HCCL_OP_EXPANSION_MODE=AIV</code> HCCL 通信走 AIV，不然走的 AI CPU</li>
+</ul>
+<p>还有其他开关可以直接读 va 的 Additional Configuration 和 environment variables。</p>
+<p>补充：vLLM-Ascend 文档写明，<code>TASK_QUEUE_ENABLE=2</code> 不能和 NPU graph capture（ACLGraph）一起用，开图时改成 <code>1</code> 或 <code>0</code> [6]。<code>HCCL_OP_EXPANSION_MODE=AIV</code> 把通信算法展开到 Vector Core；不设时常见落点是 AI CPU [6]。新版本里不少开关已经迁到 <code>--additional-config</code>，环境变量可能不再生效，以当前版本文档为准 [7]。</p>
+<h3 id="队列">队列</h3>
+<p>队列排队但是 device 利用率不足的情况，看是否有 scheduler bound。例如长短请求混在一个队列中，一个超长 Prompt 占用大量 Token Budget 和 KV Block，后面的短请求因为剩余预算不足，无法被加入当前 Batch，短请求在 waiting 中不断堆积，NPU 可能因等待调度、内存分配或阶段同步而出现空闲。</p>
+<p>对应清单里的「排队与 Scheduler」和「Batch / Continuous Batching」，见 <a href="/posts/reasoning-framework-analysis-checklist/">对照清单</a>。</p>
+<h3 id="pd-配比">PD 配比</h3>
+<p>核心思路是：先通过 1P1D 找到 Decode 满足 TPOT SLO 的最大并发，再根据该负载下 P、D 的能力差距推导配比，最后验证相邻配置。结果看单卡吞吐。</p>
+<ol>
+<li><strong>固定测试条件</strong></li>
+</ol>
+<p>固定模型、输入/输出长度、DP、TP 及调度参数。例如 P、D 均采用 DP1 TP8，测试并发为 1/4/8/16/32。</p>
+<ol start="2">
+<li><strong>使用 1P1D 找到 SLO 边界</strong></li>
+</ol>
+<p>随着并发提升，32 并发时 TPOT 到达 SLO 边界，因此选择并发 32 作为 P/D 配比分析的目标负载。</p>
+<p>Decode 能力计算：</p>
+<span class="katex-display"><span class="katex"><span class="katex-mathml"><math xmlns="http://www.w3.org/1998/Math/MathML" display="block"><semantics><mrow><mrow><mi mathvariant="normal">D</mi><mtext> </mtext><mi mathvariant="normal">Q</mi><mi mathvariant="normal">P</mi><mi mathvariant="normal">S</mi></mrow><mo>=</mo><mfrac><mtext>并发数</mtext><mrow><mrow><mi mathvariant="normal">T</mi><mi mathvariant="normal">P</mi><mi mathvariant="normal">O</mi><mi mathvariant="normal">T</mi></mrow><mo>×</mo><mtext>输出长度</mtext><mo>×</mo><mtext>卡数</mtext></mrow></mfrac></mrow><annotation encoding="application/x-tex">\mathrm{D\ QPS} = \frac{\text{并发数}}{\mathrm{TPOT} \times \text{输出长度} \times \text{卡数}}</annotation></semantics></math></span><span class="katex-html" aria-hidden="true"><span class="base"><span class="strut" style="height:0.8778em;vertical-align:-0.1944em;"></span><span class="mord"><span class="mord mathrm">D</span><span class="mspace"> </span><span class="mord mathrm">QPS</span></span><span class="mspace" style="margin-right:0.2778em;"></span><span class="mrel">=</span><span class="mspace" style="margin-right:0.2778em;"></span></span><span class="base"><span class="strut" style="height:2.1297em;vertical-align:-0.7693em;"></span><span class="mord"><span class="mopen nulldelimiter"></span><span class="mfrac"><span class="vlist-t vlist-t2"><span class="vlist-r"><span class="vlist" style="height:1.3603em;"><span style="top:-2.314em;"><span class="pstrut" style="height:3em;"></span><span class="mord"><span class="mord"><span class="mord mathrm">TPOT</span></span><span class="mspace" style="margin-right:0.2222em;"></span><span class="mbin">×</span><span class="mspace" style="margin-right:0.2222em;"></span><span class="mord text"><span class="mord cjk_fallback">输出长度</span></span><span class="mspace" style="margin-right:0.2222em;"></span><span class="mbin">×</span><span class="mspace" style="margin-right:0.2222em;"></span><span class="mord text"><span class="mord cjk_fallback">卡数</span></span></span></span><span style="top:-3.23em;"><span class="pstrut" style="height:3em;"></span><span class="frac-line" style="border-bottom-width:0.04em;"></span></span><span style="top:-3.677em;"><span class="pstrut" style="height:3em;"></span><span class="mord"><span class="mord text"><span class="mord cjk_fallback">并发数</span></span></span></span></span><span class="vlist-s">​</span></span><span class="vlist-r"><span class="vlist" style="height:0.7693em;"><span></span></span></span></span></span><span class="mclose nulldelimiter"></span></span></span></span></span></span>
+<p>本次测试中：</p>
+<span class="katex-display"><span class="katex"><span class="katex-mathml"><math xmlns="http://www.w3.org/1998/Math/MathML" display="block"><semantics><mrow><mrow><mi mathvariant="normal">D</mi><mtext> </mtext><mi mathvariant="normal">Q</mi><mi mathvariant="normal">P</mi><mi mathvariant="normal">S</mi></mrow><mo>=</mo><mfrac><mn>32</mn><mrow><mn>0.016</mn><mo>×</mo><mn>1000</mn><mo>×</mo><mn>8</mn></mrow></mfrac><mo>≈</mo><mn>0.25</mn></mrow><annotation encoding="application/x-tex">\mathrm{D\ QPS} = \frac{32}{0.016 \times 1000 \times 8} \approx 0.25</annotation></semantics></math></span><span class="katex-html" aria-hidden="true"><span class="base"><span class="strut" style="height:0.8778em;vertical-align:-0.1944em;"></span><span class="mord"><span class="mord mathrm">D</span><span class="mspace"> </span><span class="mord mathrm">QPS</span></span><span class="mspace" style="margin-right:0.2778em;"></span><span class="mrel">=</span><span class="mspace" style="margin-right:0.2778em;"></span></span><span class="base"><span class="strut" style="height:2.0908em;vertical-align:-0.7693em;"></span><span class="mord"><span class="mopen nulldelimiter"></span><span class="mfrac"><span class="vlist-t vlist-t2"><span class="vlist-r"><span class="vlist" style="height:1.3214em;"><span style="top:-2.314em;"><span class="pstrut" style="height:3em;"></span><span class="mord"><span class="mord">0.016</span><span class="mspace" style="margin-right:0.2222em;"></span><span class="mbin">×</span><span class="mspace" style="margin-right:0.2222em;"></span><span class="mord">1000</span><span class="mspace" style="margin-right:0.2222em;"></span><span class="mbin">×</span><span class="mspace" style="margin-right:0.2222em;"></span><span class="mord">8</span></span></span><span style="top:-3.23em;"><span class="pstrut" style="height:3em;"></span><span class="frac-line" style="border-bottom-width:0.04em;"></span></span><span style="top:-3.677em;"><span class="pstrut" style="height:3em;"></span><span class="mord"><span class="mord">32</span></span></span></span><span class="vlist-s">​</span></span><span class="vlist-r"><span class="vlist" style="height:0.7693em;"><span></span></span></span></span></span><span class="mclose nulldelimiter"></span></span><span class="mspace" style="margin-right:0.2778em;"></span><span class="mrel">≈</span><span class="mspace" style="margin-right:0.2778em;"></span></span><span class="base"><span class="strut" style="height:0.6444em;"></span><span class="mord">0.25</span></span></span></span></span>
+<p>Prefill 能力使用 TTFT 近似计算：</p>
+<span class="katex-display"><span class="katex"><span class="katex-mathml"><math xmlns="http://www.w3.org/1998/Math/MathML" display="block"><semantics><mrow><mrow><mi mathvariant="normal">P</mi><mtext> </mtext><mi mathvariant="normal">Q</mi><mi mathvariant="normal">P</mi><mi mathvariant="normal">S</mi></mrow><mo>=</mo><mfrac><mn>1</mn><mrow><mrow><mi mathvariant="normal">T</mi><mi mathvariant="normal">T</mi><mi mathvariant="normal">F</mi><mi mathvariant="normal">T</mi></mrow><mo>×</mo><mtext>卡数</mtext></mrow></mfrac></mrow><annotation encoding="application/x-tex">\mathrm{P\ QPS} = \frac{1}{\mathrm{TTFT} \times \text{卡数}}</annotation></semantics></math></span><span class="katex-html" aria-hidden="true"><span class="base"><span class="strut" style="height:0.8778em;vertical-align:-0.1944em;"></span><span class="mord"><span class="mord mathrm">P</span><span class="mspace"> </span><span class="mord mathrm">QPS</span></span><span class="mspace" style="margin-right:0.2778em;"></span><span class="mrel">=</span><span class="mspace" style="margin-right:0.2778em;"></span></span><span class="base"><span class="strut" style="height:2.0908em;vertical-align:-0.7693em;"></span><span class="mord"><span class="mopen nulldelimiter"></span><span class="mfrac"><span class="vlist-t vlist-t2"><span class="vlist-r"><span class="vlist" style="height:1.3214em;"><span style="top:-2.314em;"><span class="pstrut" style="height:3em;"></span><span class="mord"><span class="mord"><span class="mord mathrm">TTFT</span></span><span class="mspace" style="margin-right:0.2222em;"></span><span class="mbin">×</span><span class="mspace" style="margin-right:0.2222em;"></span><span class="mord text"><span class="mord cjk_fallback">卡数</span></span></span></span><span style="top:-3.23em;"><span class="pstrut" style="height:3em;"></span><span class="frac-line" style="border-bottom-width:0.04em;"></span></span><span style="top:-3.677em;"><span class="pstrut" style="height:3em;"></span><span class="mord"><span class="mord">1</span></span></span></span><span class="vlist-s">​</span></span><span class="vlist-r"><span class="vlist" style="height:0.7693em;"><span></span></span></span></span></span><span class="mclose nulldelimiter"></span></span></span></span></span></span>
+<p>并发 32 时：</p>
+<span class="katex-display"><span class="katex"><span class="katex-mathml"><math xmlns="http://www.w3.org/1998/Math/MathML" display="block"><semantics><mrow><mrow><mi mathvariant="normal">P</mi><mtext> </mtext><mi mathvariant="normal">Q</mi><mi mathvariant="normal">P</mi><mi mathvariant="normal">S</mi></mrow><mo>=</mo><mfrac><mn>1</mn><mrow><mn>2.269</mn><mo>×</mo><mn>8</mn></mrow></mfrac><mo>≈</mo><mn>0.055</mn></mrow><annotation encoding="application/x-tex">\mathrm{P\ QPS} = \frac{1}{2.269 \times 8} \approx 0.055</annotation></semantics></math></span><span class="katex-html" aria-hidden="true"><span class="base"><span class="strut" style="height:0.8778em;vertical-align:-0.1944em;"></span><span class="mord"><span class="mord mathrm">P</span><span class="mspace"> </span><span class="mord mathrm">QPS</span></span><span class="mspace" style="margin-right:0.2778em;"></span><span class="mrel">=</span><span class="mspace" style="margin-right:0.2778em;"></span></span><span class="base"><span class="strut" style="height:2.0908em;vertical-align:-0.7693em;"></span><span class="mord"><span class="mopen nulldelimiter"></span><span class="mfrac"><span class="vlist-t vlist-t2"><span class="vlist-r"><span class="vlist" style="height:1.3214em;"><span style="top:-2.314em;"><span class="pstrut" style="height:3em;"></span><span class="mord"><span class="mord">2.269</span><span class="mspace" style="margin-right:0.2222em;"></span><span class="mbin">×</span><span class="mspace" style="margin-right:0.2222em;"></span><span class="mord">8</span></span></span><span style="top:-3.23em;"><span class="pstrut" style="height:3em;"></span><span class="frac-line" style="border-bottom-width:0.04em;"></span></span><span style="top:-3.677em;"><span class="pstrut" style="height:3em;"></span><span class="mord"><span class="mord">1</span></span></span></span><span class="vlist-s">​</span></span><span class="vlist-r"><span class="vlist" style="height:0.7693em;"><span></span></span></span></span></span><span class="mclose nulldelimiter"></span></span><span class="mspace" style="margin-right:0.2778em;"></span><span class="mrel">≈</span><span class="mspace" style="margin-right:0.2778em;"></span></span><span class="base"><span class="strut" style="height:0.6444em;"></span><span class="mord">0.055</span></span></span></span></span>
+<p>因此：</p>
+<span class="katex-display"><span class="katex"><span class="katex-mathml"><math xmlns="http://www.w3.org/1998/Math/MathML" display="block"><semantics><mrow><mfrac><mrow><mi mathvariant="normal">D</mi><mtext> </mtext><mi mathvariant="normal">Q</mi><mi mathvariant="normal">P</mi><mi mathvariant="normal">S</mi></mrow><mrow><mi mathvariant="normal">P</mi><mtext> </mtext><mi mathvariant="normal">Q</mi><mi mathvariant="normal">P</mi><mi mathvariant="normal">S</mi></mrow></mfrac><mo>≈</mo><mfrac><mn>0.25</mn><mn>0.055</mn></mfrac><mo>≈</mo><mn>4.5</mn></mrow><annotation encoding="application/x-tex">\frac{\mathrm{D\ QPS}}{\mathrm{P\ QPS}} \approx \frac{0.25}{0.055} \approx 4.5</annotation></semantics></math></span><span class="katex-html" aria-hidden="true"><span class="base"><span class="strut" style="height:2.2408em;vertical-align:-0.8804em;"></span><span class="mord"><span class="mopen nulldelimiter"></span><span class="mfrac"><span class="vlist-t vlist-t2"><span class="vlist-r"><span class="vlist" style="height:1.3603em;"><span style="top:-2.314em;"><span class="pstrut" style="height:3em;"></span><span class="mord"><span class="mord"><span class="mord mathrm">P</span><span class="mspace"> </span><span class="mord mathrm">QPS</span></span></span></span><span style="top:-3.23em;"><span class="pstrut" style="height:3em;"></span><span class="frac-line" style="border-bottom-width:0.04em;"></span></span><span style="top:-3.677em;"><span class="pstrut" style="height:3em;"></span><span class="mord"><span class="mord"><span class="mord mathrm">D</span><span class="mspace"> </span><span class="mord mathrm">QPS</span></span></span></span></span><span class="vlist-s">​</span></span><span class="vlist-r"><span class="vlist" style="height:0.8804em;"><span></span></span></span></span></span><span class="mclose nulldelimiter"></span></span><span class="mspace" style="margin-right:0.2778em;"></span><span class="mrel">≈</span><span class="mspace" style="margin-right:0.2778em;"></span></span><span class="base"><span class="strut" style="height:2.0074em;vertical-align:-0.686em;"></span><span class="mord"><span class="mopen nulldelimiter"></span><span class="mfrac"><span class="vlist-t vlist-t2"><span class="vlist-r"><span class="vlist" style="height:1.3214em;"><span style="top:-2.314em;"><span class="pstrut" style="height:3em;"></span><span class="mord"><span class="mord">0.055</span></span></span><span style="top:-3.23em;"><span class="pstrut" style="height:3em;"></span><span class="frac-line" style="border-bottom-width:0.04em;"></span></span><span style="top:-3.677em;"><span class="pstrut" style="height:3em;"></span><span class="mord"><span class="mord">0.25</span></span></span></span><span class="vlist-s">​</span></span><span class="vlist-r"><span class="vlist" style="height:0.686em;"><span></span></span></span></span></span><span class="mclose nulldelimiter"></span></span><span class="mspace" style="margin-right:0.2778em;"></span><span class="mrel">≈</span><span class="mspace" style="margin-right:0.2778em;"></span></span><span class="base"><span class="strut" style="height:0.6444em;"></span><span class="mord">4.5</span></span></span></span></span>
+<p>初步判断需要约 4 个 Prefill 实例匹配 1 个 Decode 实例，即候选配比为 4P1D。</p>
+<ol start="3">
+<li><strong>验证 3P1D 和 4P1D</strong></li>
+</ol>
+<p>3P1D，并发 32 时：</p>
+<span class="katex-display"><span class="katex"><span class="katex-mathml"><math xmlns="http://www.w3.org/1998/Math/MathML" display="block"><semantics><mrow><mrow><mi mathvariant="normal">T</mi><mi mathvariant="normal">T</mi><mi mathvariant="normal">F</mi><mi mathvariant="normal">T</mi></mrow><mo>=</mo><mn>641</mn><mtext> </mtext><mrow><mi mathvariant="normal">m</mi><mi mathvariant="normal">s</mi></mrow><mo separator="true">,</mo><mspace width="1em"></mspace><mrow><mi mathvariant="normal">T</mi><mi mathvariant="normal">P</mi><mi mathvariant="normal">O</mi><mi mathvariant="normal">T</mi></mrow><mo>=</mo><mn>16</mn><mtext> </mtext><mrow><mi mathvariant="normal">m</mi><mi mathvariant="normal">s</mi></mrow><mo separator="true">,</mo><mspace width="1em"></mspace><mrow><mi mathvariant="normal">P</mi><mtext> </mtext><mi mathvariant="normal">Q</mi><mi mathvariant="normal">P</mi><mi mathvariant="normal">S</mi></mrow><mo>=</mo><mfrac><mn>1</mn><mrow><mn>0.641</mn><mo>×</mo><mn>8</mn></mrow></mfrac><mo>≈</mo><mn>0.195</mn><mo separator="true">,</mo><mspace width="1em"></mspace><mrow><mi mathvariant="normal">D</mi><mtext> </mtext><mi mathvariant="normal">Q</mi><mi mathvariant="normal">P</mi><mi mathvariant="normal">S</mi></mrow><mo>≈</mo><mn>0.25</mn></mrow><annotation encoding="application/x-tex">\mathrm{TTFT} = 641\,\mathrm{ms},\quad \mathrm{TPOT} = 16\,\mathrm{ms},\quad \mathrm{P\ QPS} = \frac{1}{0.641 \times 8} \approx 0.195,\quad \mathrm{D\ QPS} \approx 0.25</annotation></semantics></math></span><span class="katex-html" aria-hidden="true"><span class="base"><span class="strut" style="height:0.6833em;"></span><span class="mord"><span class="mord mathrm">TTFT</span></span><span class="mspace" style="margin-right:0.2778em;"></span><span class="mrel">=</span><span class="mspace" style="margin-right:0.2778em;"></span></span><span class="base"><span class="strut" style="height:0.8778em;vertical-align:-0.1944em;"></span><span class="mord">641</span><span class="mspace" style="margin-right:0.1667em;"></span><span class="mord"><span class="mord mathrm">ms</span></span><span class="mpunct">,</span><span class="mspace" style="margin-right:1em;"></span><span class="mspace" style="margin-right:0.1667em;"></span><span class="mord"><span class="mord mathrm">TPOT</span></span><span class="mspace" style="margin-right:0.2778em;"></span><span class="mrel">=</span><span class="mspace" style="margin-right:0.2778em;"></span></span><span class="base"><span class="strut" style="height:0.8778em;vertical-align:-0.1944em;"></span><span class="mord">16</span><span class="mspace" style="margin-right:0.1667em;"></span><span class="mord"><span class="mord mathrm">ms</span></span><span class="mpunct">,</span><span class="mspace" style="margin-right:1em;"></span><span class="mspace" style="margin-right:0.1667em;"></span><span class="mord"><span class="mord mathrm">P</span><span class="mspace"> </span><span class="mord mathrm">QPS</span></span><span class="mspace" style="margin-right:0.2778em;"></span><span class="mrel">=</span><span class="mspace" style="margin-right:0.2778em;"></span></span><span class="base"><span class="strut" style="height:2.0908em;vertical-align:-0.7693em;"></span><span class="mord"><span class="mopen nulldelimiter"></span><span class="mfrac"><span class="vlist-t vlist-t2"><span class="vlist-r"><span class="vlist" style="height:1.3214em;"><span style="top:-2.314em;"><span class="pstrut" style="height:3em;"></span><span class="mord"><span class="mord">0.641</span><span class="mspace" style="margin-right:0.2222em;"></span><span class="mbin">×</span><span class="mspace" style="margin-right:0.2222em;"></span><span class="mord">8</span></span></span><span style="top:-3.23em;"><span class="pstrut" style="height:3em;"></span><span class="frac-line" style="border-bottom-width:0.04em;"></span></span><span style="top:-3.677em;"><span class="pstrut" style="height:3em;"></span><span class="mord"><span class="mord">1</span></span></span></span><span class="vlist-s">​</span></span><span class="vlist-r"><span class="vlist" style="height:0.7693em;"><span></span></span></span></span></span><span class="mclose nulldelimiter"></span></span><span class="mspace" style="margin-right:0.2778em;"></span><span class="mrel">≈</span><span class="mspace" style="margin-right:0.2778em;"></span></span><span class="base"><span class="strut" style="height:0.8778em;vertical-align:-0.1944em;"></span><span class="mord">0.195</span><span class="mpunct">,</span><span class="mspace" style="margin-right:1em;"></span><span class="mspace" style="margin-right:0.1667em;"></span><span class="mord"><span class="mord mathrm">D</span><span class="mspace"> </span><span class="mord mathrm">QPS</span></span><span class="mspace" style="margin-right:0.2778em;"></span><span class="mrel">≈</span><span class="mspace" style="margin-right:0.2778em;"></span></span><span class="base"><span class="strut" style="height:0.6444em;"></span><span class="mord">0.25</span></span></span></span></span>
+<p>3P1D 已经满足 TTFT 和 TPOT SLO，但 P、D 能力仍存在一定差距。</p>
+<p>4P1D，并发 32 时：</p>
+<span class="katex-display"><span class="katex"><span class="katex-mathml"><math xmlns="http://www.w3.org/1998/Math/MathML" display="block"><semantics><mrow><mrow><mi mathvariant="normal">T</mi><mi mathvariant="normal">T</mi><mi mathvariant="normal">F</mi><mi mathvariant="normal">T</mi></mrow><mo>=</mo><mn>573</mn><mtext> </mtext><mrow><mi mathvariant="normal">m</mi><mi mathvariant="normal">s</mi></mrow><mo separator="true">,</mo><mspace width="1em"></mspace><mrow><mi mathvariant="normal">T</mi><mi mathvariant="normal">P</mi><mi mathvariant="normal">O</mi><mi mathvariant="normal">T</mi></mrow><mo>=</mo><mn>16</mn><mtext> </mtext><mrow><mi mathvariant="normal">m</mi><mi mathvariant="normal">s</mi></mrow><mo separator="true">,</mo><mspace width="1em"></mspace><mrow><mi mathvariant="normal">P</mi><mtext> </mtext><mi mathvariant="normal">Q</mi><mi mathvariant="normal">P</mi><mi mathvariant="normal">S</mi></mrow><mo>≈</mo><mn>0.218</mn><mo separator="true">,</mo><mspace width="1em"></mspace><mrow><mi mathvariant="normal">D</mi><mtext> </mtext><mi mathvariant="normal">Q</mi><mi mathvariant="normal">P</mi><mi mathvariant="normal">S</mi></mrow><mo>≈</mo><mn>0.25</mn></mrow><annotation encoding="application/x-tex">\mathrm{TTFT} = 573\,\mathrm{ms},\quad \mathrm{TPOT} = 16\,\mathrm{ms},\quad \mathrm{P\ QPS} \approx 0.218,\quad \mathrm{D\ QPS} \approx 0.25</annotation></semantics></math></span><span class="katex-html" aria-hidden="true"><span class="base"><span class="strut" style="height:0.6833em;"></span><span class="mord"><span class="mord mathrm">TTFT</span></span><span class="mspace" style="margin-right:0.2778em;"></span><span class="mrel">=</span><span class="mspace" style="margin-right:0.2778em;"></span></span><span class="base"><span class="strut" style="height:0.8778em;vertical-align:-0.1944em;"></span><span class="mord">573</span><span class="mspace" style="margin-right:0.1667em;"></span><span class="mord"><span class="mord mathrm">ms</span></span><span class="mpunct">,</span><span class="mspace" style="margin-right:1em;"></span><span class="mspace" style="margin-right:0.1667em;"></span><span class="mord"><span class="mord mathrm">TPOT</span></span><span class="mspace" style="margin-right:0.2778em;"></span><span class="mrel">=</span><span class="mspace" style="margin-right:0.2778em;"></span></span><span class="base"><span class="strut" style="height:0.8778em;vertical-align:-0.1944em;"></span><span class="mord">16</span><span class="mspace" style="margin-right:0.1667em;"></span><span class="mord"><span class="mord mathrm">ms</span></span><span class="mpunct">,</span><span class="mspace" style="margin-right:1em;"></span><span class="mspace" style="margin-right:0.1667em;"></span><span class="mord"><span class="mord mathrm">P</span><span class="mspace"> </span><span class="mord mathrm">QPS</span></span><span class="mspace" style="margin-right:0.2778em;"></span><span class="mrel">≈</span><span class="mspace" style="margin-right:0.2778em;"></span></span><span class="base"><span class="strut" style="height:0.8778em;vertical-align:-0.1944em;"></span><span class="mord">0.218</span><span class="mpunct">,</span><span class="mspace" style="margin-right:1em;"></span><span class="mspace" style="margin-right:0.1667em;"></span><span class="mord"><span class="mord mathrm">D</span><span class="mspace"> </span><span class="mord mathrm">QPS</span></span><span class="mspace" style="margin-right:0.2778em;"></span><span class="mrel">≈</span><span class="mspace" style="margin-right:0.2778em;"></span></span><span class="base"><span class="strut" style="height:0.6444em;"></span><span class="mord">0.25</span></span></span></span></span>
+<p>4P1D 下 P、D 能力更加接近，测试结果与理论估算基本一致。</p>
+<ol start="4">
+<li><strong>配比结论</strong></li>
+</ol>
+<ul>
+<li>3P1D 已经满足并发 32 下的 SLO，资源效率更高。</li>
+<li>4P1D 的 P/D 能力更加均衡，TTFT 余量更大。</li>
+<li>资源优先可选择 3P1D，稳定性和突发流量余量优先可选择 4P1D。</li>
+</ul>
+<ol start="5">
+<li><strong>TP 缩减验证</strong></li>
+</ol>
+<p>配比定下来之后，再看能不能把 TP 降下来。单卡 KV 变大、AllReduce 变轻时，同样 SLO 下单卡吞吐可能更高。仓库里 Qwen3.5-122B 从 TP8 收到 TP4 的例子见 <a href="/posts/parallelism-learning-03-vllm/">parallelism-learning/03-vllm.md</a>。</p>
+<p>补充：这里的 P QPS 用 <span class="katex"><span class="katex-mathml"><math xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mn>1</mn><mi mathvariant="normal">/</mi><mo stretchy="false">(</mo><mrow><mi mathvariant="normal">T</mi><mi mathvariant="normal">T</mi><mi mathvariant="normal">F</mi><mi mathvariant="normal">T</mi></mrow><mo>×</mo><mtext>卡数</mtext><mo stretchy="false">)</mo></mrow><annotation encoding="application/x-tex">1/(\mathrm{TTFT}\times\text{卡数})</annotation></semantics></math></span><span class="katex-html" aria-hidden="true"><span class="base"><span class="strut" style="height:1em;vertical-align:-0.25em;"></span><span class="mord">1/</span><span class="mopen">(</span><span class="mord"><span class="mord mathrm">TTFT</span></span><span class="mspace" style="margin-right:0.2222em;"></span><span class="mbin">×</span><span class="mspace" style="margin-right:0.2222em;"></span></span><span class="base"><span class="strut" style="height:1em;vertical-align:-0.25em;"></span><span class="mord text"><span class="mord cjk_fallback">卡数</span></span><span class="mclose">)</span></span></span></span>，把 TTFT 近似成单请求 Prefill 占用。并发升高后 Prefill 会排队，TTFT 里含等待，这个近似会偏保守。D QPS 用 <span class="katex"><span class="katex-mathml"><math xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mrow><mi mathvariant="normal">T</mi><mi mathvariant="normal">P</mi><mi mathvariant="normal">O</mi><mi mathvariant="normal">T</mi></mrow><mo>×</mo><mtext>输出长度</mtext></mrow><annotation encoding="application/x-tex">\mathrm{TPOT}\times\text{输出长度}</annotation></semantics></math></span><span class="katex-html" aria-hidden="true"><span class="base"><span class="strut" style="height:0.7667em;vertical-align:-0.0833em;"></span><span class="mord"><span class="mord mathrm">TPOT</span></span><span class="mspace" style="margin-right:0.2222em;"></span><span class="mbin">×</span><span class="mspace" style="margin-right:0.2222em;"></span></span><span class="base"><span class="strut" style="height:0.6833em;"></span><span class="mord text"><span class="mord cjk_fallback">输出长度</span></span></span></span></span> 估一条请求占住 Decode 的时间。两边都除以卡数，得到的是单卡能力，配比按实例数来读。</p>
+<h3 id="并行和通信">并行和通信</h3>
+<p>先通过 Profiling 判断通信是否成为瓶颈，重点观察 AllReduce、AllGather、ReduceScatter、AllToAll 和 KV Transfer 的耗时占比、Rank 间差异，以及通信与计算是否实现重叠。</p>
+<p>根据模型规模、并发和节点拓扑选择并行方式，避免通信占比上升无法和计算掩盖导致性能下降。</p>
+<p>例如 Fused MC2、FlashComm1、FlashComm2、Shared Expert DP、Multistream Shared Expert、layer 的 KV Transfer Overlap 都是值得关注的点。</p>
+<p>现在直接把 profiling 丢给 Agent 更方便。</p>
+<h3 id="内核优化">内核优化</h3>
+<p>先从 Profiling 中找出耗时最高、调用次数最多的算子，再判断瓶颈属于计算、访存还是 Launch 开销，优先优化端到端占比高的部分。需要加好的 HPC 基础和能力。</p>
+<ul>
+<li>ACLGraph：通过 <code>FULL_DECODE_ONLY</code> 或 Piecewise Graph 减少 Decode 阶段的算子下发开销。</li>
+<li>融合算子：融合 RMSNorm、Quant、SwiGLU、Residual Add 等连续操作，减少 Kernel Launch 和中间数据读写。</li>
+<li>消除冗余算子：减少重复 Transpose、Cast、Reshape、Zero-like 和同步操作。</li>
+</ul>
+<p>调优上一般交给写算子的专家：</p>
+<ul>
+<li>Attention：关注 Flash Attention、Paged Attention、MLA、GatedDeltaNet 等算子效率。</li>
+<li>GEMM/MoE：关注小 Shape GEMM、Grouped GEMM、AGMM、Dispatch/Combine 和专家负载。</li>
+<li>Sampling：优化 Top-k/Top-p、Penalty、Logprob 和投机解码验证算子。</li>
+<li>量化算子：使用 W8A8/W4A8、动态量化及融合反量化，减少计算量和访存。</li>
+<li>数据布局：通过 Weight NZ、KV NZ 或预转置缓存，减少运行时格式转换。</li>
+</ul>
+<p>融合模式和验收见 <a href="/posts/reasoning-framework-analysis-fusion/">fusion</a>。</p>
+<h2 id="其他">其他</h2>
+<p>此外还有内存问题、精度问题比较难搞。内存目前只遇到两种：一种是 OOM，一种是长稳运行有泄露、内存使用一直增加。精度问题是精度数据集测试掉点。</p>
+<p>这类问题一般都是引入优化点导致的，最好在每天加入优化点后测一下精度，内存一直增加一般隔几天晚上挂个长稳。尽量在优化中同步发现问题。</p>
+<h3 id="精度分析">精度分析</h3>
+<p>先开确定性计算 [8]：</p>
+<pre class="astro-code astro-code-themes github-light github-dark-dimmed" style="background-color:#fff;--shiki-dark-bg:#22272e;color:#24292e;--shiki-dark:#adbac7; overflow-x: auto;" tabindex="0" data-language="bash"><code><span class="line"><span style="color:#D73A49;--shiki-dark:#F47067">export</span><span style="color:#24292E;--shiki-dark:#ADBAC7"> HCCL_DETERMINISTIC</span><span style="color:#D73A49;--shiki-dark:#F47067">=</span><span style="color:#24292E;--shiki-dark:#ADBAC7">true</span></span>
+<span class="line"><span style="color:#D73A49;--shiki-dark:#F47067">export</span><span style="color:#24292E;--shiki-dark:#ADBAC7"> CLOSE_MATMUL_K_SHIFT</span><span style="color:#D73A49;--shiki-dark:#F47067">=</span><span style="color:#005CC5;--shiki-dark:#6CB6FF">1</span></span></code></pre>
+<p>有个工具可用，但是难用的一批：</p>
+<p><a href="https://clouddevops.huawei.com/domains/48585/wiki/6809/WIKI2025121501293">https://clouddevops.huawei.com/domains/48585/wiki/6809/WIKI2025121501293</a></p>
+<h3 id="内存分析">内存分析</h3>
+<p>只能全量搜索时，把图关掉，然后用下面的工具可以方便查看 OOM 位置。</p>
+<p>结果可视化网站：<a href="https://docs.pytorch.org/memory_viz">https://docs.pytorch.org/memory_viz</a></p>
+<p><code>_compute_kv_cache_bytes</code> 是 <code>npu_worker.py</code> 下控制 <code>dummy_run</code> 前的代码，这里控制要生成多少 KV cache。定位到这里存在 OOM，用 memory snapshot 工具分析。将代码插入到 forward 之前和之后。</p>
+<pre class="astro-code astro-code-themes github-light github-dark-dimmed" style="background-color:#fff;--shiki-dark-bg:#22272e;color:#24292e;--shiki-dark:#adbac7; overflow-x: auto;" tabindex="0" data-language="python"><code><span class="line"><span style="color:#24292E;--shiki-dark:#ADBAC7">torch_npu.npu.memory._record_memory_history(</span></span>
+<span class="line"><span style="color:#E36209;--shiki-dark:#F69D50">    enabled</span><span style="color:#D73A49;--shiki-dark:#F47067">=</span><span style="color:#032F62;--shiki-dark:#96D0FF">"all"</span><span style="color:#24292E;--shiki-dark:#ADBAC7">,</span></span>
+<span class="line"><span style="color:#E36209;--shiki-dark:#F69D50">    context</span><span style="color:#D73A49;--shiki-dark:#F47067">=</span><span style="color:#032F62;--shiki-dark:#96D0FF">"all"</span><span style="color:#24292E;--shiki-dark:#ADBAC7">,</span></span>
+<span class="line"><span style="color:#E36209;--shiki-dark:#F69D50">    stacks</span><span style="color:#D73A49;--shiki-dark:#F47067">=</span><span style="color:#032F62;--shiki-dark:#96D0FF">"all"</span><span style="color:#24292E;--shiki-dark:#ADBAC7">,</span></span>
+<span class="line"><span style="color:#E36209;--shiki-dark:#F69D50">    max_entries</span><span style="color:#D73A49;--shiki-dark:#F47067">=</span><span style="color:#005CC5;--shiki-dark:#6CB6FF">9223372036854775807</span><span style="color:#24292E;--shiki-dark:#ADBAC7">,</span></span>
+<span class="line"><span style="color:#E36209;--shiki-dark:#F69D50">    device</span><span style="color:#D73A49;--shiki-dark:#F47067">=</span><span style="color:#005CC5;--shiki-dark:#6CB6FF">None</span><span style="color:#24292E;--shiki-dark:#ADBAC7">,</span></span>
+<span class="line"><span style="color:#24292E;--shiki-dark:#ADBAC7">)</span></span></code></pre>
+<ul>
+<li><code>enabled</code>（<code>None</code> / <code>"state"</code> / <code>"all"</code>，可选），默认为 <code>"all"</code>。<code>None</code> 禁用记录内存历史；<code>"state"</code> 保留当前分配内存的信息；<code>"all"</code> 另外保留所有 alloc/free 调用的历史记录。</li>
+<li><code>context</code>（<code>None</code> / <code>"state"</code> / <code>"alloc"</code> / <code>"all"</code>，可选），默认为 <code>"all"</code>。<code>None</code> 不记录任何回溯；<code>"state"</code> 记录当前分配内存的回溯；<code>"alloc"</code> 另外保留 alloc 调用的回溯；<code>"all"</code> 另外保留 free 调用的回溯。</li>
+<li><code>stacks</code>（<code>"python"</code> / <code>"all"</code>，可选），默认为 <code>"all"</code>。<code>"python"</code> 包括 Python、FrameScript 和 traceback 中的回溯；<code>"all"</code> 另外包括 C++ 框架。</li>
+<li><code>max_entries</code>（int，可选）：在记录的历史记录中保留最多 <code>max_entries</code> 的 alloc/free 事件。</li>
+</ul>
+<p>P 节点 OOM 了，可以看到分配内存随时间的情况。切换 Allocator state history 可以看到哪一行引起了 OOM。D 节点没爆内存，走到最后的分支。</p>
+<p>原文配图未随笔记附上。看图时按这个顺序：先看时间轴上分配是否持续爬升，再切到 Allocator state history，对上触发 OOM 的那一行。</p>
+<h2 id="工程师和智能体">工程师和智能体</h2>
+<p>工程师承担三项关键职责：</p>
+<ol>
+<li>定义优化目标和系统约束</li>
+<li>构建智能体可直接使用的反馈环境</li>
+<li>审查涉及系统架构、异步并发和生产风险的关键变更</li>
+</ol>
+<p>在此框架下，智能体提出假设、实施变更并运行实验，然后利用反馈来保留、修改或放弃其当前方法。正确性、稳定性和端到端性能共同构成最终的验收标准。</p>
+<p>下一篇：<a href="/posts/reasoning-framework-analysis-notes-04-deepinfer-balance/">DeepInfer 均衡与缓存</a>。</p>
+<h2 id="参考文献">参考文献</h2>
+<p>[6] vLLM Ascend. Performance optimization and tuning. <a href="https://github.com/vllm-project/vllm-ascend/blob/main/docs/source/developer_guide/performance_and_debug/optimization_and_tuning.md">https://github.com/vllm-project/vllm-ascend/blob/main/docs/source/developer_guide/performance_and_debug/optimization_and_tuning.md</a></p>
+<p>[7] vLLM Ascend. Additional Configuration. <a href="https://github.com/vllm-project/vllm-ascend/blob/main/docs/source/user_guide/configuration/additional_config.md">https://github.com/vllm-project/vllm-ascend/blob/main/docs/source/user_guide/configuration/additional_config.md</a></p>
+<p>[8] 华为 3MS. 确定性计算相关说明. <a href="https://3ms.huawei.com/km/blogs/details/21281257">https://3ms.huawei.com/km/blogs/details/21281257</a></p> </div> </article>  </main> <footer class="site-footer">© 2026 caocheng</footer> </div> <script>
+      (function () {
+        var button = document.getElementById('theme-toggle');
+        if (!button) return;
+        var colors = { light: '#f4f0e8', dark: '#141210' };
+        var sync = function (theme) {
+          document.documentElement.dataset.theme = theme;
+          localStorage.setItem('theme', theme);
+          button.setAttribute('aria-pressed', theme === 'dark' ? 'true' : 'false');
+          var meta = document.querySelector('meta[name="theme-color"]');
+          if (meta) meta.setAttribute('content', colors[theme]);
+        };
+        button.addEventListener('click', function () {
+          var next = document.documentElement.dataset.theme === 'dark' ? 'light' : 'dark';
+          sync(next);
+        });
+      })();
+    </script> </body> </html> <script type="module" src="/_astro/_slug_.astro_astro_type_script_index_0_lang.Dj5ilyM3.js"></script>

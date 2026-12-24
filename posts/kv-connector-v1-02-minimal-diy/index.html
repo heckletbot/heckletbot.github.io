@@ -1,0 +1,296 @@
+<!DOCTYPE html><html lang="zh-CN"> <head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>自己实现一个最简单的 KV Connector · Pinocchio</title><meta name="description" content="分三级。每一级都能单独跑；不要一上来写 RDMA。"><meta name="author" content="caocheng"><meta name="theme-color" content="#f4f0e8"><link rel="canonical" href="https://heckletbot.github.io/posts/kv-connector-v1-02-minimal-diy/"><link rel="icon" href="/favicon.svg" type="image/svg+xml"><meta property="og:type" content="article"><meta property="og:title" content="自己实现一个最简单的 KV Connector · Pinocchio"><meta property="og:description" content="分三级。每一级都能单独跑；不要一上来写 RDMA。"><meta property="og:url" content="https://heckletbot.github.io/posts/kv-connector-v1-02-minimal-diy/"><meta property="og:site_name" content="Pinocchio"><meta property="og:locale" content="zh_CN"><script>
+      (function () {
+        var stored = localStorage.getItem('theme');
+        var theme = stored === 'light' || stored === 'dark'
+          ? stored
+          : (window.matchMedia('(prefers-color-scheme: dark)').matches ? 'dark' : 'light');
+        document.documentElement.dataset.theme = theme;
+        var meta = document.querySelector('meta[name="theme-color"]');
+        if (meta) meta.setAttribute('content', theme === 'dark' ? '#141210' : '#f4f0e8');
+      })();
+    </script><link rel="stylesheet" href="/_astro/about.D8P7ObAV.css"></head> <body> <a class="skip" href="#content">跳到正文</a> <div class="shell"> <header class="site-header"> <a class="brand" href="/"> <span class="brand-mark">P</span> <span class="brand-name">Pinocchio</span> </a> <nav class="nav" aria-label="站内"> <a href="/">文章</a><a href="/archive/">归档</a> <button id="theme-toggle" class="theme-toggle" type="button" aria-label="切换浅色或深色外观" aria-pressed="false"> <svg class="icon-moon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" aria-hidden="true"> <path d="M21 14.5A8.5 8.5 0 1 1 9.5 3 7 7 0 0 0 21 14.5z" stroke-linejoin="round"></path> </svg> <svg class="icon-sun" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" aria-hidden="true"> <circle cx="12" cy="12" r="4"></circle> <path d="M12 3v1.5M12 19.5V21M4.9 4.9l1.1 1.1M18 18l1.1 1.1M3 12h1.5M19.5 12H21M4.9 19.1 6 18M18 6l1.1-1.1" stroke-linecap="round"></path> </svg> </button> </nav> </header> <main id="content">  <article> <header class="post-header"> <p class="post-kicker"> <time datetime="2026-11-13">2026年11月13日</time>  ·   <a href="/tags/vLLM/">vLLM</a> 、 <a href="/tags/KV cache/">KV cache</a>  </p> <h1 class="post-title">自己实现一个最简单的 KV Connector</h1> </header> <nav class="toc" aria-label="目录"> <p>目录</p> <ol> <li> <a href="#怎么挂进-vllm">怎么挂进 vLLM</a> </li><li> <a href="#级别-0noop">级别 0：NoOp</a> </li><li> <a href="#级别-1dummy-fill推荐作为最小有行为">级别 1：Dummy Fill（推荐作为「最小有行为」）</a> </li><li> <a href="#级别-2共享目录-save--load">级别 2：共享目录 save / load</a> </li><li> <a href="#从最小走到能传-pd还缺什么">从「最小」走到「能传 PD」还缺什么</a> </li><li> <a href="#写的时候容易踩的坑">写的时候容易踩的坑</a> </li><li> <a href="#自测题">自测题</a> </li> </ol> </nav> <div class="prose"> <p>分三级。每一级都能单独跑；不要一上来写 RDMA。</p>
+<table>
+<thead>
+<tr>
+<th>级别</th>
+<th>做什么</th>
+<th>证明什么</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>0 NoOp</td>
+<td>全部空实现</td>
+<td>工厂能加载、进程能起来</td>
+</tr>
+<tr>
+<td>1 Dummy Fill</td>
+<td>Scheduler 报「prompt 已命中」，Worker 往 block 填常数</td>
+<td>meta 通道通了，load 路径能改 paged KV</td>
+</tr>
+<tr>
+<td>2 共享目录</td>
+<td>按 prompt 前缀把每层 KV 写成文件，下次读回来</td>
+<td>真的有 save + load；仍不需要网络</td>
+</tr>
+</tbody>
+</table>
+<p>三级共用一件事实：<strong>Scheduler 进程和 Worker 进程不共享 Python 内存。</strong> 级别 0/1 只通过 <code>KVConnectorMetadata</code> 传计划；级别 2 用磁盘当双方都看得到的存储。不要在外壳类里放一个 <code>self.cache = {}</code> 指望 Prefill 写入、Decode 读出。</p>
+<hr>
+<h2 id="怎么挂进-vllm">怎么挂进 vLLM</h2>
+<p>把模块放到 <code>PYTHONPATH</code> 上，类名和配置里的 <code>kv_connector</code> <strong>完全一致</strong>：</p>
+<pre class="astro-code astro-code-themes github-light github-dark-dimmed" style="background-color:#fff;--shiki-dark-bg:#22272e;color:#24292e;--shiki-dark:#adbac7; overflow-x: auto;" tabindex="0" data-language="text"><code><span class="line"><span>--kv-transfer-config '{</span></span>
+<span class="line"><span>  "kv_connector": "NoOpConnector",</span></span>
+<span class="line"><span>  "kv_role": "kv_both",</span></span>
+<span class="line"><span>  "kv_connector_module_path": "my_connectors.noop"</span></span>
+<span class="line"><span>}'</span></span>
+<span class="line"><span>--disable-hybrid-kv-cache-manager</span></span></code></pre>
+<p>等价 Python：</p>
+<pre class="astro-code astro-code-themes github-light github-dark-dimmed" style="background-color:#fff;--shiki-dark-bg:#22272e;color:#24292e;--shiki-dark:#adbac7; overflow-x: auto;" tabindex="0" data-language="python"><code><span class="line"><span style="color:#D73A49;--shiki-dark:#F47067">from</span><span style="color:#24292E;--shiki-dark:#ADBAC7"> vllm.config.kv_transfer </span><span style="color:#D73A49;--shiki-dark:#F47067">import</span><span style="color:#24292E;--shiki-dark:#ADBAC7"> KVTransferConfig</span></span>
+<span class="line"></span>
+<span class="line"><span style="color:#24292E;--shiki-dark:#ADBAC7">KVTransferConfig(</span></span>
+<span class="line"><span style="color:#E36209;--shiki-dark:#F69D50">    kv_connector</span><span style="color:#D73A49;--shiki-dark:#F47067">=</span><span style="color:#032F62;--shiki-dark:#96D0FF">"NoOpConnector"</span><span style="color:#24292E;--shiki-dark:#ADBAC7">,</span></span>
+<span class="line"><span style="color:#E36209;--shiki-dark:#F69D50">    kv_role</span><span style="color:#D73A49;--shiki-dark:#F47067">=</span><span style="color:#032F62;--shiki-dark:#96D0FF">"kv_both"</span><span style="color:#24292E;--shiki-dark:#ADBAC7">,</span></span>
+<span class="line"><span style="color:#E36209;--shiki-dark:#F69D50">    kv_connector_module_path</span><span style="color:#D73A49;--shiki-dark:#F47067">=</span><span style="color:#032F62;--shiki-dark:#96D0FF">"my_connectors.noop"</span><span style="color:#24292E;--shiki-dark:#ADBAC7">,</span></span>
+<span class="line"><span style="color:#24292E;--shiki-dark:#ADBAC7">)</span></span></code></pre>
+<p>学习阶段加上 <code>--disable-hybrid-kv-cache-manager</code>，否则工厂会要求 <code>SupportsHMA</code>。以后真要跟 hybrid / Mamba 一起用，再混入 <code>SupportsHMA</code> 并实现 <code>request_finished_all_groups</code>。</p>
+<p>外部模块优先于内置表。类名如果和内置撞车（例如也叫 <code>LMCacheConnectorV1</code>），新一点的 vLLM 用 <code>kv_connector_class_name</code> 做真正的 getattr 名，<code>kv_connector</code> 只当逻辑别名。</p>
+<hr>
+<h2 id="级别-0noop">级别 0：NoOp</h2>
+<p>文件 <code>my_connectors/noop.py</code>。这是能通过 abstract 检查的最短骨架。</p>
+<pre class="astro-code astro-code-themes github-light github-dark-dimmed" style="background-color:#fff;--shiki-dark-bg:#22272e;color:#24292e;--shiki-dark:#adbac7; overflow-x: auto;" tabindex="0" data-language="python"><code><span class="line"><span style="color:#D73A49;--shiki-dark:#F47067">from</span><span style="color:#24292E;--shiki-dark:#ADBAC7"> dataclasses </span><span style="color:#D73A49;--shiki-dark:#F47067">import</span><span style="color:#24292E;--shiki-dark:#ADBAC7"> dataclass</span></span>
+<span class="line"><span style="color:#D73A49;--shiki-dark:#F47067">from</span><span style="color:#24292E;--shiki-dark:#ADBAC7"> typing </span><span style="color:#D73A49;--shiki-dark:#F47067">import</span><span style="color:#005CC5;--shiki-dark:#6CB6FF"> TYPE_CHECKING</span><span style="color:#24292E;--shiki-dark:#ADBAC7">, Any</span></span>
+<span class="line"></span>
+<span class="line"><span style="color:#D73A49;--shiki-dark:#F47067">from</span><span style="color:#24292E;--shiki-dark:#ADBAC7"> vllm.distributed.kv_transfer.kv_connector.v1.base </span><span style="color:#D73A49;--shiki-dark:#F47067">import</span><span style="color:#24292E;--shiki-dark:#ADBAC7"> (</span></span>
+<span class="line"><span style="color:#24292E;--shiki-dark:#ADBAC7">    KVConnectorBase_V1,</span></span>
+<span class="line"><span style="color:#24292E;--shiki-dark:#ADBAC7">    KVConnectorMetadata,</span></span>
+<span class="line"><span style="color:#24292E;--shiki-dark:#ADBAC7">    KVConnectorRole,</span></span>
+<span class="line"><span style="color:#24292E;--shiki-dark:#ADBAC7">)</span></span>
+<span class="line"></span>
+<span class="line"><span style="color:#D73A49;--shiki-dark:#F47067">if</span><span style="color:#005CC5;--shiki-dark:#6CB6FF"> TYPE_CHECKING</span><span style="color:#24292E;--shiki-dark:#ADBAC7">:</span></span>
+<span class="line"><span style="color:#D73A49;--shiki-dark:#F47067">    from</span><span style="color:#24292E;--shiki-dark:#ADBAC7"> vllm.config </span><span style="color:#D73A49;--shiki-dark:#F47067">import</span><span style="color:#24292E;--shiki-dark:#ADBAC7"> VllmConfig</span></span>
+<span class="line"><span style="color:#D73A49;--shiki-dark:#F47067">    from</span><span style="color:#24292E;--shiki-dark:#ADBAC7"> vllm.forward_context </span><span style="color:#D73A49;--shiki-dark:#F47067">import</span><span style="color:#24292E;--shiki-dark:#ADBAC7"> ForwardContext</span></span>
+<span class="line"><span style="color:#D73A49;--shiki-dark:#F47067">    from</span><span style="color:#24292E;--shiki-dark:#ADBAC7"> vllm.v1.attention.backend </span><span style="color:#D73A49;--shiki-dark:#F47067">import</span><span style="color:#24292E;--shiki-dark:#ADBAC7"> AttentionMetadata</span></span>
+<span class="line"><span style="color:#D73A49;--shiki-dark:#F47067">    from</span><span style="color:#24292E;--shiki-dark:#ADBAC7"> vllm.v1.core.kv_cache_manager </span><span style="color:#D73A49;--shiki-dark:#F47067">import</span><span style="color:#24292E;--shiki-dark:#ADBAC7"> KVCacheBlocks</span></span>
+<span class="line"><span style="color:#D73A49;--shiki-dark:#F47067">    from</span><span style="color:#24292E;--shiki-dark:#ADBAC7"> vllm.v1.core.sched.output </span><span style="color:#D73A49;--shiki-dark:#F47067">import</span><span style="color:#24292E;--shiki-dark:#ADBAC7"> SchedulerOutput</span></span>
+<span class="line"><span style="color:#D73A49;--shiki-dark:#F47067">    from</span><span style="color:#24292E;--shiki-dark:#ADBAC7"> vllm.v1.kv_cache_interface </span><span style="color:#D73A49;--shiki-dark:#F47067">import</span><span style="color:#24292E;--shiki-dark:#ADBAC7"> KVCacheConfig</span></span>
+<span class="line"><span style="color:#D73A49;--shiki-dark:#F47067">    from</span><span style="color:#24292E;--shiki-dark:#ADBAC7"> vllm.v1.request </span><span style="color:#D73A49;--shiki-dark:#F47067">import</span><span style="color:#24292E;--shiki-dark:#ADBAC7"> Request</span></span>
+<span class="line"></span>
+<span class="line"></span>
+<span class="line"><span style="color:#6F42C1;--shiki-dark:#DCBDFB">@dataclass</span></span>
+<span class="line"><span style="color:#D73A49;--shiki-dark:#F47067">class</span><span style="color:#6F42C1;--shiki-dark:#F69D50"> NoOpMetadata</span><span style="color:#24292E;--shiki-dark:#ADBAC7">(</span><span style="color:#6F42C1;--shiki-dark:#6CB6FF">KVConnectorMetadata</span><span style="color:#24292E;--shiki-dark:#ADBAC7">):</span></span>
+<span class="line"><span style="color:#D73A49;--shiki-dark:#F47067">    pass</span></span>
+<span class="line"></span>
+<span class="line"></span>
+<span class="line"><span style="color:#D73A49;--shiki-dark:#F47067">class</span><span style="color:#6F42C1;--shiki-dark:#F69D50"> NoOpConnector</span><span style="color:#24292E;--shiki-dark:#ADBAC7">(</span><span style="color:#6F42C1;--shiki-dark:#6CB6FF">KVConnectorBase_V1</span><span style="color:#24292E;--shiki-dark:#ADBAC7">):</span></span>
+<span class="line"><span style="color:#D73A49;--shiki-dark:#F47067">    def</span><span style="color:#005CC5;--shiki-dark:#6CB6FF"> __init__</span><span style="color:#24292E;--shiki-dark:#ADBAC7">(</span></span>
+<span class="line"><span style="color:#24292E;--shiki-dark:#ADBAC7">        self,</span></span>
+<span class="line"><span style="color:#24292E;--shiki-dark:#ADBAC7">        vllm_config: </span><span style="color:#032F62;--shiki-dark:#96D0FF">"VllmConfig"</span><span style="color:#24292E;--shiki-dark:#ADBAC7">,</span></span>
+<span class="line"><span style="color:#24292E;--shiki-dark:#ADBAC7">        role: KVConnectorRole,</span></span>
+<span class="line"><span style="color:#24292E;--shiki-dark:#ADBAC7">        kv_cache_config: </span><span style="color:#032F62;--shiki-dark:#96D0FF">"KVCacheConfig"</span><span style="color:#24292E;--shiki-dark:#ADBAC7">,</span></span>
+<span class="line"><span style="color:#24292E;--shiki-dark:#ADBAC7">    ):</span></span>
+<span class="line"><span style="color:#005CC5;--shiki-dark:#6CB6FF">        super</span><span style="color:#24292E;--shiki-dark:#ADBAC7">().</span><span style="color:#005CC5;--shiki-dark:#6CB6FF">__init__</span><span style="color:#24292E;--shiki-dark:#ADBAC7">(vllm_config, role, kv_cache_config)</span></span>
+<span class="line"></span>
+<span class="line"><span style="color:#6A737D;--shiki-dark:#768390">    # ----- Worker -----</span></span>
+<span class="line"><span style="color:#D73A49;--shiki-dark:#F47067">    def</span><span style="color:#6F42C1;--shiki-dark:#DCBDFB"> start_load_kv</span><span style="color:#24292E;--shiki-dark:#ADBAC7">(self, forward_context: </span><span style="color:#032F62;--shiki-dark:#96D0FF">"ForwardContext"</span><span style="color:#24292E;--shiki-dark:#ADBAC7">, </span><span style="color:#D73A49;--shiki-dark:#F47067">**</span><span style="color:#24292E;--shiki-dark:#ADBAC7">kwargs: Any) -> </span><span style="color:#005CC5;--shiki-dark:#6CB6FF">None</span><span style="color:#24292E;--shiki-dark:#ADBAC7">:</span></span>
+<span class="line"><span style="color:#D73A49;--shiki-dark:#F47067">        return</span></span>
+<span class="line"></span>
+<span class="line"><span style="color:#D73A49;--shiki-dark:#F47067">    def</span><span style="color:#6F42C1;--shiki-dark:#DCBDFB"> wait_for_layer_load</span><span style="color:#24292E;--shiki-dark:#ADBAC7">(self, layer_name: </span><span style="color:#005CC5;--shiki-dark:#6CB6FF">str</span><span style="color:#24292E;--shiki-dark:#ADBAC7">) -> </span><span style="color:#005CC5;--shiki-dark:#6CB6FF">None</span><span style="color:#24292E;--shiki-dark:#ADBAC7">:</span></span>
+<span class="line"><span style="color:#D73A49;--shiki-dark:#F47067">        return</span></span>
+<span class="line"></span>
+<span class="line"><span style="color:#D73A49;--shiki-dark:#F47067">    def</span><span style="color:#6F42C1;--shiki-dark:#DCBDFB"> save_kv_layer</span><span style="color:#24292E;--shiki-dark:#ADBAC7">(</span></span>
+<span class="line"><span style="color:#24292E;--shiki-dark:#ADBAC7">        self,</span></span>
+<span class="line"><span style="color:#24292E;--shiki-dark:#ADBAC7">        layer_name: </span><span style="color:#005CC5;--shiki-dark:#6CB6FF">str</span><span style="color:#24292E;--shiki-dark:#ADBAC7">,</span></span>
+<span class="line"><span style="color:#24292E;--shiki-dark:#ADBAC7">        kv_layer,</span></span>
+<span class="line"><span style="color:#24292E;--shiki-dark:#ADBAC7">        attn_metadata: </span><span style="color:#032F62;--shiki-dark:#96D0FF">"AttentionMetadata"</span><span style="color:#24292E;--shiki-dark:#ADBAC7">,</span></span>
+<span class="line"><span style="color:#D73A49;--shiki-dark:#F47067">        **</span><span style="color:#24292E;--shiki-dark:#ADBAC7">kwargs: Any,</span></span>
+<span class="line"><span style="color:#24292E;--shiki-dark:#ADBAC7">    ) -> </span><span style="color:#005CC5;--shiki-dark:#6CB6FF">None</span><span style="color:#24292E;--shiki-dark:#ADBAC7">:</span></span>
+<span class="line"><span style="color:#D73A49;--shiki-dark:#F47067">        return</span></span>
+<span class="line"></span>
+<span class="line"><span style="color:#D73A49;--shiki-dark:#F47067">    def</span><span style="color:#6F42C1;--shiki-dark:#DCBDFB"> wait_for_save</span><span style="color:#24292E;--shiki-dark:#ADBAC7">(self) -> </span><span style="color:#005CC5;--shiki-dark:#6CB6FF">None</span><span style="color:#24292E;--shiki-dark:#ADBAC7">:</span></span>
+<span class="line"><span style="color:#D73A49;--shiki-dark:#F47067">        return</span></span>
+<span class="line"></span>
+<span class="line"><span style="color:#6A737D;--shiki-dark:#768390">    # ----- Scheduler -----</span></span>
+<span class="line"><span style="color:#D73A49;--shiki-dark:#F47067">    def</span><span style="color:#6F42C1;--shiki-dark:#DCBDFB"> get_num_new_matched_tokens</span><span style="color:#24292E;--shiki-dark:#ADBAC7">(</span></span>
+<span class="line"><span style="color:#24292E;--shiki-dark:#ADBAC7">        self,</span></span>
+<span class="line"><span style="color:#24292E;--shiki-dark:#ADBAC7">        request: </span><span style="color:#032F62;--shiki-dark:#96D0FF">"Request"</span><span style="color:#24292E;--shiki-dark:#ADBAC7">,</span></span>
+<span class="line"><span style="color:#24292E;--shiki-dark:#ADBAC7">        num_computed_tokens: </span><span style="color:#005CC5;--shiki-dark:#6CB6FF">int</span><span style="color:#24292E;--shiki-dark:#ADBAC7">,</span></span>
+<span class="line"><span style="color:#24292E;--shiki-dark:#ADBAC7">    ) -> tuple[</span><span style="color:#005CC5;--shiki-dark:#6CB6FF">int</span><span style="color:#D73A49;--shiki-dark:#F47067"> |</span><span style="color:#005CC5;--shiki-dark:#6CB6FF"> None</span><span style="color:#24292E;--shiki-dark:#ADBAC7">, </span><span style="color:#005CC5;--shiki-dark:#6CB6FF">bool</span><span style="color:#24292E;--shiki-dark:#ADBAC7">]:</span></span>
+<span class="line"><span style="color:#D73A49;--shiki-dark:#F47067">        return</span><span style="color:#005CC5;--shiki-dark:#6CB6FF"> 0</span><span style="color:#24292E;--shiki-dark:#ADBAC7">, </span><span style="color:#005CC5;--shiki-dark:#6CB6FF">False</span></span>
+<span class="line"></span>
+<span class="line"><span style="color:#D73A49;--shiki-dark:#F47067">    def</span><span style="color:#6F42C1;--shiki-dark:#DCBDFB"> update_state_after_alloc</span><span style="color:#24292E;--shiki-dark:#ADBAC7">(</span></span>
+<span class="line"><span style="color:#24292E;--shiki-dark:#ADBAC7">        self,</span></span>
+<span class="line"><span style="color:#24292E;--shiki-dark:#ADBAC7">        request: </span><span style="color:#032F62;--shiki-dark:#96D0FF">"Request"</span><span style="color:#24292E;--shiki-dark:#ADBAC7">,</span></span>
+<span class="line"><span style="color:#24292E;--shiki-dark:#ADBAC7">        blocks: </span><span style="color:#032F62;--shiki-dark:#96D0FF">"KVCacheBlocks"</span><span style="color:#24292E;--shiki-dark:#ADBAC7">,</span></span>
+<span class="line"><span style="color:#24292E;--shiki-dark:#ADBAC7">        num_external_tokens: </span><span style="color:#005CC5;--shiki-dark:#6CB6FF">int</span><span style="color:#24292E;--shiki-dark:#ADBAC7">,</span></span>
+<span class="line"><span style="color:#24292E;--shiki-dark:#ADBAC7">    ) -> </span><span style="color:#005CC5;--shiki-dark:#6CB6FF">None</span><span style="color:#24292E;--shiki-dark:#ADBAC7">:</span></span>
+<span class="line"><span style="color:#D73A49;--shiki-dark:#F47067">        return</span></span>
+<span class="line"></span>
+<span class="line"><span style="color:#D73A49;--shiki-dark:#F47067">    def</span><span style="color:#6F42C1;--shiki-dark:#DCBDFB"> build_connector_meta</span><span style="color:#24292E;--shiki-dark:#ADBAC7">(</span></span>
+<span class="line"><span style="color:#24292E;--shiki-dark:#ADBAC7">        self, scheduler_output: </span><span style="color:#032F62;--shiki-dark:#96D0FF">"SchedulerOutput"</span></span>
+<span class="line"><span style="color:#24292E;--shiki-dark:#ADBAC7">    ) -> KVConnectorMetadata:</span></span>
+<span class="line"><span style="color:#D73A49;--shiki-dark:#F47067">        return</span><span style="color:#24292E;--shiki-dark:#ADBAC7"> NoOpMetadata()</span></span></code></pre>
+<p>启动后日志应有 <code>Creating v1 connector with name: NoOpConnector</code>。行为与没开 connector 几乎一样：不报外部命中、不搬数据。若这里就起不来，先查类名、模块路径、三参数构造函数、HMA 开关，不要怀疑接口本身。</p>
+<hr>
+<h2 id="级别-1dummy-fill推荐作为最小有行为">级别 1：Dummy Fill（推荐作为「最小有行为」）</h2>
+<p>思路抄 <code>DecodeBenchConnector</code>，但剥到只剩一件事：</p>
+<ol>
+<li>Scheduler 对每个新请求返回「除最后一个 token 外全部算外部命中」，且同步（<code>is_async=False</code>）。</li>
+<li><code>update_state_after_alloc</code> 在 <code>num_external_tokens > 0</code> 时把该请求的 block id 放进 <code>_pending</code>。</li>
+<li><code>build_connector_meta</code> 把 <code>_pending</code> 拷进 metadata 后清空。</li>
+<li>Worker 的 <code>start_load_kv</code> 按 block id 把对应 KV 行填成常数。<code>save_kv_layer</code> 仍为空。</li>
+</ol>
+<p>这已经覆盖接口里最关键的四步：<strong>匹配 → 分配后记账 → 打包 meta → Worker 写 paged KV</strong>。输出文本没有语义，只适合确认 Decode 路径和 TTFT 量级。</p>
+<p>外壳按 role 拆两个内部类，避免在 Scheduler 进程里碰到 GPU tensor：</p>
+<pre class="astro-code astro-code-themes github-light github-dark-dimmed" style="background-color:#fff;--shiki-dark-bg:#22272e;color:#24292e;--shiki-dark:#adbac7; overflow-x: auto;" tabindex="0" data-language="python"><code><span class="line"><span style="color:#D73A49;--shiki-dark:#F47067">class</span><span style="color:#6F42C1;--shiki-dark:#F69D50"> DummyFillConnector</span><span style="color:#24292E;--shiki-dark:#ADBAC7">(</span><span style="color:#6F42C1;--shiki-dark:#6CB6FF">KVConnectorBase_V1</span><span style="color:#24292E;--shiki-dark:#ADBAC7">):</span></span>
+<span class="line"><span style="color:#D73A49;--shiki-dark:#F47067">    def</span><span style="color:#005CC5;--shiki-dark:#6CB6FF"> __init__</span><span style="color:#24292E;--shiki-dark:#ADBAC7">(self, vllm_config, role, kv_cache_config):</span></span>
+<span class="line"><span style="color:#005CC5;--shiki-dark:#6CB6FF">        super</span><span style="color:#24292E;--shiki-dark:#ADBAC7">().</span><span style="color:#005CC5;--shiki-dark:#6CB6FF">__init__</span><span style="color:#24292E;--shiki-dark:#ADBAC7">(vllm_config, role, kv_cache_config)</span></span>
+<span class="line"><span style="color:#005CC5;--shiki-dark:#6CB6FF">        self</span><span style="color:#24292E;--shiki-dark:#ADBAC7">._sched </span><span style="color:#D73A49;--shiki-dark:#F47067">=</span><span style="color:#24292E;--shiki-dark:#ADBAC7"> DummyFillScheduler(vllm_config) </span><span style="color:#D73A49;--shiki-dark:#F47067">if</span><span style="color:#24292E;--shiki-dark:#ADBAC7"> role </span><span style="color:#D73A49;--shiki-dark:#F47067">==</span><span style="color:#24292E;--shiki-dark:#ADBAC7"> KVConnectorRole.</span><span style="color:#005CC5;--shiki-dark:#6CB6FF">SCHEDULER</span><span style="color:#D73A49;--shiki-dark:#F47067"> else</span><span style="color:#005CC5;--shiki-dark:#6CB6FF"> None</span></span>
+<span class="line"><span style="color:#005CC5;--shiki-dark:#6CB6FF">        self</span><span style="color:#24292E;--shiki-dark:#ADBAC7">._worker </span><span style="color:#D73A49;--shiki-dark:#F47067">=</span><span style="color:#24292E;--shiki-dark:#ADBAC7"> DummyFillWorker() </span><span style="color:#D73A49;--shiki-dark:#F47067">if</span><span style="color:#24292E;--shiki-dark:#ADBAC7"> role </span><span style="color:#D73A49;--shiki-dark:#F47067">==</span><span style="color:#24292E;--shiki-dark:#ADBAC7"> KVConnectorRole.</span><span style="color:#005CC5;--shiki-dark:#6CB6FF">WORKER</span><span style="color:#D73A49;--shiki-dark:#F47067"> else</span><span style="color:#005CC5;--shiki-dark:#6CB6FF"> None</span></span>
+<span class="line"></span>
+<span class="line"><span style="color:#D73A49;--shiki-dark:#F47067">    def</span><span style="color:#6F42C1;--shiki-dark:#DCBDFB"> get_num_new_matched_tokens</span><span style="color:#24292E;--shiki-dark:#ADBAC7">(self, request, num_computed_tokens):</span></span>
+<span class="line"><span style="color:#24292E;--shiki-dark:#ADBAC7">        n </span><span style="color:#D73A49;--shiki-dark:#F47067">=</span><span style="color:#005CC5;--shiki-dark:#6CB6FF"> max</span><span style="color:#24292E;--shiki-dark:#ADBAC7">(</span><span style="color:#005CC5;--shiki-dark:#6CB6FF">0</span><span style="color:#24292E;--shiki-dark:#ADBAC7">, request.num_tokens </span><span style="color:#D73A49;--shiki-dark:#F47067">-</span><span style="color:#24292E;--shiki-dark:#ADBAC7"> num_computed_tokens </span><span style="color:#D73A49;--shiki-dark:#F47067">-</span><span style="color:#005CC5;--shiki-dark:#6CB6FF"> 1</span><span style="color:#24292E;--shiki-dark:#ADBAC7">)</span></span>
+<span class="line"><span style="color:#D73A49;--shiki-dark:#F47067">        return</span><span style="color:#24292E;--shiki-dark:#ADBAC7"> n, </span><span style="color:#005CC5;--shiki-dark:#6CB6FF">False</span></span>
+<span class="line"></span>
+<span class="line"><span style="color:#D73A49;--shiki-dark:#F47067">    def</span><span style="color:#6F42C1;--shiki-dark:#DCBDFB"> update_state_after_alloc</span><span style="color:#24292E;--shiki-dark:#ADBAC7">(self, request, blocks, num_external_tokens):</span></span>
+<span class="line"><span style="color:#D73A49;--shiki-dark:#F47067">        if</span><span style="color:#24292E;--shiki-dark:#ADBAC7"> num_external_tokens </span><span style="color:#D73A49;--shiki-dark:#F47067">==</span><span style="color:#005CC5;--shiki-dark:#6CB6FF"> 0</span><span style="color:#24292E;--shiki-dark:#ADBAC7">:</span></span>
+<span class="line"><span style="color:#D73A49;--shiki-dark:#F47067">            return</span></span>
+<span class="line"><span style="color:#6A737D;--shiki-dark:#768390">        # 学习用：只取第 0 组 full-attention 的 block id</span></span>
+<span class="line"><span style="color:#24292E;--shiki-dark:#ADBAC7">        block_ids </span><span style="color:#D73A49;--shiki-dark:#F47067">=</span><span style="color:#24292E;--shiki-dark:#ADBAC7"> [b.block_id </span><span style="color:#D73A49;--shiki-dark:#F47067">for</span><span style="color:#24292E;--shiki-dark:#ADBAC7"> b </span><span style="color:#D73A49;--shiki-dark:#F47067">in</span><span style="color:#24292E;--shiki-dark:#ADBAC7"> blocks.blocks[</span><span style="color:#005CC5;--shiki-dark:#6CB6FF">0</span><span style="color:#24292E;--shiki-dark:#ADBAC7">] </span><span style="color:#D73A49;--shiki-dark:#F47067">if</span><span style="color:#D73A49;--shiki-dark:#F47067"> not</span><span style="color:#24292E;--shiki-dark:#ADBAC7"> b.is_null]</span></span>
+<span class="line"><span style="color:#005CC5;--shiki-dark:#6CB6FF">        self</span><span style="color:#24292E;--shiki-dark:#ADBAC7">._sched.pending[request.request_id] </span><span style="color:#D73A49;--shiki-dark:#F47067">=</span><span style="color:#24292E;--shiki-dark:#ADBAC7"> block_ids</span></span>
+<span class="line"></span>
+<span class="line"><span style="color:#D73A49;--shiki-dark:#F47067">    def</span><span style="color:#6F42C1;--shiki-dark:#DCBDFB"> build_connector_meta</span><span style="color:#24292E;--shiki-dark:#ADBAC7">(self, scheduler_output):</span></span>
+<span class="line"><span style="color:#24292E;--shiki-dark:#ADBAC7">        meta </span><span style="color:#D73A49;--shiki-dark:#F47067">=</span><span style="color:#24292E;--shiki-dark:#ADBAC7"> DummyFillMetadata(</span><span style="color:#E36209;--shiki-dark:#F69D50">reqs</span><span style="color:#D73A49;--shiki-dark:#F47067">=</span><span style="color:#005CC5;--shiki-dark:#6CB6FF">dict</span><span style="color:#24292E;--shiki-dark:#ADBAC7">(</span><span style="color:#005CC5;--shiki-dark:#6CB6FF">self</span><span style="color:#24292E;--shiki-dark:#ADBAC7">._sched.pending))</span></span>
+<span class="line"><span style="color:#005CC5;--shiki-dark:#6CB6FF">        self</span><span style="color:#24292E;--shiki-dark:#ADBAC7">._sched.pending.clear()</span></span>
+<span class="line"><span style="color:#D73A49;--shiki-dark:#F47067">        return</span><span style="color:#24292E;--shiki-dark:#ADBAC7"> meta</span></span>
+<span class="line"></span>
+<span class="line"><span style="color:#D73A49;--shiki-dark:#F47067">    def</span><span style="color:#6F42C1;--shiki-dark:#DCBDFB"> register_kv_caches</span><span style="color:#24292E;--shiki-dark:#ADBAC7">(self, kv_caches):</span></span>
+<span class="line"><span style="color:#005CC5;--shiki-dark:#6CB6FF">        self</span><span style="color:#24292E;--shiki-dark:#ADBAC7">._worker.kv_caches </span><span style="color:#D73A49;--shiki-dark:#F47067">=</span><span style="color:#24292E;--shiki-dark:#ADBAC7"> kv_caches</span></span>
+<span class="line"></span>
+<span class="line"><span style="color:#D73A49;--shiki-dark:#F47067">    def</span><span style="color:#6F42C1;--shiki-dark:#DCBDFB"> start_load_kv</span><span style="color:#24292E;--shiki-dark:#ADBAC7">(self, forward_context, </span><span style="color:#D73A49;--shiki-dark:#F47067">**</span><span style="color:#24292E;--shiki-dark:#ADBAC7">kwargs):</span></span>
+<span class="line"><span style="color:#24292E;--shiki-dark:#ADBAC7">        meta </span><span style="color:#D73A49;--shiki-dark:#F47067">=</span><span style="color:#005CC5;--shiki-dark:#6CB6FF"> self</span><span style="color:#24292E;--shiki-dark:#ADBAC7">._get_connector_metadata()</span></span>
+<span class="line"><span style="color:#D73A49;--shiki-dark:#F47067">        for</span><span style="color:#24292E;--shiki-dark:#ADBAC7"> block_ids </span><span style="color:#D73A49;--shiki-dark:#F47067">in</span><span style="color:#24292E;--shiki-dark:#ADBAC7"> meta.reqs.values():</span></span>
+<span class="line"><span style="color:#005CC5;--shiki-dark:#6CB6FF">            self</span><span style="color:#24292E;--shiki-dark:#ADBAC7">._worker.fill(block_ids)</span></span>
+<span class="line"></span>
+<span class="line"><span style="color:#D73A49;--shiki-dark:#F47067">    def</span><span style="color:#6F42C1;--shiki-dark:#DCBDFB"> wait_for_layer_load</span><span style="color:#24292E;--shiki-dark:#ADBAC7">(self, layer_name):</span></span>
+<span class="line"><span style="color:#D73A49;--shiki-dark:#F47067">        return</span></span>
+<span class="line"></span>
+<span class="line"><span style="color:#D73A49;--shiki-dark:#F47067">    def</span><span style="color:#6F42C1;--shiki-dark:#DCBDFB"> save_kv_layer</span><span style="color:#24292E;--shiki-dark:#ADBAC7">(self, layer_name, kv_layer, attn_metadata, </span><span style="color:#D73A49;--shiki-dark:#F47067">**</span><span style="color:#24292E;--shiki-dark:#ADBAC7">kwargs):</span></span>
+<span class="line"><span style="color:#D73A49;--shiki-dark:#F47067">        return</span></span>
+<span class="line"></span>
+<span class="line"><span style="color:#D73A49;--shiki-dark:#F47067">    def</span><span style="color:#6F42C1;--shiki-dark:#DCBDFB"> wait_for_save</span><span style="color:#24292E;--shiki-dark:#ADBAC7">(self):</span></span>
+<span class="line"><span style="color:#D73A49;--shiki-dark:#F47067">        return</span></span></code></pre>
+<p>Worker.fill 里对每个 layer 的 KV tensor 做 <code>kv[block_ids] = 常数</code>。真实代码还要处理多 KV group、MLA 的 shape、fp8 的 view，那些是 <code>DecodeBenchConnector</code> 的篇幅，最小实验可以先固定单组 full-attention。</p>
+<p>配置：</p>
+<pre class="astro-code astro-code-themes github-light github-dark-dimmed" style="background-color:#fff;--shiki-dark-bg:#22272e;color:#24292e;--shiki-dark:#adbac7; overflow-x: auto;" tabindex="0" data-language="text"><code><span class="line"><span>--kv-transfer-config '{</span></span>
+<span class="line"><span>  "kv_connector": "DummyFillConnector",</span></span>
+<span class="line"><span>  "kv_role": "kv_both",</span></span>
+<span class="line"><span>  "kv_connector_module_path": "my_connectors.dummy_fill"</span></span>
+<span class="line"><span>}'</span></span>
+<span class="line"><span>--disable-hybrid-kv-cache-manager</span></span></code></pre>
+<p>自测：发一个很长的 prompt，prefill 计算量应接近「只算最后一个 token」，GPU 时间会掉一截，生成内容是垃圾。这就是成功。</p>
+<hr>
+<h2 id="级别-2共享目录-save--load">级别 2：共享目录 save / load</h2>
+<p>对应官方 <code>ExampleConnector</code>。单机、<code>kv_both</code>、两次请求同一 prompt 前缀时，第二次应跳过大部分 prefill。</p>
+<p>Scheduler 逻辑：</p>
+<ol>
+<li><code>get_num_new_matched_tokens</code>：用 <code>prompt_token_ids</code> 对齐到 <code>block_size</code> 后查目录在不在。命中则返回 <code>aligned_len - num_computed_tokens</code>，<code>is_async=False</code>。</li>
+<li><code>update_state_after_alloc</code>：<code>num_external_tokens > 0</code> 的请求记入 <code>_requests_need_load</code>。</li>
+<li><code>build_connector_meta</code>：
+<ul>
+<li>在 load 集合里的新请求 → metadata 带 <code>is_store=False</code> 和 <code>block_ids</code> / <code>slot_mapping</code>；</li>
+<li>否则若磁盘还没有这份前缀 → <code>is_store=True</code>（第一次写入）；</li>
+<li>然后清空 <code>_requests_need_load</code>。</li>
+</ul>
+</li>
+</ol>
+<p>Worker 逻辑：</p>
+<ol>
+<li><code>start_load_kv</code>：对 <code>is_store=False</code> 的请求，按层读 safetensors，用 <code>slot_mapping</code> 写进 paged KV。</li>
+<li><code>save_kv_layer</code>：对 <code>is_store=True</code> 的请求，用 <code>slot_mapping</code> 从 <code>kv_layer</code> 抽出 token，写文件。</li>
+<li><code>wait_for_layer_load</code> / <code>wait_for_save</code> 仍可空（同步 IO）。</li>
+</ol>
+<p>slot 计算公式（和 paged KV 一致）：</p>
+<pre class="astro-code astro-code-themes github-light github-dark-dimmed" style="background-color:#fff;--shiki-dark-bg:#22272e;color:#24292e;--shiki-dark:#adbac7; overflow-x: auto;" tabindex="0" data-language="text"><code><span class="line"><span>slot = block_id * block_size + offset_in_block</span></span></code></pre>
+<p><code>ExampleConnector</code> 里对普通 attention 是 <code>dst[block_idxs, :, offsets] = src</code>；MLA 要先把 <code>[B, 1, N, C]</code> reshape 成 <code>[B*N, C]</code> 再按 slot 索引。抄官方时盯这两处 shape，不要盯文件 IO。</p>
+<p>目录路径必须 Scheduler 和 Worker 都能读。默认 <code>/tmp/&#x3C;hash>/layer_name.safetensors</code>，多机就换成 NFS。<code>kv_connector_extra_config.shared_storage_path</code> 是官方用的键名。</p>
+<p>配置：</p>
+<pre class="astro-code astro-code-themes github-light github-dark-dimmed" style="background-color:#fff;--shiki-dark-bg:#22272e;color:#24292e;--shiki-dark:#adbac7; overflow-x: auto;" tabindex="0" data-language="text"><code><span class="line"><span>--kv-transfer-config '{</span></span>
+<span class="line"><span>  "kv_connector": "ExampleConnector",</span></span>
+<span class="line"><span>  "kv_role": "kv_both",</span></span>
+<span class="line"><span>  "kv_connector_extra_config": {"shared_storage_path": "/tmp/kv-diy"}</span></span>
+<span class="line"><span>}'</span></span></code></pre>
+<p>内置就能跑，不必自己再写一份。自己写的意义是改 hash 规则、改只存 prefix 的哪些 token。官方 debug 实现会覆盖 GPU 上已有的 prefix cache，生产不能直接用。</p>
+<hr>
+<h2 id="从最小走到能传-pd还缺什么">从「最小」走到「能传 PD」还缺什么</h2>
+<p>级别 2 仍是<strong>单实例、同步、整层文件</strong>。PD 直传要在 Worker 里补这些，接口不用换：</p>
+<table>
+<thead>
+<tr>
+<th>缺口</th>
+<th>典型补法</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>两个进程要交换「对端 KV 基址 + block 列表」</td>
+<td>ZMQ / HTTP side channel；或引擎的 handshake metadata</td>
+</tr>
+<tr>
+<td>GPU 内存要给网卡 DMA</td>
+<td><code>register_kv_caches</code> → 传输引擎 <code>registerLocalMemory</code></td>
+</tr>
+<tr>
+<td>Prefill 算完 Decode 才有地方写</td>
+<td>Decode 先 <code>get_num_new_matched_tokens</code> 占住 block，把地址发给 Prefill；Prefill <code>request_finished</code> 里 <code>delay_free_blocks=True</code></td>
+</tr>
+<tr>
+<td>数据面</td>
+<td>Prefill <code>WRITE</code> 到 Decode（Mooncake）或 Decode <code>READ</code> Prefill（部分 NIXL pull）</td>
+</tr>
+<tr>
+<td>异步完成</td>
+<td>Worker <code>get_finished</code>；Scheduler <code>update_connector_output</code> 后再释放 block</td>
+</tr>
+</tbody>
+</table>
+<p>这些逐步加在级别 0 的骨架上即可。Mooncake 的对照见 <a href="/posts/mooncake-learning-plan-plan-03-vllm-kv-connector/">plan/03-vllm-kv-connector.md</a>：它的 7 个 abstract 方法一个都没少，只是 Worker 里换成 TE。</p>
+<hr>
+<h2 id="写的时候容易踩的坑">写的时候容易踩的坑</h2>
+<ol>
+<li><strong>在 Scheduler 里创建 TransferEngine / 打开 GPU。</strong> role 分流，TE 只活在 Worker。</li>
+<li><strong><code>get_num_new_matched_tokens</code> 里改内部状态。</strong> 它可能被多次调用；记账放 <code>update_state_after_alloc</code>。</li>
+<li><strong>返回的命中长度没对齐 <code>block_size</code>。</strong> V1 调度按 block 对齐 <code>num_computed_tokens</code>，你返回的也要对齐。</li>
+<li><strong><code>num_external_tokens == 0</code> 仍去 load。</strong> MultiConnector 会把真实 block 传给每个子 connector。</li>
+<li><strong><code>build_connector_meta</code> 不清空 pending。</strong> 下一 step 会把旧请求再下发一次。</li>
+<li><strong>异步 save 却 <code>request_finished</code> 返回 <code>False</code>。</strong> 引擎立刻回收 block，传输读到被覆盖的页。</li>
+<li><strong>忘了 HMA 开关。</strong> 新版本默认 hybrid manager，最小类会启动失败。</li>
+<li><strong>模块级 dict 当跨实例缓存。</strong> 只对「同进程、同 Worker」成立；PD 和多 replica 都假。</li>
+</ol>
+<hr>
+<h2 id="自测题">自测题</h2>
+<ol>
+<li>为什么 NoOp 必须返回 <code>(0, False)</code> 而不能返回 <code>(0, True)</code>？</li>
+<li>Dummy Fill 的 <code>n = num_tokens - num_computed_tokens - 1</code>，这个 <code>-1</code> 是为了留下什么？</li>
+<li>把 Dummy Fill 的 <code>self.cache = {}</code> 写在外壳类上，Scheduler 往里面塞 KV tensor，Worker 能读到吗？</li>
+<li><code>ExampleConnector</code> 为什么用磁盘而不是内存 dict？这和「两个进程」有什么关系？</li>
+<li>若你要做 PD，Decode 的 <code>get_num_new_matched_tokens</code> 应该看 <code>request</code> 上的哪份字段才知道去哪拉？这份字段是谁在 Prefill 的哪个钩子里填的？</li>
+<li>列出从「请求进 waiting」到「Worker 第一次 <code>start_load_kv</code>」引擎会调你哪些方法，顺序不能错。</li>
+</ol> </div> </article>  </main> <footer class="site-footer">© 2026 caocheng</footer> </div> <script>
+      (function () {
+        var button = document.getElementById('theme-toggle');
+        if (!button) return;
+        var colors = { light: '#f4f0e8', dark: '#141210' };
+        var sync = function (theme) {
+          document.documentElement.dataset.theme = theme;
+          localStorage.setItem('theme', theme);
+          button.setAttribute('aria-pressed', theme === 'dark' ? 'true' : 'false');
+          var meta = document.querySelector('meta[name="theme-color"]');
+          if (meta) meta.setAttribute('content', colors[theme]);
+        };
+        button.addEventListener('click', function () {
+          var next = document.documentElement.dataset.theme === 'dark' ? 'light' : 'dark';
+          sync(next);
+        });
+      })();
+    </script> </body> </html> <script type="module" src="/_astro/_slug_.astro_astro_type_script_index_0_lang.Dj5ilyM3.js"></script>

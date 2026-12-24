@@ -1,0 +1,158 @@
+<!DOCTYPE html><html lang="zh-CN"> <head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>07 · 每步的输入张量怎么造出来 · Pinocchio</title><meta name="description" content="> 轴一 · 持久化批处理与输入准备"><meta name="author" content="caocheng"><meta name="theme-color" content="#f4f0e8"><link rel="canonical" href="https://heckletbot.github.io/posts/vllm-mrv2-learning-plan-prompts-07-input-prep/"><link rel="icon" href="/favicon.svg" type="image/svg+xml"><meta property="og:type" content="article"><meta property="og:title" content="07 · 每步的输入张量怎么造出来 · Pinocchio"><meta property="og:description" content="> 轴一 · 持久化批处理与输入准备"><meta property="og:url" content="https://heckletbot.github.io/posts/vllm-mrv2-learning-plan-prompts-07-input-prep/"><meta property="og:site_name" content="Pinocchio"><meta property="og:locale" content="zh_CN"><script>
+      (function () {
+        var stored = localStorage.getItem('theme');
+        var theme = stored === 'light' || stored === 'dark'
+          ? stored
+          : (window.matchMedia('(prefers-color-scheme: dark)').matches ? 'dark' : 'light');
+        document.documentElement.dataset.theme = theme;
+        var meta = document.querySelector('meta[name="theme-color"]');
+        if (meta) meta.setAttribute('content', theme === 'dark' ? '#141210' : '#f4f0e8');
+      })();
+    </script><link rel="stylesheet" href="/_astro/about.D8P7ObAV.css"></head> <body> <a class="skip" href="#content">跳到正文</a> <div class="shell"> <header class="site-header"> <a class="brand" href="/"> <span class="brand-mark">P</span> <span class="brand-name">Pinocchio</span> </a> <nav class="nav" aria-label="站内"> <a href="/">文章</a><a href="/archive/">归档</a> <button id="theme-toggle" class="theme-toggle" type="button" aria-label="切换浅色或深色外观" aria-pressed="false"> <svg class="icon-moon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" aria-hidden="true"> <path d="M21 14.5A8.5 8.5 0 1 1 9.5 3 7 7 0 0 0 21 14.5z" stroke-linejoin="round"></path> </svg> <svg class="icon-sun" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" aria-hidden="true"> <circle cx="12" cy="12" r="4"></circle> <path d="M12 3v1.5M12 19.5V21M4.9 4.9l1.1 1.1M18 18l1.1 1.1M3 12h1.5M19.5 12H21M4.9 19.1 6 18M18 6l1.1-1.1" stroke-linecap="round"></path> </svg> </button> </nav> </header> <main id="content">  <article> <header class="post-header"> <p class="post-kicker"> <time datetime="2026-10-18">2026年10月18日</time>  ·   <a href="/tags/vLLM/">vLLM</a>  </p> <h1 class="post-title">07 · 每步的输入张量怎么造出来</h1> </header> <nav class="toc" aria-label="目录"> <p>目录</p> <ol> <li> <a href="#两边的锚点">两边的锚点</a> </li><li> <a href="#差异的因果">差异的因果</a> </li><li class="toc-sub"> <a href="#为什么-v1-必须在-cpu-上算">为什么 V1 必须在 CPU 上算</a> </li><li class="toc-sub"> <a href="#v2-的做法">V2 的做法</a> </li><li class="toc-sub"> <a href="#代价与保留的-cpu-路径">代价与保留的 CPU 路径</a> </li><li> <a href="#prompt">Prompt</a> </li> </ol> </nav> <div class="prose"> <blockquote>
+<p>轴一 · 持久化批处理与输入准备</p>
+</blockquote>
+<p><strong>对照的那件事</strong>：<code>input_ids</code>、<code>positions</code>、<code>query_start_loc</code>、<code>seq_lens</code>、<code>logits_indices</code> 这些每步都要重建的张量，在哪里算、用什么算。</p>
+<p>对应设计文档第 5 条。这一章也是「GPU 能知道 CPU 不知道的事」这个论点的落点。</p>
+<hr>
+<h2 id="两边的锚点">两边的锚点</h2>
+<table>
+<thead>
+<tr>
+<th></th>
+<th>V1</th>
+<th>V2</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>主函数</td>
+<td><code>gpu_model_runner.py</code> · <code>_prepare_inputs()</code>（约 330 行）</td>
+<td><code>gpu/model_runner.py</code> · <code>prepare_inputs()</code>（约 200 行）</td>
+</tr>
+<tr>
+<td>辅助</td>
+<td><code>_prepare_input_ids()</code>、<code>_get_cumsum_and_arange()</code>、<code>_compute_prev_positions()</code>、<code>_calc_spec_decode_metadata()</code>、<code>_calc_mrope_positions()</code></td>
+<td><code>gpu/input_batch.py</code> 里一组 Triton kernel</td>
+</tr>
+<tr>
+<td>计算位置</td>
+<td>主要是 CPU：numpy + Python 循环，再 H2D</td>
+<td>主要是 GPU：Triton kernel 直接在显存/UVA 上写</td>
+</tr>
+<tr>
+<td>上一步的采样结果</td>
+<td><code>set_async_sampled_token_ids()</code> / <code>update_async_output_token_ids()</code>，异步调度下要回填</td>
+<td><code>combine_sampled_and_draft_tokens</code> kernel，<strong>CPU 全程不看</strong></td>
+</tr>
+<tr>
+<td>输出载体</td>
+<td>写进 <code>InputBatch</code> 的持久张量，再切片</td>
+<td>新建的 <code>InputBatch</code> dataclass（视图 + numpy 并行维护）</td>
+</tr>
+<tr>
+<td>投机元数据</td>
+<td><code>_calc_spec_decode_metadata()</code> 在 CPU 上算</td>
+<td><code>expand_idx_mapping</code> / <code>get_num_sampled_and_rejected</code> 等 kernel 在 GPU 上算</td>
+</tr>
+</tbody>
+</table>
+<p>V2 的 kernel 清单（都在 <code>gpu/input_batch.py</code>）：<code>_prepare_prefill_inputs_kernel</code>、<code>_prepare_pos_seq_lens_kernel</code>、<code>_combine_sampled_and_draft_tokens_kernel</code>、<code>_get_num_sampled_and_rejected_kernel</code>、<code>_post_update_kernel</code>、<code>_post_update_num_computed_tokens_kernel</code>、<code>_expand_idx_mapping_kernel</code>。</p>
+<hr>
+<h2 id="差异的因果">差异的因果</h2>
+<h3 id="为什么-v1-必须在-cpu-上算">为什么 V1 必须在 CPU 上算</h3>
+<p>因为 V1 的输入张量<strong>就是</strong>持久张量的切片（第 04 章），而持久张量的 CPU 侧是真值。要填 <code>input_ids</code>，就得先在 numpy 上拼好再拷过去。</p>
+<p>这带来两个问题：</p>
+<ol>
+<li><strong>Python 开销</strong>。批大、请求多时，numpy 索引和 Python 循环成为 CPU 瓶颈。</li>
+<li><strong>CPU 必须知道上一步的采样结果</strong>。下一步的 <code>input_ids</code> 开头就是上一步采样出的 token。异步调度下这个结果还在 GPU 上，于是 V1 需要 <code>set_async_sampled_token_ids()</code> / <code>update_async_output_token_ids()</code> 这类回填机制，并在某些路径上被迫同步。</li>
+</ol>
+<h3 id="v2-的做法">V2 的做法</h3>
+<p>把这些张量的填写全部变成 Triton kernel。<code>combine_sampled_and_draft_tokens</code> 是最能说明问题的一个：上一步的采样结果是一个 GPU 张量，草稿 token 也在 GPU 上，kernel 直接把它们拼成本步的 <code>input_ids</code>——<strong>CPU 从头到尾不需要知道采样出了什么</strong>。</p>
+<p>投机解码下这一点更关键：接受了几个草稿、实际推进了多少 token，这些值要等验证完才知道，CPU 拿不到。V2 让 GPU 自己算 <code>positions</code> 和 <code>seq_lens</code>（<code>prepare_pos_seq_lens</code>），自己统计接受/拒绝（<code>get_num_sampled_and_rejected</code>），步末自己更新持久状态（<code>post_update</code>）。</p>
+<h3 id="代价与保留的-cpu-路径">代价与保留的 CPU 路径</h3>
+<p>V2 并没有把所有东西搬上 GPU。<code>prepare_inputs()</code> 里仍有 numpy 计算（<code>query_start_loc_np</code> 的 cumsum、<code>cu_num_logits_np</code>、<code>is_prefilling_np</code> 等），因为 CPU 需要这些值来做<strong>调度形态决策</strong>（选哪张 CUDA graph、要不要 padding）。</p>
+<p>所以 V2 实际是「CPU 维护一份保守的镜像用于决策，GPU 维护真值用于计算」。<code>RequestState.num_computed_tokens</code> 同时有 GPU 版和 <code>_np</code> 版、注释写明 numpy 那份是<strong>乐观上界</strong>，就是这个双轨制的典型。自适应验证下 <code>num_scheduled_tokens</code> 只是上界、真实分配由 GPU 的 <code>reallocate_drafts()</code> 决定，也是同一个模式。</p>
+<hr>
+<h2 id="prompt">Prompt</h2>
+<pre class="astro-code astro-code-themes github-light github-dark-dimmed" style="background-color:#fff;--shiki-dark-bg:#22272e;color:#24292e;--shiki-dark:#adbac7; overflow-x: auto;" tabindex="0" data-language="text"><code><span class="line"><span>你是 vLLM 源码对比助手。仓库在 &#x3C;VLLM_REPO>。</span></span>
+<span class="line"><span></span></span>
+<span class="line"><span>本轮任务：对比 V1 和 V2 构造每步输入张量的方式。</span></span>
+<span class="line"><span>V1 = vllm/v1/worker/gpu_model_runner.py 的 _prepare_inputs 及其辅助方法</span></span>
+<span class="line"><span>V2 = vllm/v1/worker/gpu/model_runner.py 的 prepare_inputs + gpu/input_batch.py 的 kernel</span></span>
+<span class="line"><span></span></span>
+<span class="line"><span>=== 第一部分：逐个张量对照 ===</span></span>
+<span class="line"><span>1. 做一张主表，每行一个输入张量，列：</span></span>
+<span class="line"><span>   张量名 | V1 在哪算（文件:行号 + CPU/GPU）| V2 在哪算（文件:行号 + CPU/GPU）| 差异一句话。</span></span>
+<span class="line"><span>   至少覆盖：input_ids、positions、query_start_loc、seq_lens、slot_mapping、</span></span>
+<span class="line"><span>   logits_indices / cu_num_logits、spec decode 元数据、mrope positions。</span></span>
+<span class="line"><span>2. 对 input_ids 单独深挖：</span></span>
+<span class="line"><span>   - V1 的 _prepare_input_ids() 怎么拼？prompt 部分和上一步采样出的 token 分别从哪来？</span></span>
+<span class="line"><span>   - V2 的 prepare_prefill_inputs + combine_sampled_and_draft_tokens 怎么拼？</span></span>
+<span class="line"><span>   - 画两张数据流图（CPU 框 / GPU 框），标出每次 H2D、D2H 和同步点。</span></span>
+<span class="line"><span>3. 对 positions / seq_lens 单独深挖：</span></span>
+<span class="line"><span>   V1 的 _compute_prev_positions() 和 _get_cumsum_and_arange() ↔</span></span>
+<span class="line"><span>   V2 的 _prepare_pos_seq_lens_kernel。说明 V2 在 GPU 上算这两个值的前提是什么。</span></span>
+<span class="line"><span></span></span>
+<span class="line"><span>=== 第二部分：异步调度下的关键差异 ===</span></span>
+<span class="line"><span>4. 讲 V1 的 set_async_sampled_token_ids() / update_async_output_token_ids() /</span></span>
+<span class="line"><span>   update_async_spec_token_ids()（gpu_input_batch.py）：</span></span>
+<span class="line"><span>   - 它们解决什么问题？</span></span>
+<span class="line"><span>   - 异步调度下，CPU 要拿到上一步的采样结果需要付出什么代价？</span></span>
+<span class="line"><span>   - 在 V1 里找出因此产生的同步点或回填延迟（给行号）。</span></span>
+<span class="line"><span>5. 讲 V2 的 combine_sampled_and_draft_tokens：</span></span>
+<span class="line"><span>   - kernel 的输入是哪几个 GPU 张量？</span></span>
+<span class="line"><span>   - 明确回答：CPU 在这条路径上需要知道上一步采样出了什么吗？</span></span>
+<span class="line"><span>   - 如果把这个 kernel 改回 CPU 实现，会在哪一行引入同步点？</span></span>
+<span class="line"><span>6. 对比投机解码下的元数据计算：</span></span>
+<span class="line"><span>   V1 的 _calc_spec_decode_metadata() ↔ V2 的 expand_idx_mapping /</span></span>
+<span class="line"><span>   get_num_sampled_and_rejected / post_update。</span></span>
+<span class="line"><span>   回答设计文档第 5 节那句"GPU can derive values that CPU may not know yet"</span></span>
+<span class="line"><span>   在代码里具体指什么值，并举出至少两个这样的值。</span></span>
+<span class="line"><span></span></span>
+<span class="line"><span>=== 第三部分：V2 保留的 CPU 路径 ===</span></span>
+<span class="line"><span>7. 在 V2 的 prepare_inputs() 里找出所有仍然用 numpy 计算的部分，列出来，</span></span>
+<span class="line"><span>   并对每一个回答：为什么这部分不能搬到 GPU？（提示：CPU 需要它做什么决策）</span></span>
+<span class="line"><span>8. 讲 V2 的"双轨制"：</span></span>
+<span class="line"><span>   - RequestState.num_computed_tokens（GPU）和 num_computed_tokens_np（CPU 乐观上界）</span></span>
+<span class="line"><span>     为什么要并存？谁用哪一份？</span></span>
+<span class="line"><span>   - 自适应验证下 num_scheduled_tokens 为什么只是上界？</span></span>
+<span class="line"><span>     compact_batch()（CPU）和 reallocate_drafts()（GPU）的分工是什么？</span></span>
+<span class="line"><span>   - V1 有没有类似的双轨制？如果没有，V1 靠什么拿到精确值？</span></span>
+<span class="line"><span>9. 讲 V2 的 InputBatch 里 _np 后缀字段和同名 GPU 张量的对应关系，</span></span>
+<span class="line"><span>   列出哪些是成对的、哪些只有一边。</span></span>
+<span class="line"><span></span></span>
+<span class="line"><span>=== 第四部分：收敛 ===</span></span>
+<span class="line"><span>10. 回答：把输入准备搬到 GPU，收益分几类？</span></span>
+<span class="line"><span>    （至少讲清楚：CPU 开销、异步性、投机解码的可行性三类，各举代码为证。）</span></span>
+<span class="line"><span>11. 回答：这个搬迁的前提条件是什么？</span></span>
+<span class="line"><span>    （提示：顺着第 04、05 章追——如果持久状态还是直接当输入，kernel 能这么写吗？）</span></span>
+<span class="line"><span>12. 回答：V2 这么做引入了什么新的复杂度或风险？</span></span>
+<span class="line"><span>    （比如 kernel 数量、调试难度、CPU 侧镜像与 GPU 真值不一致的可能。）</span></span>
+<span class="line"><span>    在代码里找出 V2 为了管理这个风险做的事（比如 assert、注释里的约束）。</span></span>
+<span class="line"><span></span></span>
+<span class="line"><span>约束：</span></span>
+<span class="line"><span>- 这是一次 V1 与 V2 的对比，不是 V1 代码导读。任何只讲 V1 内部细节而不落到</span></span>
+<span class="line"><span>  "V2 把它改成了什么、为什么" 的段落，请直接砍掉。</span></span>
+<span class="line"><span>- 只依据我给的仓库里的真实代码回答，不要凭记忆补全 vLLM 历史版本的行为。</span></span>
+<span class="line"><span>- 每个结论都要同时给出 V1 和 V2 的 文件路径:行号；只找到一边就明说另一边没找到。</span></span>
+<span class="line"><span>- 讲 Triton kernel 时必须说清楚 program_id 的维度含义。</span></span>
+<span class="line"><span>- 每次提到一个计算，明确它跑在 CPU 还是 GPU 上。</span></span>
+<span class="line"><span>- 先给 10 行以内的结论，再展开细节。</span></span>
+<span class="line"><span>- 不要贴超过 40 行的大段源码，只贴关键几行并解释。</span></span></code></pre> </div> </article>  </main> <footer class="site-footer">© 2026 caocheng</footer> </div> <script>
+      (function () {
+        var button = document.getElementById('theme-toggle');
+        if (!button) return;
+        var colors = { light: '#f4f0e8', dark: '#141210' };
+        var sync = function (theme) {
+          document.documentElement.dataset.theme = theme;
+          localStorage.setItem('theme', theme);
+          button.setAttribute('aria-pressed', theme === 'dark' ? 'true' : 'false');
+          var meta = document.querySelector('meta[name="theme-color"]');
+          if (meta) meta.setAttribute('content', colors[theme]);
+        };
+        button.addEventListener('click', function () {
+          var next = document.documentElement.dataset.theme === 'dark' ? 'light' : 'dark';
+          sync(next);
+        });
+      })();
+    </script> </body> </html> <script type="module" src="/_astro/_slug_.astro_astro_type_script_index_0_lang.Dj5ilyM3.js"></script>

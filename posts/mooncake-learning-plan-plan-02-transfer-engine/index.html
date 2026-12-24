@@ -1,0 +1,177 @@
+<!DOCTYPE html><html lang="zh-CN"> <head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>阶段 2：Transfer Engine（本周前半 · 3–4 天） · Pinocchio</title><meta name="description" content="目标：掌握 Segment / Buffer / BatchTransfer，能把一次 KV 搬运对应到 TE API。这是 Connector 的地基。不学 TENT、不学 EP/PG、不跑满集群 bench。"><meta name="author" content="caocheng"><meta name="theme-color" content="#f4f0e8"><link rel="canonical" href="https://heckletbot.github.io/posts/mooncake-learning-plan-plan-02-transfer-engine/"><link rel="icon" href="/favicon.svg" type="image/svg+xml"><meta property="og:type" content="article"><meta property="og:title" content="阶段 2：Transfer Engine（本周前半 · 3–4 天） · Pinocchio"><meta property="og:description" content="目标：掌握 Segment / Buffer / BatchTransfer，能把一次 KV 搬运对应到 TE API。这是 Connector 的地基。不学 TENT、不学 EP/PG、不跑满集群 bench。"><meta property="og:url" content="https://heckletbot.github.io/posts/mooncake-learning-plan-plan-02-transfer-engine/"><meta property="og:site_name" content="Pinocchio"><meta property="og:locale" content="zh_CN"><script>
+      (function () {
+        var stored = localStorage.getItem('theme');
+        var theme = stored === 'light' || stored === 'dark'
+          ? stored
+          : (window.matchMedia('(prefers-color-scheme: dark)').matches ? 'dark' : 'light');
+        document.documentElement.dataset.theme = theme;
+        var meta = document.querySelector('meta[name="theme-color"]');
+        if (meta) meta.setAttribute('content', theme === 'dark' ? '#141210' : '#f4f0e8');
+      })();
+    </script><link rel="stylesheet" href="/_astro/about.D8P7ObAV.css"></head> <body> <a class="skip" href="#content">跳到正文</a> <div class="shell"> <header class="site-header"> <a class="brand" href="/"> <span class="brand-mark">P</span> <span class="brand-name">Pinocchio</span> </a> <nav class="nav" aria-label="站内"> <a href="/">文章</a><a href="/archive/">归档</a> <button id="theme-toggle" class="theme-toggle" type="button" aria-label="切换浅色或深色外观" aria-pressed="false"> <svg class="icon-moon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" aria-hidden="true"> <path d="M21 14.5A8.5 8.5 0 1 1 9.5 3 7 7 0 0 0 21 14.5z" stroke-linejoin="round"></path> </svg> <svg class="icon-sun" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" aria-hidden="true"> <circle cx="12" cy="12" r="4"></circle> <path d="M12 3v1.5M12 19.5V21M4.9 4.9l1.1 1.1M18 18l1.1 1.1M3 12h1.5M19.5 12H21M4.9 19.1 6 18M18 6l1.1-1.1" stroke-linecap="round"></path> </svg> </button> </nav> </header> <main id="content">  <article> <header class="post-header"> <p class="post-kicker"> <time datetime="2026-08-26">2026年08月26日</time>  ·   <a href="/tags/Mooncake/">Mooncake</a>  </p> <h1 class="post-title">阶段 2：Transfer Engine（本周前半 · 3–4 天）</h1> </header> <nav class="toc" aria-label="目录"> <p>目录</p> <ol> <li> <a href="#要看的内容">要看的内容</a> </li><li> <a href="#要掌握的知识">要掌握的知识</a> </li><li class="toc-sub"> <a href="#核心抽象">核心抽象</a> </li><li class="toc-sub"> <a href="#必须分清的细节">必须分清的细节</a> </li><li> <a href="#关键代码所在的文件">关键代码所在的文件</a> </li><li class="toc-sub"> <a href="#必读按走读顺序">必读（按走读顺序）</a> </li><li class="toc-sub"> <a href="#选读建立rdma-和-tcp-差在哪">选读（建立「RDMA 和 TCP 差在哪」）</a> </li><li> <a href="#自我验证">自我验证</a> </li> </ol> </nav> <div class="prose"> <p>目标：掌握 Segment / Buffer / BatchTransfer，能把一次 KV 搬运对应到 TE API。这是 Connector 的地基。不学 TENT、不学 EP/PG、不跑满集群 bench。</p>
+<hr>
+<h2 id="要看的内容">要看的内容</h2>
+<p>按这个顺序，不要一上来扎进全部 Transport 实现：</p>
+<ol>
+<li>设计文档：<a href="https://kvcache-ai.github.io/Mooncake/design/transfer-engine/index.html">Transfer Engine</a>（本地 <code>docs/source/design/transfer-engine/index.md</code>）</li>
+<li>知乎第 4 篇：<a href="https://zhuanlan.zhihu.com/p/707997501">传输与工程</a></li>
+<li>Python API：<a href="https://kvcache-ai.github.io/Mooncake/api-reference/python/transfer-engine.html">Transfer Engine Python</a></li>
+<li>头文件走读（见下一节关键文件）</li>
+<li>示例：<code>mooncake-transfer-engine/example/transfer_engine_bench.cpp</code> 里 <code>registerLocalMemory</code> → <code>allocateBatchID</code> → <code>submitTransfer</code> → <code>getTransferStatus</code> 这一段</li>
+</ol>
+<p>协议清单 <code>docs/source/getting_started/supported-protocols.md</code> 扫一眼即可：本阶段只需分清 <strong>RDMA（主路径）</strong> 和 <strong>TCP（无 RDMA 时的回退）</strong>。</p>
+<hr>
+<h2 id="要掌握的知识">要掌握的知识</h2>
+<h3 id="核心抽象">核心抽象</h3>
+<table>
+<thead>
+<tr>
+<th>抽象</th>
+<th>含义</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>Segment</td>
+<td>一块可被远程读写的地址空间。每个进程通常有且仅有一个以 <code>local_hostname</code> 命名的 RAM Segment</td>
+</tr>
+<tr>
+<td>Buffer</td>
+<td>Segment 里真正注册出去的连续区间（同一设备、同一权限）。<code>BatchTransfer</code> 的每一笔必须落在某个 Buffer 内</td>
+</tr>
+<tr>
+<td>BatchTransfer</td>
+<td>一组 READ/WRITE 请求：本地若干不连续区间 ↔ 远端 Segment 若干区间，异步提交、轮询完成</td>
+</tr>
+<tr>
+<td>Transport</td>
+<td>真正干活的后端：<code>RdmaTransport</code>、<code>TcpTransport</code> 等。TE 对外统一 API，对内按协议分发</td>
+</tr>
+</tbody>
+</table>
+<p>一次完整搬运的心智模型：</p>
+<pre class="astro-code astro-code-themes github-light github-dark-dimmed" style="background-color:#fff;--shiki-dark-bg:#22272e;color:#24292e;--shiki-dark:#adbac7; overflow-x: auto;" tabindex="0" data-language="text"><code><span class="line"><span>init(metadata, local_server_name)</span></span>
+<span class="line"><span>  → registerLocalMemory(本地 KV / DRAM)</span></span>
+<span class="line"><span>  → openSegment(对端 hostname)          # 拿到 SegmentID</span></span>
+<span class="line"><span>  → allocateBatchID(N)</span></span>
+<span class="line"><span>  → 填 TransferRequest{opcode, source, target_id, target_offset, length}</span></span>
+<span class="line"><span>  → submitTransfer(batch_id, requests)</span></span>
+<span class="line"><span>  → getTransferStatus / getBatchTransferStatus 直到 COMPLETED</span></span></code></pre>
+<h3 id="必须分清的细节">必须分清的细节</h3>
+<ul>
+<li><strong>READ vs WRITE 的主语是本地</strong>：<code>WRITE</code> 是把本地 <code>source</code> 写到远端 <code>target_id + target_offset</code>；<code>READ</code> 是从远端读到本地。</li>
+<li><strong>元数据服务 ≠ 数据面</strong>。etcd / HTTP / Redis / <code>P2PHANDSHAKE</code> 只交换 Segment、rkey、拓扑；payload 不走 Master。vLLM Connector 用的是 <code>P2PHANDSHAKE</code>，不单独起 etcd。</li>
+<li><strong>拓扑选路</strong>：多 NIC 时按 NUMA / GPU 亲和选 preferred HCA；大块会切 slice，多网卡并行。失败会换备选路径。</li>
+<li><strong>注册才可远程访问</strong>：没 <code>registerLocalMemory</code> 的地址，对端 <code>openSegment</code> 也写不进去。GPU 路径通常还要 GPUDirect。</li>
+<li><strong>Python 层是薄封装</strong>：<code>mooncake.engine.TransferEngine.initialize</code> / <code>batch_register_memory</code> / <code>batch_transfer_sync_write</code> 最终落到同一套 C++ API。</li>
+</ul>
+<p>能口述即可，不必自己实现 RDMA QP。</p>
+<hr>
+<h2 id="关键代码所在的文件">关键代码所在的文件</h2>
+<p>路径均相对 <code>D:\docs\Mooncake</code>。</p>
+<h3 id="必读按走读顺序">必读（按走读顺序）</h3>
+<table>
+<thead>
+<tr>
+<th>文件</th>
+<th>盯什么</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td><code>mooncake-transfer-engine/include/transfer_engine.h</code></td>
+<td>对外 API：<code>init</code>、<code>openSegment</code>、<code>registerLocalMemory</code>、<code>allocateBatchID</code>、<code>submitTransfer</code>、<code>getTransferStatus</code></td>
+</tr>
+<tr>
+<td><code>mooncake-transfer-engine/include/transport/transport.h</code></td>
+<td><code>TransferRequest</code>（<code>opcode/source/target_id/target_offset/length</code>）、<code>TransferStatusEnum</code></td>
+</tr>
+<tr>
+<td><code>mooncake-transfer-engine/include/transfer_metadata.h</code></td>
+<td>集群里如何发现对端 Segment / Buffer / handshake</td>
+</tr>
+<tr>
+<td><code>mooncake-transfer-engine/include/topology.h</code></td>
+<td><code>TopologyEntry.preferred_hca</code>：为什么不是随便挑一张网卡</td>
+</tr>
+<tr>
+<td><code>mooncake-transfer-engine/include/multi_transport.h</code></td>
+<td>多协议时请求如何分发给具体 Transport</td>
+</tr>
+<tr>
+<td><code>mooncake-transfer-engine/src/transfer_engine.cpp</code></td>
+<td><code>TransferEngine</code> 对 <code>TransferEngineImpl</code> 的转发</td>
+</tr>
+<tr>
+<td><code>mooncake-transfer-engine/include/transfer_engine_impl.h</code></td>
+<td>真正的引擎状态（segment 表、transport 安装）</td>
+</tr>
+<tr>
+<td><code>mooncake-integration/transfer_engine/transfer_engine_py.h</code></td>
+<td>Python 看见的名字：<code>initialize</code>、<code>batchTransferSyncWrite/Read</code></td>
+</tr>
+<tr>
+<td><code>mooncake-integration/transfer_engine/transfer_engine_py.cpp</code></td>
+<td><code>PYBIND11_MODULE(engine, …)</code>，对应 <code>from mooncake.engine import TransferEngine</code></td>
+</tr>
+<tr>
+<td><code>mooncake-transfer-engine/example/transfer_engine_bench.cpp</code></td>
+<td>最短可跟的调用序列</td>
+</tr>
+</tbody>
+</table>
+<h3 id="选读建立rdma-和-tcp-差在哪">选读（建立「RDMA 和 TCP 差在哪」）</h3>
+<table>
+<thead>
+<tr>
+<th>文件</th>
+<th>盯什么</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td><code>mooncake-transfer-engine/include/transport/rdma_transport/rdma_transport.h</code></td>
+<td>RDMA 路径入口</td>
+</tr>
+<tr>
+<td><code>mooncake-transfer-engine/src/transport/rdma_transport/rdma_transport.cpp</code></td>
+<td><code>registerLocalMemoryInternal</code>、<code>submitTransferTask</code></td>
+</tr>
+<tr>
+<td><code>mooncake-transfer-engine/src/transport/tcp_transport/tcp_transport.cpp</code></td>
+<td>无 RDMA 时的回退；理解后就知道 Connector 里 <code>VLLM_MOONCAKE_PROTOCOL=rdma|tcp</code> 改的是什么</td>
+</tr>
+</tbody>
+</table>
+<p>不要进 <code>mooncake-transfer-engine/tent/</code>（下一代引擎，本计划跳过）。</p>
+<hr>
+<h2 id="自我验证">自我验证</h2>
+<ol>
+<li>用自己的话定义 Segment 和 Buffer。一次 <code>submitTransfer</code> 里的 <code>source</code> 和 <code>target_offset</code> 分别必须落在哪里？</li>
+<li>写出 <code>TransferRequest</code> 的五个核心字段，并解释 <code>WRITE</code> 时数据从哪到哪。</li>
+<li><code>openSegment("192.168.0.3:12345")</code> 成功意味着什么？它会不会把 KV 拷过来？</li>
+<li>为什么必须先 <code>registerLocalMemory</code> 再让对端来写？不注册会失败在哪一层？</li>
+<li><code>P2PHANDSHAKE</code>、etcd、HTTP 三种 metadata 后端的共同点是什么？数据面走它们吗？</li>
+<li>从 Python <code>engine.batch_transfer_sync_write(remote_session, src_ptrs, dst_ptrs, lengths)</code> 往下，对应到 C++ 的哪几个调用？</li>
+<li>一台机器两张 RDMA 网卡、两块 GPU。TE 根据什么决定用 <code>mlx5_0</code> 还是 <code>mlx5_1</code>？相关结构在哪个头文件？</li>
+<li>TCP Transport 和 RDMA Transport 对「本地 VRAM ↔ 远端 DRAM」的支持差异是什么？这如何影响无 RDMA 环境的学习方式？</li>
+<li><code>allocateBatchID</code> 和 <code>freeBatchID</code> 为什么成对出现？<code>getTransferStatus</code> 返回 <code>PENDING</code> 和 <code>COMPLETED</code> 时调用方该怎么做？</li>
+<li>若一次搬运 128 个不连续 KV block，你会构造 128 个 <code>TransferRequest</code> 还是 1 个？Batch 的意义是什么？</li>
+</ol> </div> </article>  </main> <footer class="site-footer">© 2026 caocheng</footer> </div> <script>
+      (function () {
+        var button = document.getElementById('theme-toggle');
+        if (!button) return;
+        var colors = { light: '#f4f0e8', dark: '#141210' };
+        var sync = function (theme) {
+          document.documentElement.dataset.theme = theme;
+          localStorage.setItem('theme', theme);
+          button.setAttribute('aria-pressed', theme === 'dark' ? 'true' : 'false');
+          var meta = document.querySelector('meta[name="theme-color"]');
+          if (meta) meta.setAttribute('content', colors[theme]);
+        };
+        button.addEventListener('click', function () {
+          var next = document.documentElement.dataset.theme === 'dark' ? 'light' : 'dark';
+          sync(next);
+        });
+      })();
+    </script> </body> </html> <script type="module" src="/_astro/_slug_.astro_astro_type_script_index_0_lang.Dj5ilyM3.js"></script>

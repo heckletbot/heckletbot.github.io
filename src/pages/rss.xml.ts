@@ -1,9 +1,9 @@
 import rss from '@astrojs/rss';
 import { site } from '../data/site';
-import { getPosts } from '../data/posts';
+import { getListedPosts } from '../data/posts';
 
 export async function GET(context: { site: string | URL }) {
-  const posts = await getPosts();
+  const posts = await getListedPosts();
   return rss({
     title: site.title,
     description: site.description,

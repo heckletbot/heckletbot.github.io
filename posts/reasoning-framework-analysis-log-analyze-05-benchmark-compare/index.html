@@ -1,0 +1,104 @@
+<!DOCTYPE html><html lang="zh-CN"> <head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>Benchmark 出数与收益判定 · Pinocchio</title><meta name="description" content="日志分析的数据入口：bench 写出 tunereports/，compare 对照基线，决定留改还是回退。不负责融 Kernel；只保证「同一负载、先热再测、数字可解析」。"><meta name="author" content="caocheng"><meta name="theme-color" content="#f4f0e8"><link rel="canonical" href="https://heckletbot.github.io/posts/reasoning-framework-analysis-log-analyze-05-benchmark-compare/"><link rel="icon" href="/favicon.svg" type="image/svg+xml"><meta property="og:type" content="article"><meta property="og:title" content="Benchmark 出数与收益判定 · Pinocchio"><meta property="og:description" content="日志分析的数据入口：bench 写出 tunereports/，compare 对照基线，决定留改还是回退。不负责融 Kernel；只保证「同一负载、先热再测、数字可解析」。"><meta property="og:url" content="https://heckletbot.github.io/posts/reasoning-framework-analysis-log-analyze-05-benchmark-compare/"><meta property="og:site_name" content="Pinocchio"><meta property="og:locale" content="zh_CN"><script>
+      (function () {
+        var stored = localStorage.getItem('theme');
+        var theme = stored === 'light' || stored === 'dark'
+          ? stored
+          : (window.matchMedia('(prefers-color-scheme: dark)').matches ? 'dark' : 'light');
+        document.documentElement.dataset.theme = theme;
+        var meta = document.querySelector('meta[name="theme-color"]');
+        if (meta) meta.setAttribute('content', theme === 'dark' ? '#141210' : '#f4f0e8');
+      })();
+    </script><link rel="stylesheet" href="/_astro/about.D8P7ObAV.css"></head> <body> <a class="skip" href="#content">跳到正文</a> <div class="shell"> <header class="site-header"> <a class="brand" href="/"> <span class="brand-mark">P</span> <span class="brand-name">Pinocchio</span> </a> <nav class="nav" aria-label="站内"> <a href="/">文章</a><a href="/archive/">归档</a> <button id="theme-toggle" class="theme-toggle" type="button" aria-label="切换浅色或深色外观" aria-pressed="false"> <svg class="icon-moon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" aria-hidden="true"> <path d="M21 14.5A8.5 8.5 0 1 1 9.5 3 7 7 0 0 0 21 14.5z" stroke-linejoin="round"></path> </svg> <svg class="icon-sun" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" aria-hidden="true"> <circle cx="12" cy="12" r="4"></circle> <path d="M12 3v1.5M12 19.5V21M4.9 4.9l1.1 1.1M18 18l1.1 1.1M3 12h1.5M19.5 12H21M4.9 19.1 6 18M18 6l1.1-1.1" stroke-linecap="round"></path> </svg> </button> </nav> </header> <main id="content">  <article> <header class="post-header"> <p class="post-kicker"> <time datetime="2026-08-27">2026年08月27日</time>  ·   <a href="/tags/推理/">推理</a>  </p> <h1 class="post-title">Benchmark 出数与收益判定</h1> </header> <nav class="toc" aria-label="目录"> <p>目录</p> <ol> <li> <a href="#怎么跑vllm-benchmark">怎么跑（vllm-benchmark）</a> </li><li> <a href="#脚本认哪些行">脚本认哪些行</a> </li><li> <a href="#对比之后做什么vllm-compare">对比之后做什么（vllm-compare）</a> </li> </ol> </nav> <div class="prose"> <p>日志分析的<strong>数据入口</strong>：bench 写出 <code>tune_reports/</code>，compare 对照基线，决定留改还是回退。不负责融 Kernel；只保证「同一负载、先热再测、数字可解析」。</p>
+<pre class="mermaid">flowchart LR
+  W[Warm up 一次] --> B["跑 bench → round_N_result.txt"]
+  B --> C[compare vs baseline]
+  C -->|任一指标过阈值| K[留改 + 报告；可升基线]
+  C -->|全无收益| R[回退本轮改动 + 记失败方向]</pre>
+<hr>
+<h2 id="怎么跑vllm-benchmark">怎么跑（vllm-benchmark）</h2>
+<ol>
+<li>部署成功后必须 <strong>warm up</strong>：让 Prefill / Decode / RouteServer 都被打到，避免冷启动污染 TTFT。命令成功即可，不存结果；后续轮次复用，不要每轮重问。</li>
+<li>执行用户给的测试命令，stdout/stderr 整段留下。</li>
+<li>存 <code>tune_reports/round_{N}_result.txt</code>；N=0 再拷一份 <code>tune_reports/baseline.txt</code>。</li>
+<li>口头摘要：吞吐、TTFT、TPOT 即可。</li>
+</ol>
+<p>没有 warm up 命令就停，不要直接压测。</p>
+<hr>
+<h2 id="脚本认哪些行">脚本认哪些行</h2>
+<p><code>compare_benchmark.py</code> 用正则从 <strong>vLLM benchmark 英文报表</strong> 抠数。字段对不上（中文 bench、只印 QPS 别名）会解析成空，对比无意义。</p>
+<table>
+<thead>
+<tr>
+<th>文本里长这样</th>
+<th>key</th>
+<th>收益方向</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td><code>Request throughput: X req/s</code></td>
+<td><code>request_throughput</code></td>
+<td>升</td>
+</tr>
+<tr>
+<td><code>Output throughput: X tokens/s</code></td>
+<td><code>output_throughput</code></td>
+<td>升</td>
+</tr>
+<tr>
+<td><code>Mean TTFT (ms): X</code></td>
+<td><code>ttft_mean_ms</code></td>
+<td>降</td>
+</tr>
+<tr>
+<td><code>P99 TTFT (ms): X</code></td>
+<td><code>ttft_p99_ms</code></td>
+<td>降</td>
+</tr>
+<tr>
+<td><code>Mean TPOT (ms): X</code></td>
+<td><code>tpot_mean_ms</code></td>
+<td>降</td>
+</tr>
+<tr>
+<td><code>Mean e2e latency (ms): X</code></td>
+<td><code>e2e_mean_ms</code></td>
+<td>降</td>
+</tr>
+</tbody>
+</table>
+<p>规则（默认阈值 5%，<code>--threshold 0.03</code> 可改）：</p>
+<ul>
+<li>key 含 <code>throughput</code>：变化率 <strong>> +阈值</strong> 算该项有收益</li>
+<li>其余当 latency：变化率 <strong>&#x3C; −阈值</strong> 算该项有收益</li>
+<li>基线为 0 的 key 跳过</li>
+<li><strong><code>has_improvement</code> = 任一项 <code>improved</code></strong>；退出码 0 有收益、1 无收益</li>
+</ul>
+<p>开口时要补一句：脚本是 <strong>OR 不是 AND</strong>。TTFT 掉 40%、QPS 掉 2%，仍会判有收益。时延优先的轮次这是对的；吞吐优先时不要被退出码 0 骗过，要自己看 comparison 表。</p>
+<hr>
+<h2 id="对比之后做什么vllm-compare">对比之后做什么（vllm-compare）</h2>
+<pre class="astro-code astro-code-themes github-light github-dark-dimmed" style="background-color:#fff;--shiki-dark-bg:#22272e;color:#24292e;--shiki-dark:#adbac7; overflow-x: auto;" tabindex="0" data-language="bash"><code><span class="line"><span style="color:#6F42C1;--shiki-dark:#F69D50">python</span><span style="color:#032F62;--shiki-dark:#96D0FF"> compare_benchmark.py</span><span style="color:#032F62;--shiki-dark:#96D0FF"> tune_reports/baseline.txt</span><span style="color:#032F62;--shiki-dark:#96D0FF"> tune_reports/round_{N}_result.txt</span></span>
+<span class="line"><span style="color:#6F42C1;--shiki-dark:#F69D50">python</span><span style="color:#032F62;--shiki-dark:#96D0FF"> compare_benchmark.py</span><span style="color:#032F62;--shiki-dark:#96D0FF"> ...</span><span style="color:#005CC5;--shiki-dark:#6CB6FF"> --threshold</span><span style="color:#005CC5;--shiki-dark:#6CB6FF"> 0.03</span></span></code></pre>
+<ul>
+<li><strong>有收益</strong>：记下本轮改了哪些文件；生成 <code>tune_reports/round_{N}_report.md</code>；问要不要把当前结果升成新基线。</li>
+<li><strong>无收益</strong>：回退本轮代码（<code>checkout</code> / <code>stash</code>），报告里写清失败方向，下一轮别重复同一假设。</li>
+</ul>
+<p>和日志分析的衔接：本轮报告里的「还差的指标」就是下一轮的调优方向（例如 TTFT 好了、TPOT 没动 → 下一轮不要再拧 Host 下载）。</p>
+<p>下一篇可回到 <a href="/posts/reasoning-framework-analysis-log-analyze-01-metrics-keywords/">日志关键字</a> 选方向，或 <a href="/posts/reasoning-framework-analysis-log-analyze-04-speak/">口头讲稿</a>。</p> </div> </article>  </main> <footer class="site-footer">© 2026 caocheng</footer> </div> <script>
+      (function () {
+        var button = document.getElementById('theme-toggle');
+        if (!button) return;
+        var colors = { light: '#f4f0e8', dark: '#141210' };
+        var sync = function (theme) {
+          document.documentElement.dataset.theme = theme;
+          localStorage.setItem('theme', theme);
+          button.setAttribute('aria-pressed', theme === 'dark' ? 'true' : 'false');
+          var meta = document.querySelector('meta[name="theme-color"]');
+          if (meta) meta.setAttribute('content', colors[theme]);
+        };
+        button.addEventListener('click', function () {
+          var next = document.documentElement.dataset.theme === 'dark' ? 'light' : 'dark';
+          sync(next);
+        });
+      })();
+    </script> </body> </html> <script type="module" src="/_astro/_slug_.astro_astro_type_script_index_0_lang.Dj5ilyM3.js"></script>

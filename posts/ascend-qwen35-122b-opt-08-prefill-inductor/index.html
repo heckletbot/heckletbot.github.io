@@ -1,0 +1,284 @@
+<!DOCTYPE html><html lang="zh-CN"> <head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>Prefill Inductor 图级编译优化 · Pinocchio</title><meta name="description" content="Inductor 是 PyTorch torch.compile 默认的图编译后端，不是一种图格式，也不是 ACLGraph 那种「把已经下发的算子录下来回放」。"><meta name="author" content="caocheng"><meta name="theme-color" content="#f4f0e8"><link rel="canonical" href="https://heckletbot.github.io/posts/ascend-qwen35-122b-opt-08-prefill-inductor/"><link rel="icon" href="/favicon.svg" type="image/svg+xml"><meta property="og:type" content="article"><meta property="og:title" content="Prefill Inductor 图级编译优化 · Pinocchio"><meta property="og:description" content="Inductor 是 PyTorch torch.compile 默认的图编译后端，不是一种图格式，也不是 ACLGraph 那种「把已经下发的算子录下来回放」。"><meta property="og:url" content="https://heckletbot.github.io/posts/ascend-qwen35-122b-opt-08-prefill-inductor/"><meta property="og:site_name" content="Pinocchio"><meta property="og:locale" content="zh_CN"><script>
+      (function () {
+        var stored = localStorage.getItem('theme');
+        var theme = stored === 'light' || stored === 'dark'
+          ? stored
+          : (window.matchMedia('(prefers-color-scheme: dark)').matches ? 'dark' : 'light');
+        document.documentElement.dataset.theme = theme;
+        var meta = document.querySelector('meta[name="theme-color"]');
+        if (meta) meta.setAttribute('content', theme === 'dark' ? '#141210' : '#f4f0e8');
+      })();
+    </script><link rel="stylesheet" href="/_astro/about.D8P7ObAV.css"></head> <body> <a class="skip" href="#content">跳到正文</a> <div class="shell"> <header class="site-header"> <a class="brand" href="/"> <span class="brand-mark">P</span> <span class="brand-name">Pinocchio</span> </a> <nav class="nav" aria-label="站内"> <a href="/">文章</a><a href="/archive/">归档</a> <button id="theme-toggle" class="theme-toggle" type="button" aria-label="切换浅色或深色外观" aria-pressed="false"> <svg class="icon-moon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" aria-hidden="true"> <path d="M21 14.5A8.5 8.5 0 1 1 9.5 3 7 7 0 0 0 21 14.5z" stroke-linejoin="round"></path> </svg> <svg class="icon-sun" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" aria-hidden="true"> <circle cx="12" cy="12" r="4"></circle> <path d="M12 3v1.5M12 19.5V21M4.9 4.9l1.1 1.1M18 18l1.1 1.1M3 12h1.5M19.5 12H21M4.9 19.1 6 18M18 6l1.1-1.1" stroke-linecap="round"></path> </svg> </button> </nav> </header> <main id="content">  <article> <header class="post-header"> <p class="post-kicker"> <time datetime="2026-08-26">2026年08月26日</time>  ·   <a href="/tags/昇腾/">昇腾</a> 、 <a href="/tags/推理/">推理</a>  </p> <h1 class="post-title">Prefill Inductor 图级编译优化</h1> </header> <nav class="toc" aria-label="目录"> <p>目录</p> <ol> <li> <a href="#什么是-inductor">什么是 Inductor</a> </li><li> <a href="#图级编译怎么理解优化在不在运行时做">图级编译怎么理解；优化在不在运行时做</a> </li><li> <a href="#动态-shape-的捕获是什么">动态 shape 的捕获是什么</a> </li><li> <a href="#符号维是怎么做出来的为什么不必焊死-shape">符号维是怎么做出来的（为什么不必焊死 shape）</a> </li><li> <a href="#是不是必须算子先有动态实现才能用-inductor">是不是必须算子先有「动态实现」才能用 Inductor</a> </li><li> <a href="#融合一次下发和动态-shape-是两件事">融合一次下发，和动态 shape 是两件事</a> </li><li> <a href="#关掉-tritonfallback-到-npu-原算子这些优化还在吗">关掉 Triton、fallback 到 NPU 原算子，这些优化还在吗</a> </li><li> <a href="#问题怎么识别">问题怎么识别</a> </li><li> <a href="#具体怎么改实现">具体怎么改实现</a> </li><li> <a href="#学习要点">学习要点</a> </li> </ol> </nav> <div class="prose"> <ul>
+<li>链路：主模型 + MTP 的 Prefill 编译</li>
+<li>收益：不定长并发下 TTFT ↓ 10ms+（短序列更明显）</li>
+<li>开启：删 <code>--enforce-eager</code>；加 <code>--additional-config '{"ascend_turbo_graph_config":{"enabled":true}}'</code>；MTP 去掉 <code>speculative_config.enforce_eager: true</code></li>
+</ul>
+<h2 id="什么是-inductor">什么是 Inductor</h2>
+<p>Inductor 是 PyTorch <code>torch.compile</code> 默认的<strong>图编译后端</strong>，不是一种图格式，也不是 ACLGraph 那种「把已经下发的算子录下来回放」。</p>
+<p><code>torch.compile</code> 三截：</p>
+<pre class="astro-code astro-code-themes github-light github-dark-dimmed" style="background-color:#fff;--shiki-dark-bg:#22272e;color:#24292e;--shiki-dark:#adbac7; overflow-x: auto;" tabindex="0" data-language="text"><code><span class="line"><span>Python forward</span></span>
+<span class="line"><span>    → Dynamo：把 eager 代码收成一张 FX 图（带 shape/类型守卫）</span></span>
+<span class="line"><span>    → Inductor：在这张图上做融合、调度、内存规划，再 lowering 成可执行 kernel</span></span>
+<span class="line"><span>    → 运行：走编译产物；命中缓存就不再编</span></span></code></pre>
+<p>eager 是一算子一 launch。Inductor 把一段 forward 当成一张图优化：相邻逐点算子合成一个 kernel、少几次 HBM 往返、少几次 host 下发。GPU 上它常生成 Triton kernel；这条优化用的是昇腾后端 <code>torch_npu._inductor</code>，关掉 Triton，lowering 到 NPU 原生算子（AscendKernel）。</p>
+<p>和这篇里先试过的 <strong>ACLGraph</strong> 对比：</p>
+<table>
+<thead>
+<tr>
+<th></th>
+<th>ACLGraph（类 CUDA Graph）</th>
+<th>Inductor</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>干什么</td>
+<td>录一段已有算子序列，之后 replay</td>
+<td>真正编译图：融合、codegen、内存规划</td>
+</tr>
+<tr>
+<td>动态 shape</td>
+<td>基本靠分档（piecewise / bucket）</td>
+<td>符号 shape，同一套产物能吃一档跨度</td>
+</tr>
+<tr>
+<td>和多 stream</td>
+<td>整段绑在同一 stream 顺序执行</td>
+<td>不强制单 stream，能和 HCCL overlap 共存</td>
+</tr>
+<tr>
+<td>图是什么</td>
+<td>录制后的 replay 图</td>
+<td><code>torch.compile</code> 的 FX 图，用来做编译优化</td>
+</tr>
+</tbody>
+</table>
+<p>所以「Prefill Inductor 图级编译优化」= 把 Prefill 的 forward 交给 Dynamo 收成 FX 图，Inductor 在这张图上做融合 / 消冗余 / buffer 规划 / codegen。不是 eager 逐算子下发，也不是 ACLGraph 回放。不用「入图」这个词：它容易听成「录进回放图」。</p>
+<h2 id="图级编译怎么理解优化在不在运行时做">图级编译怎么理解；优化在不在运行时做</h2>
+<p><strong>图级编译</strong> = 这段 forward 不再 eager 一个算子立刻 launch，而是先被收成一张 FX 图，再在图上做编译期优化。</p>
+<pre class="astro-code astro-code-themes github-light github-dark-dimmed" style="background-color:#fff;--shiki-dark-bg:#22272e;color:#24292e;--shiki-dark:#adbac7; overflow-x: auto;" tabindex="0" data-language="text"><code><span class="line"><span>eager：      op1 launch → op2 launch → op3 launch     （没有图，编译器看不见整段）</span></span>
+<span class="line"><span>图级编译：   [op1 → op2 → op3] 收成 FX 图 → Inductor 优化 → 之后按编译产物执行</span></span></code></pre>
+<p><code>fullgraph=True</code> 表示整条 Prefill forward 都必须留在这张图里，不许中途 graph break 掉回 eager。</p>
+<p><strong>优化在编译期做完</strong>（融合、消冗余、buffer 规划、codegen）。运行期每个请求不做第二遍优化，只是：</p>
+<ol>
+<li>查守卫：这次的 rank/dtype/动态维还适用这张图吗</li>
+<li>代入本次 <code>s0</code>，launch 已经编好的 kernel</li>
+</ol>
+<p>不是每个请求现场再融合、再规划内存。首次或守卫 miss 时，编译会发生在服务进程里，那仍是在<strong>做一次编译</strong>，不是运行时优化器。</p>
+<h2 id="动态-shape-的捕获是什么">动态 shape 的捕获是什么</h2>
+<p>「捕获」是 <strong>Dynamo 的事</strong>，发生在 Inductor 编译之前。第一次（或守卫失败后）跑 Prefill forward 时，Dynamo 跟着 Python 走一遍，把算子收成一张 FX 图，并记下这张图什么时候还能用——这套记录叫 <strong>guard（守卫）</strong>。</p>
+<p>图上每个 tensor 都有 shape。捕获时有两条路：</p>
+<p><strong>静态捕获（默认容易走成这样）</strong><br>
+第一次请求是 1024 token，图里把 <code>seq=1024</code> 焊死，守卫写成「长度必须还是 1024」。下一条 800 token 进来，守卫 miss → 重新捕获、重新编译。Prefill 从几十到几十万，等于几乎一请求一编，编译税把融合收益吃光。</p>
+<p><strong>动态 shape 捕获</strong><br>
+预先（或由 Dynamo 自动）把<strong>会变的维</strong>标成符号，比如 <code>seq = s0</code>，而不是 1024。图里写的是「长度为 s0 的 matmul / RMSNorm / RoPE」，守卫只卡 rank、dtype、device，以及「这维是动态的」。800 和 1024 共用同一张图、同一份 Inductor 产物；运行时把 <code>s0=800</code> 填进去。</p>
+<pre class="astro-code astro-code-themes github-light github-dark-dimmed" style="background-color:#fff;--shiki-dark-bg:#22272e;color:#24292e;--shiki-dark:#adbac7; overflow-x: auto;" tabindex="0" data-language="text"><code><span class="line"><span>捕获（Dynamo）</span></span>
+<span class="line"><span>    静态:  input[1024, H] → 图焊死 1024，守卫: seq==1024</span></span>
+<span class="line"><span>    动态:  input[s0, H]   → 图留下符号 s0，守卫: rank/dtype 对，s0 可变</span></span>
+<span class="line"><span></span></span>
+<span class="line"><span>编译（Inductor）</span></span>
+<span class="line"><span>    对着这张带 s0 的图做融合 / lowering，生成「按运行时长度工作」的 kernel</span></span>
+<span class="line"><span></span></span>
+<span class="line"><span>运行</span></span>
+<span class="line"><span>    命中缓存：代入本次的 s0，直接跑</span></span>
+<span class="line"><span>    未命中：再走一遍捕获+编译（结构变了，或之前按静态编过）</span></span></code></pre>
+<p>这就是原文说的三阶段：<strong>捕获 / 编译 / 运行期缓存复用</strong>。动态指的是捕获阶段留下符号维，不是 Inductor 每次现场重编。</p>
+<p>和 ACLGraph 分档的差别：piecewise 是「准备好几张固定长度的回放图（1、2、4、…、8192），请求 pad 进某个桶」。桶盖不住就 miss，还多付编译税。动态 shape 捕获是「一张带 s0 的编译图，很多长度都能套」。业务不定长跨度远超当时 8192 档，所以 piecewise 无收益，才换 Inductor 这条。</p>
+<p>代价：符号维上有些优化更保守（不能按某个固定长度死展开）。<code>fullgraph=True</code> 是为了整条 forward 都留在同一张带 s0 的图里，融合才吃得满；中途 graph break 会把后面踢回 eager，动态捕获也救不了那截。</p>
+<h2 id="符号维是怎么做出来的为什么不必焊死-shape">符号维是怎么做出来的（为什么不必焊死 shape）</h2>
+<p>「编译必须固定 shape」对的是 <strong>ACLGraph / CUDA Graph</strong>：回放图把 launch 配置、tensor 地址、grid 都录死，长度一变就不能 replay。Inductor 不是回放器，它是 <strong>codegen</strong>：生成「长度当参数」的 kernel，所以编译期不必知道 800 还是 1024。</p>
+<p>实现上分三步，符号是在捕获时种下的，不是 Inductor 事后猜的。</p>
+<p><strong>1. 捕获时用 FakeTensor + SymInt，不拿真实数往前推</strong></p>
+<p>Dynamo 不跑真 NPU。每个中间结果是 FakeTensor：dtype / rank / device 是真的，尺寸可以是符号 <code>s0</code>（<code>torch.SymInt</code>），派生长度是表达式（<code>s0 * 2</code>、<code>s0 // 32</code>）。第一次请求的 1024 只当 <strong>hint</strong>（给 Inductor 看个例子、估个 grid），不写进守卫。</p>
+<p>维变成符号的来源：</p>
+<ul>
+<li>显式：<code>torch._dynamo.mark_dynamic(x, 0)</code>，或 <code>torch.compile(dynamic=True)</code></li>
+<li>自动：第一次常按静态编；第二次换了长度，守卫失败，Dynamo 把这维升成 <code>s0</code> 再编一次（automatic dynamic）</li>
+</ul>
+<p>图结构（有哪些算子、谁连谁、几维、dtype）是编译期固定的；<strong>各维有多长</strong>是运行期才填的。</p>
+<p><strong>2. Inductor 对着符号表达式 lowering，kernel 带运行时长度</strong></p>
+<p>IR 里 size 是 <code>sympy</code> 表达式，不是常量。生成出来的 kernel 类似：</p>
+<pre class="astro-code astro-code-themes github-light github-dark-dimmed" style="background-color:#fff;--shiki-dark-bg:#22272e;color:#24292e;--shiki-dark:#adbac7; overflow-x: auto;" tabindex="0" data-language="text"><code><span class="line"><span>kernel(x, y, s0):          # s0 是入参</span></span>
+<span class="line"><span>    for i in 0..s0:        # 循环上界运行时才知道</span></span>
+<span class="line"><span>        y[i] = f(x[i])</span></span>
+<span class="line"><span>grid = cdiv(s0, BLOCK)     # launch 配置也按本次 s0 算</span></span></code></pre>
+<p>融合、buffer 复用看的是「这两段同长度 / 生命周期不重叠」，用的是符号等式（<code>s0 == s0</code>），不依赖具体是 800。昇腾侧关掉 Triton 之后，同样把 <code>s0</code> 传给 AscendKernel / NPU 原生算子——这些 API 本来就接受运行时 dim。</p>
+<p><strong>3. 守卫卡住的是结构，不是某个长度</strong></p>
+<p>还要固定、会触发重编的：rank、dtype、device、stride 模式、以及「<code>if seq > 512:</code>」这种按具体值走的控制流。<br>
+不必固定的：token 数、batch 里实际 token 总和。</p>
+<p>所以不是「编译突然不需要 shape 了」，而是 <strong>编译需要的是 shape 的结构，不是 shape 的数值</strong>。ACLGraph 把数值也录进去了；Inductor 只把结构编进去，数值当参数。</p>
+<p>仍会被迫焊死的情况：某个 NPU 算子没有动态实现、或 Inductor 为了对齐假设了 <code>s0 % 8 == 0</code>。之后来了不满足的长度，守卫 miss，再编一份。动态不是无限万能，是把「每个长度一份图」收成「同一结构一份图」。</p>
+<h2 id="是不是必须算子先有动态实现才能用-inductor">是不是必须算子先有「动态实现」才能用 Inductor</h2>
+<p>不是。打开 Inductor <strong>不要求</strong> GPU/NPU 上每个算子都另做一套动态版。分两类：</p>
+<p><strong>Inductor 自己生成的 kernel</strong>（逐点、融合、不少 reduction）<br>
+动态能力在 codegen 里：<code>s0</code> 当参数写进 kernel。不存在「先向厂家要一份动态实现」这一步。GPU 上是 Triton/C++，这里关掉 Triton 后走 AscendKernel，同样按运行时 dim 生成。</p>
+<p><strong>Inductor 调不着、只能调用现成库算子的</strong>（GEMM、FlashAttn、HCCL、<code>reshape_and_cache</code>、RoPE…）<br>
+这些本来就是「调用时传入 m/n/k」的 API，大多数 <strong>eager 就接受运行时长度</strong>，并没有单独的 static/dynamic 两个实现。Inductor 只是在图里把这次的 <code>s0</code> 传进去。</p>
+<p>会卡住的是第三种：算子内部自己是 <strong>固定 shape 回放</strong>（里面套了 ACLGraph / 只编过一个长度），或符号维 lowering 失败。这时 Inductor 只能：</p>
+<ul>
+<li>把这维焊死（每个长度一份守卫/一份编译），或</li>
+<li>graph break，这段回 eager</li>
+</ul>
+<p>所以：</p>
+<ul>
+<li><strong>能用 Inductor</strong>：不依赖「全家都有动态实现」</li>
+<li><strong>一整张 Prefill 图都吃动态 shape</strong>：热路径上的库算子必须能按运行时 dim 工作（或 Inductor 能自己生成）。做不到的那截就会特化或掉出图</li>
+</ul>
+<p>这篇优化关掉 Triton、走 NPU 原生算子，前提是这些 ACLNN/ATB 接口本身吃运行时 dim。<code>reshape_and_cache</code> / RoPE 要改的是原地写语义（反函数化），不是「缺动态版」。</p>
+<h2 id="融合一次下发和动态-shape-是两件事">融合一次下发，和动态 shape 是两件事</h2>
+<p>容易把 Inductor 收成一句话：「融合了，中间不必带动态 shape，输入传一次长度，launch 一次就下发多个算子。」前半（融合少 launch）对，后半（所以才能动态）不对。</p>
+<p>Inductor 做两件<strong>正交</strong>的事：</p>
+<table>
+<thead>
+<tr>
+<th></th>
+<th>融合 / 少下发</th>
+<th>动态 shape</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>何时发生</td>
+<td><strong>编译期</strong>把 add+mul+rms 收成一个 kernel</td>
+<td><strong>编译期</strong>把长度写成 kernel 参数 <code>s0</code></td>
+</tr>
+<tr>
+<td>运行期（launch）</td>
+<td>一次 launch 跑完原来好几个小算子</td>
+<td>把本次 <code>s0=800</code> 填进去</td>
+</tr>
+<tr>
+<td>没有它时</td>
+<td>仍可动态：每个小算子各自带 <code>s0</code> launch</td>
+<td>仍可融合：焊死 1024 也能融，只是换长度要重编</td>
+</tr>
+</tbody>
+</table>
+<p>eager：<code>rms</code> launch 一次、<code>mul</code> 一次、<code>add</code> 一次，中间结果写 HBM。<br>
+融合后：一个 kernel 里在寄存器里做完，<strong>少的是 launch 次数和 HBM 往返</strong>，不是「中间不再有长度」。循环仍是 <code>for i in 0..s0</code>，中间值跟着同一个 <code>s0</code> 走，只是不再变成独立的全局 tensor。</p>
+<p>没融进去的大算子（matmul、attention）照样各自 launch，它们的输入/输出 tensor 该有动态 shape 还是有，只是 Inductor 做了 buffer 复用。</p>
+<p>动态 shape 能用，是因为 <strong>codegen 把长度当参数</strong>；融合只是顺带让一次 launch 多干点活。ACLGraph 也能「一次 replay 很多算子」，但长度焊死——说明少下发 ≠ 能动态。</p>
+<p>时间线也要分开：编译（融合 + 生成带 <code>s0</code> 的 kernel）在捕获之后做一次；之后每个请求只是 launch，带上这次的长度。不是每个请求 launch 时现场再融合。</p>
+<h2 id="关掉-tritonfallback-到-npu-原算子这些优化还在吗">关掉 Triton、fallback 到 NPU 原算子，这些优化还在吗</h2>
+<p>还在的是<strong>图级</strong>优化；变薄的是「很多小算子收成一个自研 kernel」那一档。</p>
+<p>Inductor 先在 FX / Inductor IR 上做一遍，再决定每个节点 lowering 到哪。不写 Triton、改调 ACLNN/ATB，只换最后一截，前面那遍还在。</p>
+<table>
+<thead>
+<tr>
+<th>优化</th>
+<th>fallback 到 NPU 原算子之后</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>消除冗余（DCE / CSE / 常量折叠 / 代数简化）</td>
+<td><strong>还在</strong>。编译期从图里删掉死代码、合并重复计算，和是不是 Triton 无关</td>
+</tr>
+<tr>
+<td>Buffer reuse（存活区间、中间 tensor 复用同一块显存）</td>
+<td><strong>还在</strong>，这篇的 <code>allow_buffer_reuse=True</code> 就是干这个。管不到算子内部自己申请的 workspace</td>
+</tr>
+<tr>
+<td>Host 下发</td>
+<td><strong>还在一点</strong>：编好的图不再走 Python 逐算子调度，少一层解释器税。<strong>薄很多</strong>：每个还在的库算子仍要单独 launch，没有「10 个逐点合成 1 个 Triton kernel」那种数量级下降</td>
+</tr>
+<tr>
+<td>逐点融合进寄存器、中间不落 HBM</td>
+<td><strong>基本没了</strong>，除非 NPU 侧正好有对应的融合算子（AscendKernel / 融合 ACLNN）可被 lowering 选中</td>
+</tr>
+</tbody>
+</table>
+<p>所以：能在 NPU 上把 Inductor 跑起来，不等于还拥有 GPU+Triton 那套融合收益。图还是图，冗余能消、buffer 能复用、动态 <code>s0</code> 还能传；host 大头取决于 lowering 之后还剩多少次库算子 launch。</p>
+<p>这篇 Prefill 优化不是纯 1:1 fallback。<code>torch_npu._inductor</code> 走 AscendKernel，仍可能把一部分节点降到 NPU 融合接口，再加 buffer 复用。原文说的「下发次数下降、融合减 HBM」指的是这一层，不是「每个 aten 都原样调一次 ACLNN」。若真做成纯 fallback，TTFT 那 10ms+ 里融合/下发的部分会小很多，剩下主要是去 Python 和消冗余。</p>
+<h2 id="问题怎么识别">问题怎么识别</h2>
+<p>Prefill 动态 shape 跨度极大（几十 token 到几十万）。先试了社区 <strong>Piecewise ACLGraph</strong>：</p>
+<ol>
+<li>
+<p><strong>分档盖不住业务</strong><br>
+bucket 有限。XHS 不定长跨度远超当时 piecewise 覆盖（已提到 8192，后续没再跟）。大量请求 miss 档位 → 编译产物复用不上，还多付编译税。实测无收益。</p>
+</li>
+<li>
+<p><strong>ACLGraph 和通信重叠打架，直接把服务打崩</strong></p>
+<ul>
+<li>ACLGraph：所有算子同一 NPU stream 顺序执行</li>
+<li><code>TASK_QUEUE_ENABLE=2</code>（二级流水）：HCCL 与计算不同 stream overlap</li>
+<li>结果：stream 语义冲突、域错误，Prefill 侧崩溃</li>
+</ul>
+</li>
+</ol>
+<p>所以要换一条：<strong>能吃动态 shape，又不和多 stream 通信重叠冲突</strong> 的图级编译路径。</p>
+<h2 id="具体怎么改实现">具体怎么改实现</h2>
+<p>Prefill 全面改 <code>torch.compile</code> + Inductor（<code>torch_npu._inductor</code>），端到端：Dynamo 捕获 → VllmBackend → Inductor → NPU 算子。替代 ACLGraph。</p>
+<p>三阶段生命周期（原文图）：捕获 / 编译 / 运行期缓存复用。</p>
+<p>关键实现选择：</p>
+<table>
+<thead>
+<tr>
+<th>点</th>
+<th>做法</th>
+<th>为什么</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>管线复用</td>
+<td>复用 GPU 侧 vLLM 的 Dynamo → VllmBackend → Inductor，只换 NPU backend</td>
+<td>少写一套编译器</td>
+</tr>
+<tr>
+<td><code>fullgraph=True</code></td>
+<td>禁止 graph break</td>
+<td>整条 forward 都在图里，融合才吃得满</td>
+</tr>
+<tr>
+<td>Fix Functionalization</td>
+<td>Post-Grad 对 <code>atb._npu_reshape_and_cache</code>、<code>atb._npu_rotary_embedding</code> 等 <code>auto_functionalized</code> 算子反函数化，还原原地写</td>
+<td>否则编译后 KV 写入/RoPE 语义和 eager 不一致</td>
+</tr>
+<tr>
+<td>禁用 Triton</td>
+<td><code>TORCHINDUCTOR_DISABLE_TRITON=1</code>，aten lowering 走 AscendKernel，调 NPU 原生算子</td>
+<td>不要再生成 Triton kernel</td>
+</tr>
+<tr>
+<td>Buffer 复用</td>
+<td><code>allow_buffer_reuse=True</code>；<strong>关掉</strong> <code>reorder_for_locality</code> / <code>reorder_for_peak_memory</code></td>
+<td>静态分析复用 buffer；NPU 上那些重排不兼容</td>
+</tr>
+<tr>
+<td>编译缓存</td>
+<td><code>TORCHINDUCTOR_CACHE_DIR</code> / <code>TRITON_CACHE_DIR</code></td>
+<td>重启不重编译</td>
+</tr>
+</tbody>
+</table>
+<p>收益机制：算子下发次数下降、融合减 HBM 压力、静态编译 + buffer 复用。昇腾 Inductor 还能对矩阵计算单元自动调优（原文称为昇腾特有能力），对动态 shape Prefill 通用。</p>
+<h2 id="学习要点">学习要点</h2>
+<ul>
+<li>图级编译 = 把 forward 收成 FX 图，在图上做编译期优化（融合 / 消冗余 / buffer 规划）。运行期只执行产物 + 守卫。不用「入图」，以免理解成 ACLGraph 录制回放。</li>
+<li>「动态 shape 捕获」= Dynamo 把会变的维收成符号 <code>s0</code>，不是焊死本次长度。编译一次，运行时代入不同 seq。</li>
+<li>固定 shape 是 ACLGraph 回放的约束。Inductor 是 codegen：结构固定、长度当 kernel 参数。FakeTensor + SymInt 种符号，lowering 时不把 1024 写进指令。</li>
+<li>用 Inductor 不要求每个算子另做动态版。自己生成的 kernel 自带 <code>s0</code>；库算子大多本来就吃运行时 dim。只有内部焊死 shape 或 lowering 失败的，才会特化 / graph break。</li>
+<li>融合（一次 launch 多个小算子）和动态 shape（长度当参数）是两件事。中间结果进寄存器，不是「中间不需要 shape」；少下发也不等于能动态（ACLGraph 就是反例）。</li>
+<li>关掉 Triton、改调 NPU 原算子：DCE/CSE 和 buffer reuse 还在；逐点融合成一个 kernel 基本没了，host 下发收益变薄。这篇实际走的是 AscendKernel，不是纯 1:1 fallback。</li>
+<li>识别有两层：业务上 piecewise <strong>无收益</strong>；工程上 ACLGraph × 二级流水 <strong>不可用</strong>。后者比「慢」更硬。</li>
+<li>实现不是「打开 compile 开关」就完，必须处理 <strong>NPU 原地算子的反函数化</strong> 和 <strong>关掉 Triton / 内存重排</strong>。</li>
+<li>MTP Prefill 要单独去掉 <code>enforce_eager</code>，否则主模型走图级编译、draft 仍 eager。</li>
+</ul> </div> </article>  </main> <footer class="site-footer">© 2026 caocheng</footer> </div> <script>
+      (function () {
+        var button = document.getElementById('theme-toggle');
+        if (!button) return;
+        var colors = { light: '#f4f0e8', dark: '#141210' };
+        var sync = function (theme) {
+          document.documentElement.dataset.theme = theme;
+          localStorage.setItem('theme', theme);
+          button.setAttribute('aria-pressed', theme === 'dark' ? 'true' : 'false');
+          var meta = document.querySelector('meta[name="theme-color"]');
+          if (meta) meta.setAttribute('content', colors[theme]);
+        };
+        button.addEventListener('click', function () {
+          var next = document.documentElement.dataset.theme === 'dark' ? 'light' : 'dark';
+          sync(next);
+        });
+      })();
+    </script> </body> </html> <script type="module" src="/_astro/_slug_.astro_astro_type_script_index_0_lang.Dj5ilyM3.js"></script>

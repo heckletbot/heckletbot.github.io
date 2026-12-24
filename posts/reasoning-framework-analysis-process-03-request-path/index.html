@@ -1,0 +1,107 @@
+<!DOCTYPE html><html lang="zh-CN"> <head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>请求路径：从进到出每一跳看什么 · Pinocchio</title><meta name="description" content="系统分析的骨架是请求路径。说不清路径，就说不清瓶颈在哪一层。"><meta name="author" content="caocheng"><meta name="theme-color" content="#f4f0e8"><link rel="canonical" href="https://heckletbot.github.io/posts/reasoning-framework-analysis-process-03-request-path/"><link rel="icon" href="/favicon.svg" type="image/svg+xml"><meta property="og:type" content="article"><meta property="og:title" content="请求路径：从进到出每一跳看什么 · Pinocchio"><meta property="og:description" content="系统分析的骨架是请求路径。说不清路径，就说不清瓶颈在哪一层。"><meta property="og:url" content="https://heckletbot.github.io/posts/reasoning-framework-analysis-process-03-request-path/"><meta property="og:site_name" content="Pinocchio"><meta property="og:locale" content="zh_CN"><script>
+      (function () {
+        var stored = localStorage.getItem('theme');
+        var theme = stored === 'light' || stored === 'dark'
+          ? stored
+          : (window.matchMedia('(prefers-color-scheme: dark)').matches ? 'dark' : 'light');
+        document.documentElement.dataset.theme = theme;
+        var meta = document.querySelector('meta[name="theme-color"]');
+        if (meta) meta.setAttribute('content', theme === 'dark' ? '#141210' : '#f4f0e8');
+      })();
+    </script><link rel="stylesheet" href="/_astro/about.D8P7ObAV.css"></head> <body> <a class="skip" href="#content">跳到正文</a> <div class="shell"> <header class="site-header"> <a class="brand" href="/"> <span class="brand-mark">P</span> <span class="brand-name">Pinocchio</span> </a> <nav class="nav" aria-label="站内"> <a href="/">文章</a><a href="/archive/">归档</a> <button id="theme-toggle" class="theme-toggle" type="button" aria-label="切换浅色或深色外观" aria-pressed="false"> <svg class="icon-moon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" aria-hidden="true"> <path d="M21 14.5A8.5 8.5 0 1 1 9.5 3 7 7 0 0 0 21 14.5z" stroke-linejoin="round"></path> </svg> <svg class="icon-sun" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" aria-hidden="true"> <circle cx="12" cy="12" r="4"></circle> <path d="M12 3v1.5M12 19.5V21M4.9 4.9l1.1 1.1M18 18l1.1 1.1M3 12h1.5M19.5 12H21M4.9 19.1 6 18M18 6l1.1-1.1" stroke-linecap="round"></path> </svg> </button> </nav> </header> <main id="content">  <article> <header class="post-header"> <p class="post-kicker"> <time datetime="2026-08-27">2026年08月27日</time>  ·   <a href="/tags/推理/">推理</a>  </p> <h1 class="post-title">请求路径：从进到出每一跳看什么</h1> </header> <nav class="toc" aria-label="目录"> <p>目录</p> <ol> <li> <a href="#按阶段看">按阶段看</a> </li><li> <a href="#框架层先看这几个数">框架层先看这几个数</a> </li><li> <a href="#和硬件对一下">和硬件对一下</a> </li> </ol> </nav> <div class="prose"> <p>系统分析的骨架是请求路径。说不清路径，就说不清瓶颈在哪一层。</p>
+<pre class="mermaid">flowchart LR
+  C[Client] --> R[Router / Gateway]
+  R --> S[Scheduler]
+  S --> W[Worker]
+  W --> P[Prefill]
+  P --> D[Decode]
+  D --> O[Sample / Stream]</pre>
+<p>混合模式通常 1 次选路；PD 分离是 Prefill 选路 + Decode 选路，中间多 KV 传输。细节对照 <a href="/posts/reasoning-lb-router/">推理框架负载均衡路由器</a>。</p>
+<hr>
+<h2 id="按阶段看">按阶段看</h2>
+<table>
+<thead>
+<tr>
+<th>阶段</th>
+<th>在干什么</th>
+<th>异常时长往往意味着</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>收包与解析</td>
+<td>HTTP / OpenAI schema、tokenize</td>
+<td>协议、tokenizer、Host CPU</td>
+</tr>
+<tr>
+<td>多模态预处理（若有）</td>
+<td>图像/视频进视觉编码器</td>
+<td>视觉算子、Host–Device 拷贝；<strong>下图/解码排队会直接打高 TTFT</strong>，见 <a href="/posts/reasoning-framework-analysis-log-analyze/">日志分析</a></td>
+</tr>
+<tr>
+<td>排队与调度</td>
+<td>入队、组 batch、选 Worker</td>
+<td>队列堆积、batch 组不满、长短请求互堵</td>
+</tr>
+<tr>
+<td>Prefill</td>
+<td>整段 prompt 一次前向</td>
+<td>计算或显存带宽；TTFT 主因之一</td>
+</tr>
+<tr>
+<td>采样与首 token</td>
+<td>logits → token</td>
+<td>采样实现、同步等待</td>
+</tr>
+<tr>
+<td>Decode</td>
+<td>逐步生成、KV 追加</td>
+<td>TPOT；KV 带宽、小 Shape Kernel</td>
+</tr>
+<tr>
+<td>KV 传输（PD 时）</td>
+<td>P → D</td>
+<td>传输引擎、拓扑、无法 overlap</td>
+</tr>
+</tbody>
+</table>
+<p>仪表盘不够时，至少把 <strong>排队时间、Prefill、Decode、通信</strong> 拆开。TTFT 高不一定是计算慢，可能是队列或调度。更细的打点名见 <a href="/posts/reasoning-framework-analysis-notes-03-optimization-practice/">现场笔记：推理优化</a>。</p>
+<hr>
+<h2 id="框架层先看这几个数">框架层先看这几个数</h2>
+<p>还没下到算子时，先看 Serving 是否健康：</p>
+<ul>
+<li>Request Queue 延迟、队列长度</li>
+<li>Prefill / Decode 时间占比、是否互相抢</li>
+<li>Continuous Batching 是否真的在填 Decode 气泡</li>
+<li>Prefix Cache / KV 命中率</li>
+<li><code>max_num_seqs</code>、<code>max_num_batched_tokens</code> 是否把 batch 卡死或把显存打爆</li>
+<li>PD 时 <code>queue_P</code> / <code>queue_D</code> 是否一边饿、一边堵</li>
+</ul>
+<p>这些坏了，先别钻 Kernel。</p>
+<hr>
+<h2 id="和硬件对一下">和硬件对一下</h2>
+<p>路径走通之后，用资源数交叉验证「慢在等还是慢在算」：</p>
+<ul>
+<li>计算单元利用率（Cube / Tensor Core 等）</li>
+<li>显存占用与是否碎片、OOM</li>
+<li>显存带宽是否打满</li>
+<li>集合通信耗时是否露在关键路径</li>
+</ul>
+<p>下一篇：<a href="/posts/reasoning-framework-analysis-process-04-diagnose/">Bound 诊断</a>。</p> </div> </article>  </main> <footer class="site-footer">© 2026 caocheng</footer> </div> <script>
+      (function () {
+        var button = document.getElementById('theme-toggle');
+        if (!button) return;
+        var colors = { light: '#f4f0e8', dark: '#141210' };
+        var sync = function (theme) {
+          document.documentElement.dataset.theme = theme;
+          localStorage.setItem('theme', theme);
+          button.setAttribute('aria-pressed', theme === 'dark' ? 'true' : 'false');
+          var meta = document.querySelector('meta[name="theme-color"]');
+          if (meta) meta.setAttribute('content', colors[theme]);
+        };
+        button.addEventListener('click', function () {
+          var next = document.documentElement.dataset.theme === 'dark' ? 'light' : 'dark';
+          sync(next);
+        });
+      })();
+    </script> </body> </html> <script type="module" src="/_astro/_slug_.astro_astro_type_script_index_0_lang.Dj5ilyM3.js"></script>

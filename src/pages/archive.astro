@@ -1,8 +1,8 @@
 ---
 import Base from '../layouts/Base.astro';
-import { formatDate, getPosts } from '../data/posts';
+import { formatDate, getListedPosts } from '../data/posts';
 
-const posts = await getPosts();
+const posts = await getListedPosts();
 const groups = new Map<string, typeof posts>();
 for (const post of posts) {
   const year = formatDate(post.data.date).year;

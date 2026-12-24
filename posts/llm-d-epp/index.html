@@ -1,0 +1,559 @@
+<!DOCTYPE html><html lang="zh-CN"> <head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>llm-d：EPP 预测调度 Scorer 与 Coordinator · Pinocchio</title><meta name="description" content="整理 llm-d 中 EPP 预测调度如何作为独立 Scorer 实现，以及 Coordinator 的职责。"><meta name="author" content="caocheng"><meta name="theme-color" content="#f4f0e8"><link rel="canonical" href="https://heckletbot.github.io/posts/llm-d-epp/"><link rel="icon" href="/favicon.svg" type="image/svg+xml"><meta property="og:type" content="article"><meta property="og:title" content="llm-d：EPP 预测调度 Scorer 与 Coordinator · Pinocchio"><meta property="og:description" content="整理 llm-d 中 EPP 预测调度如何作为独立 Scorer 实现，以及 Coordinator 的职责。"><meta property="og:url" content="https://heckletbot.github.io/posts/llm-d-epp/"><meta property="og:site_name" content="Pinocchio"><meta property="og:locale" content="zh_CN"><script>
+      (function () {
+        var stored = localStorage.getItem('theme');
+        var theme = stored === 'light' || stored === 'dark'
+          ? stored
+          : (window.matchMedia('(prefers-color-scheme: dark)').matches ? 'dark' : 'light');
+        document.documentElement.dataset.theme = theme;
+        var meta = document.querySelector('meta[name="theme-color"]');
+        if (meta) meta.setAttribute('content', theme === 'dark' ? '#141210' : '#f4f0e8');
+      })();
+    </script><link rel="stylesheet" href="/_astro/about.D8P7ObAV.css"></head> <body> <a class="skip" href="#content">跳到正文</a> <div class="shell"> <header class="site-header"> <a class="brand" href="/"> <span class="brand-mark">P</span> <span class="brand-name">Pinocchio</span> </a> <nav class="nav" aria-label="站内"> <a href="/">文章</a><a href="/archive/">归档</a> <button id="theme-toggle" class="theme-toggle" type="button" aria-label="切换浅色或深色外观" aria-pressed="false"> <svg class="icon-moon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" aria-hidden="true"> <path d="M21 14.5A8.5 8.5 0 1 1 9.5 3 7 7 0 0 0 21 14.5z" stroke-linejoin="round"></path> </svg> <svg class="icon-sun" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" aria-hidden="true"> <circle cx="12" cy="12" r="4"></circle> <path d="M12 3v1.5M12 19.5V21M4.9 4.9l1.1 1.1M18 18l1.1 1.1M3 12h1.5M19.5 12H21M4.9 19.1 6 18M18 6l1.1-1.1" stroke-linecap="round"></path> </svg> </button> </nav> </header> <main id="content">  <article> <header class="post-header"> <p class="post-kicker"> <time datetime="2026-08-17">2026年08月17日</time>  ·   <a href="/tags/推理/">推理</a> 、 <a href="/tags/llm-d/">llm-d</a>  </p> <h1 class="post-title">llm-d：EPP 预测调度 Scorer 与 Coordinator</h1> </header> <nav class="toc" aria-label="目录"> <p>目录</p> <ol> <li> <a href="#1-epp-侧预测调度如何作为独立-scorer-实现">1. EPP 侧预测调度如何作为独立 Scorer 实现</a> </li><li class="toc-sub"> <a href="#11-结论">1.1 结论</a> </li><li class="toc-sub"> <a href="#12-调度框架位置">1.2 调度框架位置</a> </li><li class="toc-sub"> <a href="#13-scorer-如何注册如何被调用">1.3 Scorer 如何注册、如何被调用</a> </li><li class="toc-sub"> <a href="#14-latency-scorer-的输入输出与行为">1.4 latency-scorer 的输入、输出与行为</a> </li><li class="toc-sub"> <a href="#15-与其他-scorer-的关系">1.5 与其他 Scorer 的关系</a> </li><li class="toc-sub"> <a href="#16-使用场景与配置要点">1.6 使用场景与配置要点</a> </li><li> <a href="#2-llm-d-coordinator-是什么工作模式与使用场景">2. llm-d Coordinator 是什么：工作模式与使用场景</a> </li><li class="toc-sub"> <a href="#21-结论">2.1 结论</a> </li><li class="toc-sub"> <a href="#22-架构位置">2.2 架构位置</a> </li><li class="toc-sub"> <a href="#23-工作模式">2.3 工作模式</a> </li><li class="toc-sub"> <a href="#24-与经典-pd-sidecar-对比">2.4 与经典 P/D Sidecar 对比</a> </li><li class="toc-sub"> <a href="#25-使用场景">2.5 使用场景</a> </li><li> <a href="#3-实例-role补充">3. 实例 Role（补充）</a> </li><li> <a href="#4-本仓关键文件索引">4. 本仓关键文件索引</a> </li> </ol> </nav> <div class="prose"> <blockquote>
+<p>基于本地仓库 <code>D:\docs\llm-d</code>（<a href="https://github.com/llm-d/llm-d.git">llm-d/llm-d</a>）的 docs / guides / proposals 整理。<br>
+主仓是 umbrella（文档与部署指南）。EPP 插件与 Coordinator 的 Go 实现在 <a href="https://github.com/llm-d/llm-d-router">llm-d-router</a>；延迟预测 sidecar 在 <a href="https://github.com/llm-d/llm-d-latency-predictor">llm-d-latency-predictor</a>。</p>
+</blockquote>
+<hr>
+<h2 id="1-epp-侧预测调度如何作为独立-scorer-实现">1. EPP 侧预测调度如何作为独立 Scorer 实现</h2>
+<h3 id="11-结论">1.1 结论</h3>
+<p>预测调度在 EPP 里不是一个单体插件，而是调度框架 <strong>Filter → Score → Pick</strong> 中的一个独立 Scorer。</p>
+<p>核心路径是：</p>
+<table>
+<thead>
+<tr>
+<th>插件</th>
+<th>角色</th>
+<th>作用</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td><code>predicted-latency-producer</code></td>
+<td>DataProducer（自动绑定）</td>
+<td>调用 latency-predictor sidecar，预测 TTFT / TPOT，写入 request context</td>
+</tr>
+<tr>
+<td><code>latency-scorer</code></td>
+<td><strong>独立 Scorer</strong></td>
+<td>用预测延迟（或 SLO headroom）给每个候选 endpoint 打 0–1 分</td>
+</tr>
+<tr>
+<td><code>weighted-random-picker</code></td>
+<td>Picker</td>
+<td>按分数抽选 endpoint</td>
+</tr>
+</tbody>
+</table>
+<p>多 Scorer 的合并公式：</p>
+<pre class="astro-code astro-code-themes github-light github-dark-dimmed" style="background-color:#fff;--shiki-dark-bg:#22272e;color:#24292e;--shiki-dark:#adbac7; overflow-x: auto;" tabindex="0" data-language="text"><code><span class="line"><span>final_score = Σ(scorer_score × weight)</span></span>
+<span class="line"><span>每个 scorer_score ∈ [0, 1]</span></span></code></pre>
+<p>插件图用 <code>EndpointPickerConfig</code> YAML 声明（不是 K8s CRD），EPP 启动时读取。Helm 通过 <code>router.epp.pluginsCustomConfig</code> 注入。</p>
+<h3 id="12-调度框架位置">1.2 调度框架位置</h3>
+<p>EPP（Endpoint Picker）是 InferencePool 的选路引擎。请求路径：</p>
+<pre class="astro-code astro-code-themes github-light github-dark-dimmed" style="background-color:#fff;--shiki-dark-bg:#22272e;color:#24292e;--shiki-dark:#adbac7; overflow-x: auto;" tabindex="0" data-language="text"><code><span class="line"><span>Client → Proxy/Gateway (ext_proc) → EPP</span></span>
+<span class="line"><span>  ├─ Request Handler（解析 OpenAI / vLLM 请求）</span></span>
+<span class="line"><span>  ├─ Flow Control（可选，饱和时排队）</span></span>
+<span class="line"><span>  ├─ DataProducer</span></span>
+<span class="line"><span>  │    └─ predicted-latency-producer → sidecar 预测 TTFT/TPOT</span></span>
+<span class="line"><span>  │    └─ approx/precise-prefix-cache-producer → prefix 索引</span></span>
+<span class="line"><span>  ├─ Scheduler（ProfileHandler 选 profile）</span></span>
+<span class="line"><span>  │    ├─ Filters</span></span>
+<span class="line"><span>  │    ├─ Scorers（latency-scorer 在这里）</span></span>
+<span class="line"><span>  │    └─ Picker</span></span>
+<span class="line"><span>  └─ 返回 endpoint → Proxy 转发到 vLLM / SGLang</span></span>
+<span class="line"><span>       └─ 请求结束后回传样本 → 训练 server 更新 XGBoost</span></span></code></pre>
+<p>相关文档：</p>
+<ul>
+<li>EPP 总览：<code>docs/architecture/core/router/epp/README.md</code></li>
+<li>调度框架：<code>docs/architecture/core/router/epp/scheduling.md</code></li>
+<li>配置图：<code>docs/architecture/core/router/epp/configuration.md</code></li>
+<li>延迟预测架构：<code>docs/architecture/advanced/latency-predictor.md</code></li>
+<li>部署指南：<code>guides/predicted-latency-routing/</code></li>
+</ul>
+<h3 id="13-scorer-如何注册如何被调用">1.3 Scorer 如何注册、如何被调用</h3>
+<p>在 <code>EndpointPickerConfig</code> 里，插件是节点，profile 是边：</p>
+<pre class="astro-code astro-code-themes github-light github-dark-dimmed" style="background-color:#fff;--shiki-dark-bg:#22272e;color:#24292e;--shiki-dark:#adbac7; overflow-x: auto;" tabindex="0" data-language="yaml"><code><span class="line"><span style="color:#22863A;--shiki-dark:#8DDB8C">plugins</span><span style="color:#24292E;--shiki-dark:#ADBAC7">:</span></span>
+<span class="line"><span style="color:#24292E;--shiki-dark:#ADBAC7">- </span><span style="color:#22863A;--shiki-dark:#8DDB8C">type</span><span style="color:#24292E;--shiki-dark:#ADBAC7">: </span><span style="color:#032F62;--shiki-dark:#96D0FF">predicted-latency-producer</span></span>
+<span class="line"><span style="color:#24292E;--shiki-dark:#ADBAC7">- </span><span style="color:#22863A;--shiki-dark:#8DDB8C">type</span><span style="color:#24292E;--shiki-dark:#ADBAC7">: </span><span style="color:#032F62;--shiki-dark:#96D0FF">latency-scorer</span></span>
+<span class="line"><span style="color:#22863A;--shiki-dark:#8DDB8C">  name</span><span style="color:#24292E;--shiki-dark:#ADBAC7">: </span><span style="color:#032F62;--shiki-dark:#96D0FF">ttft-scorer</span><span style="color:#6A737D;--shiki-dark:#768390">          # 可选实例名；P/D 时会开两个实例</span></span>
+<span class="line"><span style="color:#22863A;--shiki-dark:#8DDB8C">  parameters</span><span style="color:#24292E;--shiki-dark:#ADBAC7">:</span></span>
+<span class="line"><span style="color:#22863A;--shiki-dark:#8DDB8C">    ttftWeight</span><span style="color:#24292E;--shiki-dark:#ADBAC7">: </span><span style="color:#005CC5;--shiki-dark:#6CB6FF">1</span></span>
+<span class="line"><span style="color:#22863A;--shiki-dark:#8DDB8C">    tpotWeight</span><span style="color:#24292E;--shiki-dark:#ADBAC7">: </span><span style="color:#005CC5;--shiki-dark:#6CB6FF">0</span></span>
+<span class="line"><span style="color:#24292E;--shiki-dark:#ADBAC7">- </span><span style="color:#22863A;--shiki-dark:#8DDB8C">type</span><span style="color:#24292E;--shiki-dark:#ADBAC7">: </span><span style="color:#032F62;--shiki-dark:#96D0FF">weighted-random-picker</span></span>
+<span class="line"></span>
+<span class="line"><span style="color:#22863A;--shiki-dark:#8DDB8C">schedulingProfiles</span><span style="color:#24292E;--shiki-dark:#ADBAC7">:</span></span>
+<span class="line"><span style="color:#24292E;--shiki-dark:#ADBAC7">- </span><span style="color:#22863A;--shiki-dark:#8DDB8C">name</span><span style="color:#24292E;--shiki-dark:#ADBAC7">: </span><span style="color:#032F62;--shiki-dark:#96D0FF">default</span></span>
+<span class="line"><span style="color:#22863A;--shiki-dark:#8DDB8C">  plugins</span><span style="color:#24292E;--shiki-dark:#ADBAC7">:</span></span>
+<span class="line"><span style="color:#24292E;--shiki-dark:#ADBAC7">  - </span><span style="color:#22863A;--shiki-dark:#8DDB8C">pluginRef</span><span style="color:#24292E;--shiki-dark:#ADBAC7">: </span><span style="color:#032F62;--shiki-dark:#96D0FF">latency-scorer</span></span>
+<span class="line"><span style="color:#22863A;--shiki-dark:#8DDB8C">    weight</span><span style="color:#24292E;--shiki-dark:#ADBAC7">: </span><span style="color:#005CC5;--shiki-dark:#6CB6FF">1.0</span></span>
+<span class="line"><span style="color:#24292E;--shiki-dark:#ADBAC7">  - </span><span style="color:#22863A;--shiki-dark:#8DDB8C">pluginRef</span><span style="color:#24292E;--shiki-dark:#ADBAC7">: </span><span style="color:#032F62;--shiki-dark:#96D0FF">weighted-random-picker</span></span></code></pre>
+<p>要点：</p>
+<ul>
+<li><code>plugins</code>：实例化（type / name / parameters）。</li>
+<li><code>schedulingProfiles</code>：把插件接到 Filter / Scorer / Picker 角色。</li>
+<li>DataProducer（如 <code>predicted-latency-producer</code>）实现对应接口后，在 <code>plugins</code> 里声明即可自动绑定，不必在 profile 里 <code>pluginRef</code>。</li>
+<li>系统按接口分类：Filter 先跑，再 Scorer，最后 Picker。</li>
+<li>一个 EPP 进程只允许一个 ProfileHandler。</li>
+</ul>
+<p>Helm 开启 predictor sidecar：</p>
+<pre class="astro-code astro-code-themes github-light github-dark-dimmed" style="background-color:#fff;--shiki-dark-bg:#22272e;color:#24292e;--shiki-dark:#adbac7; overflow-x: auto;" tabindex="0" data-language="yaml"><code><span class="line"><span style="color:#22863A;--shiki-dark:#8DDB8C">router</span><span style="color:#24292E;--shiki-dark:#ADBAC7">:</span></span>
+<span class="line"><span style="color:#22863A;--shiki-dark:#8DDB8C">  latencyPredictor</span><span style="color:#24292E;--shiki-dark:#ADBAC7">:</span></span>
+<span class="line"><span style="color:#22863A;--shiki-dark:#8DDB8C">    enabled</span><span style="color:#24292E;--shiki-dark:#ADBAC7">: </span><span style="color:#005CC5;--shiki-dark:#6CB6FF">true</span></span></code></pre>
+<p>参考：<code>guides/predicted-latency-routing/router/predicted-latency.values.yaml</code>。</p>
+<h3 id="14-latency-scorer-的输入输出与行为">1.4 <code>latency-scorer</code> 的输入、输出与行为</h3>
+<p><strong>输入</strong>（由 <code>predicted-latency-producer</code> 预先写入）：</p>
+<ul>
+<li>每个候选 pod 的 predicted TTFT / TPOT</li>
+<li>pod 状态：KV 利用率、队列深度、running requests、prefix match %、in-flight input tokens 等</li>
+</ul>
+<p><strong>输出</strong>：每个 endpoint 的 <code>[0, 1]</code> 分数，交给 picker。</p>
+<p><strong>行为</strong>：</p>
+<table>
+<thead>
+<tr>
+<th>条件</th>
+<th>打分策略</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>无 SLO 头</td>
+<td>选 predicted latency 最低的 endpoint</td>
+</tr>
+<tr>
+<td>有 SLO 头 <code>x-llm-d-slo-ttft-ms</code> / <code>x-llm-d-slo-tpot-ms</code></td>
+<td>按 headroom（SLO − predicted）评分；<code>headroomSelectionStrategy: least|most</code></td>
+</tr>
+<tr>
+<td>predictor 不可达</td>
+<td>回退到 KV 利用率 + 队列深度 + prefix match 的启发式组合分</td>
+</tr>
+</tbody>
+</table>
+<p>ML 侧：<code>llm-d-latency-predictor</code> 与 EPP 同 pod，colocate 训练 server + 预测 server。XGBoost 在线重训，TTFT / TPOT 各一个模型。</p>
+<h3 id="15-与其他-scorer-的关系">1.5 与其他 Scorer 的关系</h3>
+<p>预测延迟 Scorer 是对启发式加权组合的<strong>替换</strong>，不是简单叠加。</p>
+<table>
+<thead>
+<tr>
+<th>场景</th>
+<th>典型组合</th>
+<th>关系</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>Optimized Baseline</td>
+<td><code>queue-scorer</code> + <code>kv-cache-utilization-scorer</code> + <code>prefix-cache-scorer</code> + <code>no-hit-lru-scorer</code></td>
+<td>纯启发式，需手调 weight</td>
+</tr>
+<tr>
+<td>Predicted Latency</td>
+<td><code>latency-scorer</code></td>
+<td>模型直接学 latency surface，不必调那组 weight</td>
+</tr>
+<tr>
+<td>P/D + Predicted Latency</td>
+<td>prefill：<code>ttft-scorer</code>；decode：<code>tpot-scorer</code>（两个 <code>latency-scorer</code> 实例）</td>
+<td>各阶段只优化一半延迟</td>
+</tr>
+<tr>
+<td>Precise Prefix Cache</td>
+<td><code>prefix-cache-affinity-filter</code> + <code>token-load-scorer</code></td>
+<td>精确 KV 事件驱动，不是 ML 延迟预测</td>
+</tr>
+</tbody>
+</table>
+<p>P/D 时同一个 <code>latency-scorer</code> 开两个实例：</p>
+<pre class="astro-code astro-code-themes github-light github-dark-dimmed" style="background-color:#fff;--shiki-dark-bg:#22272e;color:#24292e;--shiki-dark:#adbac7; overflow-x: auto;" tabindex="0" data-language="yaml"><code><span class="line"><span style="color:#24292E;--shiki-dark:#ADBAC7">- </span><span style="color:#22863A;--shiki-dark:#8DDB8C">type</span><span style="color:#24292E;--shiki-dark:#ADBAC7">: </span><span style="color:#032F62;--shiki-dark:#96D0FF">latency-scorer</span></span>
+<span class="line"><span style="color:#22863A;--shiki-dark:#8DDB8C">  name</span><span style="color:#24292E;--shiki-dark:#ADBAC7">: </span><span style="color:#032F62;--shiki-dark:#96D0FF">ttft-scorer</span></span>
+<span class="line"><span style="color:#22863A;--shiki-dark:#8DDB8C">  parameters</span><span style="color:#24292E;--shiki-dark:#ADBAC7">:</span></span>
+<span class="line"><span style="color:#22863A;--shiki-dark:#8DDB8C">    ttftWeight</span><span style="color:#24292E;--shiki-dark:#ADBAC7">: </span><span style="color:#005CC5;--shiki-dark:#6CB6FF">1</span></span>
+<span class="line"><span style="color:#22863A;--shiki-dark:#8DDB8C">    tpotWeight</span><span style="color:#24292E;--shiki-dark:#ADBAC7">: </span><span style="color:#005CC5;--shiki-dark:#6CB6FF">0</span></span>
+<span class="line"><span style="color:#24292E;--shiki-dark:#ADBAC7">- </span><span style="color:#22863A;--shiki-dark:#8DDB8C">type</span><span style="color:#24292E;--shiki-dark:#ADBAC7">: </span><span style="color:#032F62;--shiki-dark:#96D0FF">latency-scorer</span></span>
+<span class="line"><span style="color:#22863A;--shiki-dark:#8DDB8C">  name</span><span style="color:#24292E;--shiki-dark:#ADBAC7">: </span><span style="color:#032F62;--shiki-dark:#96D0FF">tpot-scorer</span></span>
+<span class="line"><span style="color:#22863A;--shiki-dark:#8DDB8C">  parameters</span><span style="color:#24292E;--shiki-dark:#ADBAC7">:</span></span>
+<span class="line"><span style="color:#22863A;--shiki-dark:#8DDB8C">    ttftWeight</span><span style="color:#24292E;--shiki-dark:#ADBAC7">: </span><span style="color:#005CC5;--shiki-dark:#6CB6FF">0</span></span>
+<span class="line"><span style="color:#22863A;--shiki-dark:#8DDB8C">    tpotWeight</span><span style="color:#24292E;--shiki-dark:#ADBAC7">: </span><span style="color:#005CC5;--shiki-dark:#6CB6FF">1</span></span>
+<span class="line"></span>
+<span class="line"><span style="color:#22863A;--shiki-dark:#8DDB8C">schedulingProfiles</span><span style="color:#24292E;--shiki-dark:#ADBAC7">:</span></span>
+<span class="line"><span style="color:#24292E;--shiki-dark:#ADBAC7">- </span><span style="color:#22863A;--shiki-dark:#8DDB8C">name</span><span style="color:#24292E;--shiki-dark:#ADBAC7">: </span><span style="color:#032F62;--shiki-dark:#96D0FF">prefill</span></span>
+<span class="line"><span style="color:#22863A;--shiki-dark:#8DDB8C">  plugins</span><span style="color:#24292E;--shiki-dark:#ADBAC7">:</span></span>
+<span class="line"><span style="color:#24292E;--shiki-dark:#ADBAC7">  - </span><span style="color:#22863A;--shiki-dark:#8DDB8C">pluginRef</span><span style="color:#24292E;--shiki-dark:#ADBAC7">: </span><span style="color:#032F62;--shiki-dark:#96D0FF">ttft-scorer</span></span>
+<span class="line"><span style="color:#24292E;--shiki-dark:#ADBAC7">- </span><span style="color:#22863A;--shiki-dark:#8DDB8C">name</span><span style="color:#24292E;--shiki-dark:#ADBAC7">: </span><span style="color:#032F62;--shiki-dark:#96D0FF">decode</span></span>
+<span class="line"><span style="color:#22863A;--shiki-dark:#8DDB8C">  plugins</span><span style="color:#24292E;--shiki-dark:#ADBAC7">:</span></span>
+<span class="line"><span style="color:#24292E;--shiki-dark:#ADBAC7">  - </span><span style="color:#22863A;--shiki-dark:#8DDB8C">pluginRef</span><span style="color:#24292E;--shiki-dark:#ADBAC7">: </span><span style="color:#032F62;--shiki-dark:#96D0FF">tpot-scorer</span></span></code></pre>
+<p>参考：<code>guides/predicted-latency-routing/router/predicted-latency-pd.values.yaml</code>。</p>
+<p>另有一类前缀 / KV「预测」（非 ML），与延迟预测正交：</p>
+<ul>
+<li><code>prefix-cache-scorer</code> + <code>approx-prefix-cache-producer</code>（启发式 LRU）</li>
+<li><code>precise-prefix-cache-producer</code> + <code>prefix-cache-affinity-filter</code> + <code>token-load-scorer</code>（vLLM KV ZMQ 精确索引）</li>
+<li>旧插件 <code>precise-prefix-cache-scorer</code> 已废弃</li>
+</ul>
+<h3 id="16-使用场景与配置要点">1.6 使用场景与配置要点</h3>
+<p><strong>适合 <code>latency-scorer</code>：</strong></p>
+<ul>
+<li>prompt / completion 长度方差大，队列深度不能代表真实负载</li>
+<li>需要 per-request SLO（TTFT / TPOT 头）</li>
+<li>静态 scorer weight 已经调不动</li>
+<li>池内 pod 同质（同 GPU / 同模型 / 同配置）</li>
+<li>P/D 模式需要 <code>"stream": true</code>（<code>streamingMode: true</code>）</li>
+</ul>
+<p><strong>不适合：</strong></p>
+<ul>
+<li>异构池（混合 GPU、模型变体、不同 serving 配置）</li>
+<li>OpenShift 上 predictor sidecar 目前不稳定（guide 有 NOTE）</li>
+</ul>
+<p><strong>关键配置：</strong></p>
+<table>
+<thead>
+<tr>
+<th>字段</th>
+<th>含义</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td><code>router.latencyPredictor.enabled</code></td>
+<td>启用 sidecar</td>
+</tr>
+<tr>
+<td><code>predicted-latency-producer.parameters.streamingMode</code></td>
+<td><code>false</code> = e2e latency；<code>true</code> = 分离 TTFT/TPOT</td>
+</tr>
+<tr>
+<td><code>prefix-cache-affinity-filter.parameters.ttftSource: latencyPredictor</code></td>
+<td>filter 与 scorer 共用预测 TTFT</td>
+</tr>
+<tr>
+<td><code>latency-scorer.parameters.ttftWeight</code> / <code>tpotWeight</code></td>
+<td>P/D 分阶段评分</td>
+</tr>
+<tr>
+<td><code>router.epp.pluginsConfigFile</code> + <code>pluginsCustomConfig</code></td>
+<td>完整插件 DAG</td>
+</tr>
+</tbody>
+</table>
+<p>Go 接口（<code>Scorer</code>、<code>RegisterPlugin</code>）在 <code>llm-d-router/pkg/epp/framework/...</code>，本 umbrella 仓只有架构描述。</p>
+<hr>
+<h2 id="2-llm-d-coordinator-是什么工作模式与使用场景">2. llm-d Coordinator 是什么：工作模式与使用场景</h2>
+<h3 id="21-结论">2.1 结论</h3>
+<p><strong>Coordinator（<code>llm-d-coordinator</code>）是 Gateway 入口前的独立请求编排服务。</strong> 它是 P/D disaggregation routing sidecar 的<strong>实验性替代</strong>：不再在 decode pod 里一次选好 Prefill + Decode，而是按阶段、按需调用 Gateway / EPP。</p>
+<ul>
+<li>镜像：<code>ghcr.io/llm-d/llm-d-router-coordinator:main</code></li>
+<li>实现仓：<a href="https://github.com/llm-d/llm-d-router">llm-d-router</a>（<code>docs/coordinator_architecture.md</code>）</li>
+<li>实验孵化：<code>proposals/coordinator.md</code> 提议 <code>llm-d-incubation/coordinator</code></li>
+<li>成熟度：guide 明确标 <strong>experimental</strong>，不如 <code>guides/pd-disaggregation</code> 成熟</li>
+</ul>
+<h3 id="22-架构位置">2.2 架构位置</h3>
+<pre class="astro-code astro-code-themes github-light github-dark-dimmed" style="background-color:#fff;--shiki-dark-bg:#22272e;color:#24292e;--shiki-dark:#adbac7; overflow-x: auto;" tabindex="0" data-language="text"><code><span class="line"><span>Client → Gateway → Coordinator（无 EPP-Profile）</span></span>
+<span class="line"><span>                 ↓ 每个 phase 出站一次</span></span>
+<span class="line"><span>              Gateway → EPP（带 EPP-Profile: encode | prefill | decode）</span></span>
+<span class="line"><span>                 ↓</span></span>
+<span class="line"><span>              Model Server pods</span></span></code></pre>
+<p>默认 pipeline 写在 ConfigMap，可改，不必重建镜像（<code>guides/coord-disaggregation/coordinator/configmap.yaml</code>）：</p>
+<pre class="astro-code astro-code-themes github-light github-dark-dimmed" style="background-color:#fff;--shiki-dark-bg:#22272e;color:#24292e;--shiki-dark:#adbac7; overflow-x: auto;" tabindex="0" data-language="yaml"><code><span class="line"><span style="color:#22863A;--shiki-dark:#8DDB8C">pipeline</span><span style="color:#24292E;--shiki-dark:#ADBAC7">:</span></span>
+<span class="line"><span style="color:#22863A;--shiki-dark:#8DDB8C">  kv_connector</span><span style="color:#24292E;--shiki-dark:#ADBAC7">: </span><span style="color:#032F62;--shiki-dark:#96D0FF">kv-nixl</span></span>
+<span class="line"><span style="color:#22863A;--shiki-dark:#8DDB8C">  ec_connector</span><span style="color:#24292E;--shiki-dark:#ADBAC7">: </span><span style="color:#032F62;--shiki-dark:#96D0FF">ec-nixl</span></span>
+<span class="line"><span style="color:#22863A;--shiki-dark:#8DDB8C">  steps</span><span style="color:#24292E;--shiki-dark:#ADBAC7">:</span></span>
+<span class="line"><span style="color:#24292E;--shiki-dark:#ADBAC7">  - </span><span style="color:#22863A;--shiki-dark:#8DDB8C">type</span><span style="color:#24292E;--shiki-dark:#ADBAC7">: </span><span style="color:#032F62;--shiki-dark:#96D0FF">replace-media-urls</span></span>
+<span class="line"><span style="color:#24292E;--shiki-dark:#ADBAC7">  - </span><span style="color:#22863A;--shiki-dark:#8DDB8C">type</span><span style="color:#24292E;--shiki-dark:#ADBAC7">: </span><span style="color:#032F62;--shiki-dark:#96D0FF">render</span></span>
+<span class="line"><span style="color:#24292E;--shiki-dark:#ADBAC7">  - </span><span style="color:#22863A;--shiki-dark:#8DDB8C">type</span><span style="color:#24292E;--shiki-dark:#ADBAC7">: </span><span style="color:#032F62;--shiki-dark:#96D0FF">conditional-decode</span></span>
+<span class="line"><span style="color:#24292E;--shiki-dark:#ADBAC7">  - </span><span style="color:#22863A;--shiki-dark:#8DDB8C">type</span><span style="color:#24292E;--shiki-dark:#ADBAC7">: </span><span style="color:#032F62;--shiki-dark:#96D0FF">encode</span></span>
+<span class="line"><span style="color:#24292E;--shiki-dark:#ADBAC7">  - </span><span style="color:#22863A;--shiki-dark:#8DDB8C">type</span><span style="color:#24292E;--shiki-dark:#ADBAC7">: </span><span style="color:#032F62;--shiki-dark:#96D0FF">prefill</span></span>
+<span class="line"><span style="color:#24292E;--shiki-dark:#ADBAC7">  - </span><span style="color:#22863A;--shiki-dark:#8DDB8C">type</span><span style="color:#24292E;--shiki-dark:#ADBAC7">: </span><span style="color:#032F62;--shiki-dark:#96D0FF">decode</span></span></code></pre>
+<p>相对 sidecar P/D 的三个核心差异：</p>
+<ol>
+<li><strong>模块化</strong>：pipeline steps 是 ConfigMap 列表，可增删改顺序。</li>
+<li><strong>Deferred decoding</strong>：EPP 只在某阶段即将执行时才被调用；decode pod 基于最新池状态选择，而不是 prefill 前的快照。</li>
+<li><strong>Optimistic decode</strong>：<code>conditional-decode</code> 先尝试 decode；若 pod 已有缓存则直接服务，否则 412 再走完整 <code>encode → prefill → decode</code>。</li>
+</ol>
+<p>Deployment 关键参数：</p>
+<pre class="astro-code astro-code-themes github-light github-dark-dimmed" style="background-color:#fff;--shiki-dark-bg:#22272e;color:#24292e;--shiki-dark:#adbac7; overflow-x: auto;" tabindex="0" data-language="yaml"><code><span class="line"><span style="color:#24292E;--shiki-dark:#ADBAC7">- </span><span style="color:#22863A;--shiki-dark:#8DDB8C">name</span><span style="color:#24292E;--shiki-dark:#ADBAC7">: </span><span style="color:#032F62;--shiki-dark:#96D0FF">coordinator</span></span>
+<span class="line"><span style="color:#22863A;--shiki-dark:#8DDB8C">  image</span><span style="color:#24292E;--shiki-dark:#ADBAC7">: </span><span style="color:#032F62;--shiki-dark:#96D0FF">ghcr.io/llm-d/llm-d-router-coordinator:main</span></span>
+<span class="line"><span style="color:#22863A;--shiki-dark:#8DDB8C">  args</span><span style="color:#24292E;--shiki-dark:#ADBAC7">:</span></span>
+<span class="line"><span style="color:#24292E;--shiki-dark:#ADBAC7">  - </span><span style="color:#032F62;--shiki-dark:#96D0FF">--config</span></span>
+<span class="line"><span style="color:#24292E;--shiki-dark:#ADBAC7">  - </span><span style="color:#032F62;--shiki-dark:#96D0FF">/etc/coordinator/coordinator.yaml</span></span></code></pre>
+<h3 id="23-工作模式">2.3 工作模式</h3>
+<table>
+<thead>
+<tr>
+<th>维度</th>
+<th>模式</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>对客户端</td>
+<td>同步 HTTP</td>
+</tr>
+<tr>
+<td>内部阶段</td>
+<td>encode / prefill / decode <strong>串行</strong>（encode 多模态条目可 <code>max_parallel: 8</code>）</td>
+</tr>
+<tr>
+<td>控制面 / 数据面</td>
+<td>Coordinator = 控制面编排（选 phase、发 HTTP）；KV / EC 传输仍走 NIXL（<code>kv-nixl</code> / <code>ec-nixl</code>）</td>
+</tr>
+<tr>
+<td>与 EPP</td>
+<td>每 phase 带 <code>EPP-Profile</code> header，触发对应 scheduling profile</td>
+</tr>
+<tr>
+<td>与 vLLM</td>
+<td>不替代 vLLM；调用 OpenAI API；render 用 sidecar <code>vllm launch render</code></td>
+</tr>
+<tr>
+<td>与 Gateway</td>
+<td><strong>必须 Gateway Mode</strong>；Standalone Router 不支持此 guide</td>
+</tr>
+</tbody>
+</table>
+<p>EPP 拓扑两种选法（<code>guides/coord-disaggregation/README.md</code>）：</p>
+<ol>
+<li><strong>单 EPP + <code>header-profile-handler</code></strong>：一个 InferencePool 覆盖 encode / prefill / decode，按 header 选 profile。</li>
+<li><strong>三个独立 EPP</strong>：每 role 一个 pool，HTTPRoute 按 <code>EPP-Profile</code> 分发。此时每个 EPP 只看见一种 role，chart 默认 <code>single-profile-handler</code> 即可。</li>
+</ol>
+<p>单 EPP 时各 profile 的 scorer 不同：</p>
+<pre class="astro-code astro-code-themes github-light github-dark-dimmed" style="background-color:#fff;--shiki-dark-bg:#22272e;color:#24292e;--shiki-dark:#adbac7; overflow-x: auto;" tabindex="0" data-language="yaml"><code><span class="line"><span style="color:#24292E;--shiki-dark:#ADBAC7">- </span><span style="color:#22863A;--shiki-dark:#8DDB8C">name</span><span style="color:#24292E;--shiki-dark:#ADBAC7">: </span><span style="color:#032F62;--shiki-dark:#96D0FF">encode</span></span>
+<span class="line"><span style="color:#22863A;--shiki-dark:#8DDB8C">  plugins</span><span style="color:#24292E;--shiki-dark:#ADBAC7">:</span></span>
+<span class="line"><span style="color:#24292E;--shiki-dark:#ADBAC7">  - </span><span style="color:#22863A;--shiki-dark:#8DDB8C">pluginRef</span><span style="color:#24292E;--shiki-dark:#ADBAC7">: </span><span style="color:#032F62;--shiki-dark:#96D0FF">encode-filter</span></span>
+<span class="line"><span style="color:#24292E;--shiki-dark:#ADBAC7">  - </span><span style="color:#22863A;--shiki-dark:#8DDB8C">pluginRef</span><span style="color:#24292E;--shiki-dark:#ADBAC7">: </span><span style="color:#032F62;--shiki-dark:#96D0FF">active-request-scorer</span></span>
+<span class="line"><span style="color:#24292E;--shiki-dark:#ADBAC7">- </span><span style="color:#22863A;--shiki-dark:#8DDB8C">name</span><span style="color:#24292E;--shiki-dark:#ADBAC7">: </span><span style="color:#032F62;--shiki-dark:#96D0FF">prefill</span></span>
+<span class="line"><span style="color:#22863A;--shiki-dark:#8DDB8C">  plugins</span><span style="color:#24292E;--shiki-dark:#ADBAC7">:</span></span>
+<span class="line"><span style="color:#24292E;--shiki-dark:#ADBAC7">  - </span><span style="color:#22863A;--shiki-dark:#8DDB8C">pluginRef</span><span style="color:#24292E;--shiki-dark:#ADBAC7">: </span><span style="color:#032F62;--shiki-dark:#96D0FF">prefill-filter</span></span>
+<span class="line"><span style="color:#24292E;--shiki-dark:#ADBAC7">  - </span><span style="color:#22863A;--shiki-dark:#8DDB8C">pluginRef</span><span style="color:#24292E;--shiki-dark:#ADBAC7">: </span><span style="color:#032F62;--shiki-dark:#96D0FF">prefix-cache-affinity-filter</span></span>
+<span class="line"><span style="color:#24292E;--shiki-dark:#ADBAC7">  - </span><span style="color:#22863A;--shiki-dark:#8DDB8C">pluginRef</span><span style="color:#24292E;--shiki-dark:#ADBAC7">: </span><span style="color:#032F62;--shiki-dark:#96D0FF">token-load-scorer</span></span>
+<span class="line"><span style="color:#24292E;--shiki-dark:#ADBAC7">- </span><span style="color:#22863A;--shiki-dark:#8DDB8C">name</span><span style="color:#24292E;--shiki-dark:#ADBAC7">: </span><span style="color:#032F62;--shiki-dark:#96D0FF">decode</span></span>
+<span class="line"><span style="color:#22863A;--shiki-dark:#8DDB8C">  plugins</span><span style="color:#24292E;--shiki-dark:#ADBAC7">:</span></span>
+<span class="line"><span style="color:#24292E;--shiki-dark:#ADBAC7">  - </span><span style="color:#22863A;--shiki-dark:#8DDB8C">pluginRef</span><span style="color:#24292E;--shiki-dark:#ADBAC7">: </span><span style="color:#032F62;--shiki-dark:#96D0FF">decode-filter</span></span>
+<span class="line"><span style="color:#24292E;--shiki-dark:#ADBAC7">  - </span><span style="color:#22863A;--shiki-dark:#8DDB8C">pluginRef</span><span style="color:#24292E;--shiki-dark:#ADBAC7">: </span><span style="color:#032F62;--shiki-dark:#96D0FF">active-request-scorer</span></span></code></pre>
+<p>参考：<code>guides/coord-disaggregation/router/coord-disaggregation.values.yaml</code>。</p>
+<h3 id="24-与经典-pd-sidecar-对比">2.4 与经典 P/D Sidecar 对比</h3>
+<table>
+<thead>
+<tr>
+<th></th>
+<th>P/D Sidecar（<code>pd-disaggregation</code>）</th>
+<th>Coordinator</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>编排位置</td>
+<td>decode pod 内 routing sidecar</td>
+<td>独立 Coordinator Service</td>
+</tr>
+<tr>
+<td>EPP 调用</td>
+<td>一次 ext_proc 同时选 P + D</td>
+<td>每 phase 一次 ext_proc</td>
+</tr>
+<tr>
+<td>流水线</td>
+<td>固定 prefill → decode</td>
+<td>ConfigMap 可配 EPD / PD-only</td>
+</tr>
+<tr>
+<td>Decode 选 pod</td>
+<td>prefill 前的快照</td>
+<td>encode / prefill 完成后再选</td>
+</tr>
+<tr>
+<td>成熟度</td>
+<td>生产 well-lit path</td>
+<td>experimental</td>
+</tr>
+<tr>
+<td>额外 hop</td>
+<td>无独立编排层</td>
+<td>多一次 Gateway / Coordinator；benchmark 显示 TTFT 约 +2–5%，ITL 几乎无差</td>
+</tr>
+</tbody>
+</table>
+<p>请求始终打到选出的阶段 endpoint。有 <code>x-prefiller-host-port</code> 时，sidecar 先 remote prefill 再本地 decode。Coordinator 路径把「选 P、选 D」从一次调度拆成多次。</p>
+<h3 id="25-使用场景">2.5 使用场景</h3>
+<p><strong>该用 Coordinator：</strong></p>
+<ul>
+<li>多模态 EPD（如 Qwen3-VL）：需要 encode + prefill + decode，以及 render / replace-media-urls</li>
+<li>需要可配置 pipeline（增删 phase；PD-only 只需 patch ConfigMap）</li>
+<li>需要 deferred pod selection（decode 在 encode / prefill 完成后再选）</li>
+<li>探索 <code>conditional-decode</code> 快路径（缓存命中跳过 encode / prefill）</li>
+</ul>
+<p><strong>不该用：</strong></p>
+<ul>
+<li>纯文本 P/D 生产流量：优先 <code>guides/pd-disaggregation</code>（sidecar 更成熟，少一次 hop）</li>
+<li>不可信客户端：<code>EPP-Profile</code> 是普通 HTTP 头，可被伪造绕过 Coordinator pipeline</li>
+<li>Standalone Router：guide 不支持</li>
+<li>未验证环境（guide 以 GKE / base 为主）</li>
+</ul>
+<p><strong>关键配置：</strong></p>
+<table>
+<thead>
+<tr>
+<th>配置</th>
+<th>位置</th>
+<th>说明</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td><code>pipeline.steps</code></td>
+<td><code>coordinator/configmap.yaml</code></td>
+<td>流水线步骤</td>
+</tr>
+<tr>
+<td><code>gateway.address</code></td>
+<td>同上</td>
+<td>Coordinator 出站 Gateway URL</td>
+</tr>
+<tr>
+<td><code>patch-pd-only.yaml</code></td>
+<td><code>coordinator/</code></td>
+<td>去掉 encode / render，变成 PD-only</td>
+</tr>
+<tr>
+<td><code>router/coord-disaggregation*.values.yaml</code></td>
+<td><code>guides/coord-disaggregation/router/</code></td>
+<td>EPP profiles + scorers</td>
+</tr>
+<tr>
+<td><code>coordinator/httproute.yaml</code> + <code>router/httproute.yaml</code></td>
+<td>路由分流</td>
+<td>无 header → Coordinator；有 <code>EPP-Profile</code> → EPP</td>
+</tr>
+</tbody>
+</table>
+<p>PD-only 切换：scale encode=0，再 patch pipeline 只留 <code>conditional-decode</code> / <code>prefill</code> / <code>decode</code>。</p>
+<hr>
+<h2 id="3-实例-role补充">3. 实例 Role（补充）</h2>
+<p>同一 InferencePool 内用 Pod 标签 <code>llm-d.ai/role</code> 区分能力：</p>
+<table>
+<thead>
+<tr>
+<th>值</th>
+<th>含义</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td><code>encode</code></td>
+<td>只做多模态 encode</td>
+</tr>
+<tr>
+<td><code>prefill</code></td>
+<td>只做 prefill</td>
+</tr>
+<tr>
+<td><code>decode</code></td>
+<td>只做 decode</td>
+</tr>
+<tr>
+<td><code>encode-prefill</code></td>
+<td>encode + prefill</td>
+</tr>
+<tr>
+<td><code>prefill-decode</code></td>
+<td>混部，P 和 D 都能做</td>
+</tr>
+<tr>
+<td><code>encode-prefill-decode</code></td>
+<td>全阶段一体</td>
+</tr>
+<tr>
+<td><code>both</code></td>
+<td>已废弃，等同 <code>prefill-decode</code></td>
+</tr>
+</tbody>
+</table>
+<p>内置 filter：</p>
+<ul>
+<li><code>encode-filter</code>：<code>encode</code> / <code>encode-prefill</code> / <code>encode-prefill-decode</code></li>
+<li><code>prefill-filter</code>：<code>prefill</code> / <code>encode-prefill</code> / <code>prefill-decode</code> / <code>both</code> / <code>encode-prefill-decode</code></li>
+<li><code>decode-filter</code>：<code>decode</code> / <code>prefill-decode</code> / <code>both</code> / <code>encode-prefill-decode</code>，以及<strong>未打该 label 的 pod</strong></li>
+</ul>
+<p>ProfileHandler 是 EPP 启动时写死的，不会按请求或实例类型在 <code>single-profile-handler</code> 与 <code>disagg-profile-handler</code> 之间切换。池里只要有 PD 分离，就要用 <code>disagg-profile-handler</code>；每条请求走不走分离由 <strong>decider</strong>（如 <code>always-disagg-pd-decider</code> / <code>prefix-based-pd-decider</code>）决定。</p>
+<hr>
+<h2 id="4-本仓关键文件索引">4. 本仓关键文件索引</h2>
+<table>
+<thead>
+<tr>
+<th>主题</th>
+<th>路径</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>延迟预测 guide</td>
+<td><code>guides/predicted-latency-routing/</code></td>
+</tr>
+<tr>
+<td>精确 prefix cache guide</td>
+<td><code>guides/precise-prefix-cache-routing/</code></td>
+</tr>
+<tr>
+<td>EPP 调度 / 配置</td>
+<td><code>docs/architecture/core/router/epp/</code></td>
+</tr>
+<tr>
+<td>延迟预测架构</td>
+<td><code>docs/architecture/advanced/latency-predictor.md</code></td>
+</tr>
+<tr>
+<td>P/D 架构（sidecar 对比）</td>
+<td><code>docs/architecture/advanced/disaggregation/README.md</code></td>
+</tr>
+<tr>
+<td>Coordinator guide</td>
+<td><code>guides/coord-disaggregation/</code></td>
+</tr>
+<tr>
+<td>Coordinator proposal</td>
+<td><code>proposals/coordinator.md</code></td>
+</tr>
+</tbody>
+</table>
+<p>外部实现仓：</p>
+<table>
+<thead>
+<tr>
+<th>组件</th>
+<th>仓库</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>EPP 插件（scorer / filter / producer / picker / Coordinator）</td>
+<td><a href="https://github.com/llm-d/llm-d-router">llm-d/llm-d-router</a></td>
+</tr>
+<tr>
+<td>延迟预测 ML sidecar</td>
+<td><a href="https://github.com/llm-d/llm-d-latency-predictor">llm-d/llm-d-latency-predictor</a></td>
+</tr>
+<tr>
+<td>精确 KV 索引</td>
+<td><a href="https://github.com/llm-d/llm-d-kv-cache">llm-d/llm-d-kv-cache</a></td>
+</tr>
+<tr>
+<td>EPP 宿主框架 / ext-proc</td>
+<td><a href="https://github.com/kubernetes-sigs/gateway-api-inference-extension">kubernetes-sigs/gateway-api-inference-extension</a></td>
+</tr>
+</tbody>
+</table> </div> </article>  </main> <footer class="site-footer">© 2026 caocheng</footer> </div> <script>
+      (function () {
+        var button = document.getElementById('theme-toggle');
+        if (!button) return;
+        var colors = { light: '#f4f0e8', dark: '#141210' };
+        var sync = function (theme) {
+          document.documentElement.dataset.theme = theme;
+          localStorage.setItem('theme', theme);
+          button.setAttribute('aria-pressed', theme === 'dark' ? 'true' : 'false');
+          var meta = document.querySelector('meta[name="theme-color"]');
+          if (meta) meta.setAttribute('content', colors[theme]);
+        };
+        button.addEventListener('click', function () {
+          var next = document.documentElement.dataset.theme === 'dark' ? 'light' : 'dark';
+          sync(next);
+        });
+      })();
+    </script> </body> </html> <script type="module" src="/_astro/_slug_.astro_astro_type_script_index_0_lang.Dj5ilyM3.js"></script>

@@ -1,0 +1,597 @@
+<!DOCTYPE html><html lang="zh-CN"> <head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>Sampler · Pinocchio</title><meta name="description" content="代码版本：vLLM e80b6c6。"><meta name="author" content="caocheng"><meta name="theme-color" content="#f4f0e8"><link rel="canonical" href="https://heckletbot.github.io/posts/vllm-mrv2-learning-plan-docs-04-sampler/"><link rel="icon" href="/favicon.svg" type="image/svg+xml"><meta property="og:type" content="article"><meta property="og:title" content="Sampler · Pinocchio"><meta property="og:description" content="代码版本：vLLM e80b6c6。"><meta property="og:url" content="https://heckletbot.github.io/posts/vllm-mrv2-learning-plan-docs-04-sampler/"><meta property="og:site_name" content="Pinocchio"><meta property="og:locale" content="zh_CN"><script>
+      (function () {
+        var stored = localStorage.getItem('theme');
+        var theme = stored === 'light' || stored === 'dark'
+          ? stored
+          : (window.matchMedia('(prefers-color-scheme: dark)').matches ? 'dark' : 'light');
+        document.documentElement.dataset.theme = theme;
+        var meta = document.querySelector('meta[name="theme-color"]');
+        if (meta) meta.setAttribute('content', theme === 'dark' ? '#141210' : '#f4f0e8');
+      })();
+    </script><link rel="stylesheet" href="/_astro/about.D8P7ObAV.css"></head> <body> <a class="skip" href="#content">跳到正文</a> <div class="shell"> <header class="site-header"> <a class="brand" href="/"> <span class="brand-mark">P</span> <span class="brand-name">Pinocchio</span> </a> <nav class="nav" aria-label="站内"> <a href="/">文章</a><a href="/archive/">归档</a> <button id="theme-toggle" class="theme-toggle" type="button" aria-label="切换浅色或深色外观" aria-pressed="false"> <svg class="icon-moon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" aria-hidden="true"> <path d="M21 14.5A8.5 8.5 0 1 1 9.5 3 7 7 0 0 0 21 14.5z" stroke-linejoin="round"></path> </svg> <svg class="icon-sun" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" aria-hidden="true"> <circle cx="12" cy="12" r="4"></circle> <path d="M12 3v1.5M12 19.5V21M4.9 4.9l1.1 1.1M18 18l1.1 1.1M3 12h1.5M19.5 12H21M4.9 19.1 6 18M18 6l1.1-1.1" stroke-linecap="round"></path> </svg> </button> </nav> </header> <main id="content">  <article> <header class="post-header"> <p class="post-kicker"> <time datetime="2026-10-18">2026年10月18日</time>  ·   <a href="/tags/vLLM/">vLLM</a>  </p> <h1 class="post-title">Sampler</h1> </header> <nav class="toc" aria-label="目录"> <p>目录</p> <ol> <li> <a href="#前提参数放在-slot-里">前提：参数放在 slot 里</a> </li><li> <a href="#7-处不同">7 处不同</a> </li><li class="toc-sub"> <a href="#1-随机数不再用-torchgenerator改成哈希">1. 随机数：不再用 torch.Generator，改成哈希</a> </li><li class="toc-sub"> <a href="#2-greedy-和随机采样合在一个-kernel-里">2. greedy 和随机采样合在一个 kernel 里</a> </li><li class="toc-sub"> <a href="#3-不需要处理时直接跳过">3. 不需要处理时直接跳过</a> </li><li class="toc-sub"> <a href="#4-logprobs-不再生成整张词表的-log_softmax">4. logprobs 不再生成整张词表的 log_softmax</a> </li><li class="toc-sub"> <a href="#5-logits-processor-的接口变了">5. logits processor 的接口变了</a> </li><li class="toc-sub"> <a href="#6-验证-draft-时复用同一套参数处理">6. 验证 draft 时复用同一套参数处理</a> </li><li class="toc-sub"> <a href="#7-输出里直接带上采了几个拒了几个">7. 输出里直接带上”采了几个、拒了几个”</a> </li><li class="toc-sub"> <a href="#汇总">汇总</a> </li><li> <a href="#为什么换成-triton">为什么换成 Triton</a> </li><li> <a href="#triton-算子表">Triton 算子表</a> </li><li class="toc-sub"> <a href="#两边共用的">两边共用的</a> </li><li class="toc-sub"> <a href="#每一步-v1-和-v2-各用什么">每一步 V1 和 V2 各用什么</a> </li><li class="toc-sub"> <a href="#v2-采样主流程">V2 采样主流程</a> </li><li class="toc-sub"> <a href="#v2-logprobs-和输出">V2 logprobs 和输出</a> </li><li class="toc-sub"> <a href="#v2-可选功能默认不开">V2 可选功能（默认不开）</a> </li><li class="toc-sub"> <a href="#spec-decode-验证">Spec decode 验证</a> </li> </ol> </nav> <div class="prose"> <p>代码版本：<a href="https://github.com/vllm-project/vllm/commit/e80b6c642f21fd5b24439825592f5b9ced36add8">vLLM <code>e80b6c6</code></a>。</p>
+<p>V1 的入口是 <a href="https://github.com/vllm-project/vllm/blob/e80b6c642f21fd5b24439825592f5b9ced36add8/vllm/v1/sample/sampler.py"><code>v1/sample/sampler.py</code></a>，V2 的入口是 <a href="https://github.com/vllm-project/vllm/blob/e80b6c642f21fd5b24439825592f5b9ced36add8/vllm/v1/worker/gpu/sample/sampler.py"><code>v1/worker/gpu/sample/sampler.py</code></a>。两边处理 logits 的步骤和顺序大体一样，都是：白名单、bias、min_tokens、penalties、bad words、temperature、min_p、top-k/top-p，最后采样。不一样的是参数怎么存、每一步怎么做。因为入参提前放入 slot，具体实现从 CPU + PyTorch 算子换成 Triton 算子。</p>
+<p>这一篇先说前提（参数放在 slot 里），然后讲 7 处不同，接着说为什么换成 Triton，最后列出 V2 用到的 Triton 算子。</p>
+<h2 id="前提参数放在-slot-里">前提：参数放在 slot 里</h2>
+<p>V1 的参数在 <code>SamplingMetadata</code> 里，按”这一步 batch 的第几行”排。batch 里有请求加入、结束，或者 <code>condense</code> 搬了行，就要在 CPU 上重新拼一遍再拷到 GPU。</p>
+<p>V2 的参数在请求加入时写进它的 slot，之后每一步不再动（<a href="https://github.com/vllm-project/vllm/blob/e80b6c642f21fd5b24439825592f5b9ced36add8/vllm/v1/worker/gpu/sample/states.py#L22-L26"><code>sample/states.py</code> L22-L26</a>）：</p>
+<pre class="astro-code astro-code-themes github-light github-dark-dimmed" style="background-color:#fff;--shiki-dark-bg:#22272e;color:#24292e;--shiki-dark:#adbac7; overflow-x: auto;" tabindex="0" data-language="python"><code><span class="line"><span style="color:#6A737D;--shiki-dark:#768390"># 每个参数一张表，一行一个 slot，大小 max_num_reqs</span></span>
+<span class="line"><span style="color:#005CC5;--shiki-dark:#6CB6FF">self</span><span style="color:#24292E;--shiki-dark:#ADBAC7">.temperature </span><span style="color:#D73A49;--shiki-dark:#F47067">=</span><span style="color:#24292E;--shiki-dark:#ADBAC7"> UvaBackedTensor(max_num_reqs, </span><span style="color:#E36209;--shiki-dark:#F69D50">dtype</span><span style="color:#D73A49;--shiki-dark:#F47067">=</span><span style="color:#24292E;--shiki-dark:#ADBAC7">torch.float32)</span></span>
+<span class="line"><span style="color:#005CC5;--shiki-dark:#6CB6FF">self</span><span style="color:#24292E;--shiki-dark:#ADBAC7">.top_k </span><span style="color:#D73A49;--shiki-dark:#F47067">=</span><span style="color:#24292E;--shiki-dark:#ADBAC7"> UvaBackedTensor(max_num_reqs, </span><span style="color:#E36209;--shiki-dark:#F69D50">dtype</span><span style="color:#D73A49;--shiki-dark:#F47067">=</span><span style="color:#24292E;--shiki-dark:#ADBAC7">torch.int32)</span></span>
+<span class="line"><span style="color:#005CC5;--shiki-dark:#6CB6FF">self</span><span style="color:#24292E;--shiki-dark:#ADBAC7">.top_p </span><span style="color:#D73A49;--shiki-dark:#F47067">=</span><span style="color:#24292E;--shiki-dark:#ADBAC7"> UvaBackedTensor(max_num_reqs, </span><span style="color:#E36209;--shiki-dark:#F69D50">dtype</span><span style="color:#D73A49;--shiki-dark:#F47067">=</span><span style="color:#24292E;--shiki-dark:#ADBAC7">torch.float32)</span></span>
+<span class="line"><span style="color:#005CC5;--shiki-dark:#6CB6FF">self</span><span style="color:#24292E;--shiki-dark:#ADBAC7">.min_p </span><span style="color:#D73A49;--shiki-dark:#F47067">=</span><span style="color:#24292E;--shiki-dark:#ADBAC7"> UvaBackedTensor(max_num_reqs, </span><span style="color:#E36209;--shiki-dark:#F69D50">dtype</span><span style="color:#D73A49;--shiki-dark:#F47067">=</span><span style="color:#24292E;--shiki-dark:#ADBAC7">torch.float32)</span></span>
+<span class="line"><span style="color:#005CC5;--shiki-dark:#6CB6FF">self</span><span style="color:#24292E;--shiki-dark:#ADBAC7">.seeds </span><span style="color:#D73A49;--shiki-dark:#F47067">=</span><span style="color:#24292E;--shiki-dark:#ADBAC7"> UvaBackedTensor(max_num_reqs, </span><span style="color:#E36209;--shiki-dark:#F69D50">dtype</span><span style="color:#D73A49;--shiki-dark:#F47067">=</span><span style="color:#24292E;--shiki-dark:#ADBAC7">torch.int64)</span></span></code></pre>
+<p>每一步 CPU 只给出 <code>expanded_idx_mapping</code>：每一行 logits 属于哪个 slot。不开 spec decode 时它就等于 <code>idx_mapping</code>；开了 spec decode，一个请求有 1 + k 行 logits，就展开成多项：</p>
+<pre class="astro-code astro-code-themes github-light github-dark-dimmed" style="background-color:#fff;--shiki-dark-bg:#22272e;color:#24292e;--shiki-dark:#adbac7; overflow-x: auto;" tabindex="0" data-language="plaintext"><code><span class="line"><span>idx_mapping          = [3, 1]           # 按请求</span></span>
+<span class="line"><span>expanded_idx_mapping = [3, 3, 3, 1]     # 按 logits 行：请求 3 有 2 个 draft，占 3 行</span></span></code></pre>
+<p>所有 kernel 开头都是同一个套路，先查 slot 再读参数（<a href="https://github.com/vllm-project/vllm/blob/e80b6c642f21fd5b24439825592f5b9ced36add8/vllm/v1/worker/gpu/sample/gumbel.py#L21-L44"><code>sample/gumbel.py</code> L21-L44</a>）：</p>
+<pre class="astro-code astro-code-themes github-light github-dark-dimmed" style="background-color:#fff;--shiki-dark-bg:#22272e;color:#24292e;--shiki-dark:#adbac7; overflow-x: auto;" tabindex="0" data-language="python"><code><span class="line"><span style="color:#6F42C1;--shiki-dark:#DCBDFB">@triton.jit</span></span>
+<span class="line"><span style="color:#D73A49;--shiki-dark:#F47067">def</span><span style="color:#6F42C1;--shiki-dark:#DCBDFB"> _temperature_kernel</span><span style="color:#24292E;--shiki-dark:#ADBAC7">(logits_ptr, logits_stride, expanded_idx_mapping_ptr, temperature_ptr, vocab_size, BLOCK_SIZE):</span></span>
+<span class="line"><span style="color:#24292E;--shiki-dark:#ADBAC7">    token_idx </span><span style="color:#D73A49;--shiki-dark:#F47067">=</span><span style="color:#24292E;--shiki-dark:#ADBAC7"> tl.program_id(</span><span style="color:#005CC5;--shiki-dark:#6CB6FF">0</span><span style="color:#24292E;--shiki-dark:#ADBAC7">).to(tl.int64)                       </span><span style="color:#6A737D;--shiki-dark:#768390"># 第几行 logits</span></span>
+<span class="line"><span style="color:#24292E;--shiki-dark:#ADBAC7">    req_state_idx </span><span style="color:#D73A49;--shiki-dark:#F47067">=</span><span style="color:#24292E;--shiki-dark:#ADBAC7"> tl.load(expanded_idx_mapping_ptr </span><span style="color:#D73A49;--shiki-dark:#F47067">+</span><span style="color:#24292E;--shiki-dark:#ADBAC7"> token_idx)   </span><span style="color:#6A737D;--shiki-dark:#768390"># 这一行属于哪个 slot</span></span>
+<span class="line"><span style="color:#24292E;--shiki-dark:#ADBAC7">    temperature </span><span style="color:#D73A49;--shiki-dark:#F47067">=</span><span style="color:#24292E;--shiki-dark:#ADBAC7"> tl.load(temperature_ptr </span><span style="color:#D73A49;--shiki-dark:#F47067">+</span><span style="color:#24292E;--shiki-dark:#ADBAC7"> req_state_idx).to(tl.float32)</span></span>
+<span class="line"><span style="color:#D73A49;--shiki-dark:#F47067">    if</span><span style="color:#24292E;--shiki-dark:#ADBAC7"> temperature </span><span style="color:#D73A49;--shiki-dark:#F47067">==</span><span style="color:#005CC5;--shiki-dark:#6CB6FF"> 0.0</span><span style="color:#D73A49;--shiki-dark:#F47067"> or</span><span style="color:#24292E;--shiki-dark:#ADBAC7"> temperature </span><span style="color:#D73A49;--shiki-dark:#F47067">==</span><span style="color:#005CC5;--shiki-dark:#6CB6FF"> 1.0</span><span style="color:#24292E;--shiki-dark:#ADBAC7">:</span></span>
+<span class="line"><span style="color:#6A737D;--shiki-dark:#768390">        # Early return to avoid loading logits.</span></span>
+<span class="line"><span style="color:#D73A49;--shiki-dark:#F47067">        return</span></span>
+<span class="line"><span style="color:#005CC5;--shiki-dark:#6CB6FF">    ...</span></span>
+<span class="line"><span style="color:#24292E;--shiki-dark:#ADBAC7">    logits </span><span style="color:#D73A49;--shiki-dark:#F47067">=</span><span style="color:#24292E;--shiki-dark:#ADBAC7"> logits </span><span style="color:#D73A49;--shiki-dark:#F47067">/</span><span style="color:#24292E;--shiki-dark:#ADBAC7"> temperature</span></span></code></pre>
+<p>这套机制和 <a href="/posts/vllm-mrv2-learning-plan-docs-02-persistent-batch/">02-persistent-batch.md</a>、<a href="/posts/vllm-mrv2-learning-plan-docs-05-other-features/">05-other-features.md</a> 里准备输入用的是同一个：同一个 slot 号，同一个 <code>idx_mapping</code>，只是查的表不同。</p>
+<pre class="mermaid">flowchart TD
+    subgraph V1
+        A1["batch 变化 → CPU 重建 SamplingMetadata（按 batch 行）"] --> B1["torch 算子 + Python 循环&#x3C;br/>白名单 / bad words / bias / min_tokens / penalties"]
+        B1 --> C1["argmax（greedy）"]
+        C1 --> D1["temperature → min_p → top-k/top-p → Generator 噪声 → 随机采样"]
+        D1 --> E1["torch.where 合并 greedy 和随机结果"]
+    end
+    subgraph V2
+        A2["请求加入 → 参数写进 slot（只写一次）"] --> B2["_bias_kernel → _penalties_kernel → _bad_words_kernel → _thinking_budget_kernel"]
+        B2 --> C2["_temperature_kernel → _min_p_kernel → top-k/top-p"]
+        C2 --> D2["_gumbel_sample_kernel&#x3C;br/>temp=0 直接 argmax，否则哈希噪声 + argmax"]
+        D2 --> E2["_get_num_sampled_and_rejected_kernel → _post_update_kernel"]
+    end</pre>
+<h2 id="7-处不同">7 处不同</h2>
+<h3 id="1-随机数不再用-torchgenerator改成哈希">1. 随机数：不再用 <code>torch.Generator</code>，改成哈希</h3>
+<p>V1 设了 seed 的请求，每个有自己的 <code>torch.Generator</code>，要用 Python 循环一个一个生成噪声（<a href="https://github.com/vllm-project/vllm/blob/e80b6c642f21fd5b24439825592f5b9ced36add8/vllm/v1/sample/ops/topk_topp_sampler.py#L601-L613"><code>ops/topk_topp_sampler.py</code> L601-L613</a>）：</p>
+<pre class="astro-code astro-code-themes github-light github-dark-dimmed" style="background-color:#fff;--shiki-dark-bg:#22272e;color:#24292e;--shiki-dark:#adbac7; overflow-x: auto;" tabindex="0" data-language="python"><code><span class="line"><span style="color:#24292E;--shiki-dark:#ADBAC7">q </span><span style="color:#D73A49;--shiki-dark:#F47067">=</span><span style="color:#24292E;--shiki-dark:#ADBAC7"> empty_exponential_noise_like(probs, use_fp64_gumbel)</span></span>
+<span class="line"><span style="color:#D73A49;--shiki-dark:#F47067">if</span><span style="color:#005CC5;--shiki-dark:#6CB6FF"> len</span><span style="color:#24292E;--shiki-dark:#ADBAC7">(generators) </span><span style="color:#D73A49;--shiki-dark:#F47067">!=</span><span style="color:#24292E;--shiki-dark:#ADBAC7"> probs.shape[</span><span style="color:#005CC5;--shiki-dark:#6CB6FF">0</span><span style="color:#24292E;--shiki-dark:#ADBAC7">]:</span></span>
+<span class="line"><span style="color:#24292E;--shiki-dark:#ADBAC7">    q.exponential_()                                </span><span style="color:#6A737D;--shiki-dark:#768390"># 没设 seed 的请求一次生成</span></span>
+<span class="line"><span style="color:#D73A49;--shiki-dark:#F47067">if</span><span style="color:#24292E;--shiki-dark:#ADBAC7"> generators:</span></span>
+<span class="line"><span style="color:#6A737D;--shiki-dark:#768390">    # </span><span style="color:#D73A49;--shiki-dark:#F47067">TODO</span><span style="color:#6A737D;--shiki-dark:#768390">(woosuk): This can be slow because we handle each request</span></span>
+<span class="line"><span style="color:#6A737D;--shiki-dark:#768390">    # one by one. Optimize this.</span></span>
+<span class="line"><span style="color:#D73A49;--shiki-dark:#F47067">    for</span><span style="color:#24292E;--shiki-dark:#ADBAC7"> i, generator </span><span style="color:#D73A49;--shiki-dark:#F47067">in</span><span style="color:#24292E;--shiki-dark:#ADBAC7"> generators.items():         </span><span style="color:#6A737D;--shiki-dark:#768390"># 设了 seed 的逐个生成</span></span>
+<span class="line"><span style="color:#24292E;--shiki-dark:#ADBAC7">        q[i].exponential_(</span><span style="color:#E36209;--shiki-dark:#F69D50">generator</span><span style="color:#D73A49;--shiki-dark:#F47067">=</span><span style="color:#24292E;--shiki-dark:#ADBAC7">generator)</span></span>
+<span class="line"><span style="color:#D73A49;--shiki-dark:#F47067">return</span><span style="color:#24292E;--shiki-dark:#ADBAC7"> sample_with_exponential_noise(probs, q)</span></span></code></pre>
+<p><code>torch.Generator</code> 有内部状态，每用一次就往前走一步。<code>generators</code> 的 key 还是 batch 行号，<code>condense</code> 搬行时要跟着改。</p>
+<p>V2 所有请求都有 seed，没设的在加入时随机给一个（<a href="https://github.com/vllm-project/vllm/blob/e80b6c642f21fd5b24439825592f5b9ced36add8/vllm/v1/worker/gpu/sample/states.py#L54-L58"><code>sample/states.py</code> L54-L58</a>）：</p>
+<pre class="astro-code astro-code-themes github-light github-dark-dimmed" style="background-color:#fff;--shiki-dark-bg:#22272e;color:#24292e;--shiki-dark:#adbac7; overflow-x: auto;" tabindex="0" data-language="python"><code><span class="line"><span style="color:#24292E;--shiki-dark:#ADBAC7">seed </span><span style="color:#D73A49;--shiki-dark:#F47067">=</span><span style="color:#24292E;--shiki-dark:#ADBAC7"> sampling_params.seed</span></span>
+<span class="line"><span style="color:#005CC5;--shiki-dark:#6CB6FF">self</span><span style="color:#24292E;--shiki-dark:#ADBAC7">.seeds_set[req_idx] </span><span style="color:#D73A49;--shiki-dark:#F47067">=</span><span style="color:#24292E;--shiki-dark:#ADBAC7"> seed </span><span style="color:#D73A49;--shiki-dark:#F47067">is</span><span style="color:#D73A49;--shiki-dark:#F47067"> not</span><span style="color:#005CC5;--shiki-dark:#6CB6FF"> None</span></span>
+<span class="line"><span style="color:#D73A49;--shiki-dark:#F47067">if</span><span style="color:#24292E;--shiki-dark:#ADBAC7"> seed </span><span style="color:#D73A49;--shiki-dark:#F47067">is</span><span style="color:#005CC5;--shiki-dark:#6CB6FF"> None</span><span style="color:#24292E;--shiki-dark:#ADBAC7">:</span></span>
+<span class="line"><span style="color:#24292E;--shiki-dark:#ADBAC7">    seed </span><span style="color:#D73A49;--shiki-dark:#F47067">=</span><span style="color:#24292E;--shiki-dark:#ADBAC7"> np.random.randint(</span><span style="color:#005CC5;--shiki-dark:#6CB6FF">_NP_INT64_MIN</span><span style="color:#24292E;--shiki-dark:#ADBAC7">, </span><span style="color:#005CC5;--shiki-dark:#6CB6FF">_NP_INT64_MAX</span><span style="color:#24292E;--shiki-dark:#ADBAC7">)</span></span>
+<span class="line"><span style="color:#005CC5;--shiki-dark:#6CB6FF">self</span><span style="color:#24292E;--shiki-dark:#ADBAC7">.seeds.np[req_idx] </span><span style="color:#D73A49;--shiki-dark:#F47067">=</span><span style="color:#24292E;--shiki-dark:#ADBAC7"> seed</span></span></code></pre>
+<p>噪声由 <code>hash(seed, 位置, token id)</code> 算出来（<a href="https://github.com/vllm-project/vllm/blob/e80b6c642f21fd5b24439825592f5b9ced36add8/vllm/v1/worker/gpu/sample/gumbel.py#L171-L211"><code>sample/gumbel.py</code> L171-L211</a>）：</p>
+<pre class="astro-code astro-code-themes github-light github-dark-dimmed" style="background-color:#fff;--shiki-dark-bg:#22272e;color:#24292e;--shiki-dark:#adbac7; overflow-x: auto;" tabindex="0" data-language="python"><code><span class="line"><span style="color:#D73A49;--shiki-dark:#F47067">def</span><span style="color:#6F42C1;--shiki-dark:#DCBDFB"> gumbel_noised_argmax</span><span style="color:#24292E;--shiki-dark:#ADBAC7">(logits, keys, mask, seed, pos, temp, IS_DRAFTING, USE_FP64, APPLY_TEMPERATURE</span><span style="color:#D73A49;--shiki-dark:#F47067">=</span><span style="color:#005CC5;--shiki-dark:#6CB6FF">True</span><span style="color:#24292E;--shiki-dark:#ADBAC7">):</span></span>
+<span class="line"><span style="color:#032F62;--shiki-dark:#96D0FF">    """Argmax of logits under Gumbel-max sampling, or plain argmax at temp 0.</span></span>
+<span class="line"></span>
+<span class="line"><span style="color:#032F62;--shiki-dark:#96D0FF">    `keys` indexes the noise, so the same token draws the same noise wherever it</span></span>
+<span class="line"><span style="color:#032F62;--shiki-dark:#96D0FF">    appears; `pos` and `seed` place the draw in the request's stream, which is</span></span>
+<span class="line"><span style="color:#032F62;--shiki-dark:#96D0FF">    what lets a draft and its verification agree.</span></span>
+<span class="line"><span style="color:#032F62;--shiki-dark:#96D0FF">    """</span></span>
+<span class="line"><span style="color:#005CC5;--shiki-dark:#6CB6FF">    ...</span></span>
+<span class="line"><span style="color:#D73A49;--shiki-dark:#F47067">    if</span><span style="color:#24292E;--shiki-dark:#ADBAC7"> temp </span><span style="color:#D73A49;--shiki-dark:#F47067">!=</span><span style="color:#005CC5;--shiki-dark:#6CB6FF"> 0.0</span><span style="color:#24292E;--shiki-dark:#ADBAC7">:</span></span>
+<span class="line"><span style="color:#005CC5;--shiki-dark:#6CB6FF">        ...</span></span>
+<span class="line"><span style="color:#24292E;--shiki-dark:#ADBAC7">        u </span><span style="color:#D73A49;--shiki-dark:#F47067">=</span><span style="color:#24292E;--shiki-dark:#ADBAC7"> murmur3_uniform32(seed, pos, keys)               </span><span style="color:#6A737D;--shiki-dark:#768390"># 同一个 seed、位置、token，噪声永远一样</span></span>
+<span class="line"><span style="color:#24292E;--shiki-dark:#ADBAC7">        gumbel_noise </span><span style="color:#D73A49;--shiki-dark:#F47067">=</span><span style="color:#D73A49;--shiki-dark:#F47067"> -</span><span style="color:#24292E;--shiki-dark:#ADBAC7">tl.log(</span><span style="color:#D73A49;--shiki-dark:#F47067">-</span><span style="color:#24292E;--shiki-dark:#ADBAC7">_log1p_neg_stable(u))</span></span>
+<span class="line"><span style="color:#24292E;--shiki-dark:#ADBAC7">        logits </span><span style="color:#D73A49;--shiki-dark:#F47067">=</span><span style="color:#24292E;--shiki-dark:#ADBAC7"> tl.where(mask, logits </span><span style="color:#D73A49;--shiki-dark:#F47067">+</span><span style="color:#24292E;--shiki-dark:#ADBAC7"> gumbel_noise, </span><span style="color:#005CC5;--shiki-dark:#6CB6FF">float</span><span style="color:#24292E;--shiki-dark:#ADBAC7">(</span><span style="color:#032F62;--shiki-dark:#96D0FF">"-inf"</span><span style="color:#24292E;--shiki-dark:#ADBAC7">))</span></span>
+<span class="line"><span style="color:#D73A49;--shiki-dark:#F47067">    return</span><span style="color:#24292E;--shiki-dark:#ADBAC7"> tl.max(logits, </span><span style="color:#E36209;--shiki-dark:#F69D50">axis</span><span style="color:#D73A49;--shiki-dark:#F47067">=</span><span style="color:#005CC5;--shiki-dark:#6CB6FF">0</span><span style="color:#24292E;--shiki-dark:#ADBAC7">, </span><span style="color:#E36209;--shiki-dark:#F69D50">return_indices</span><span style="color:#D73A49;--shiki-dark:#F47067">=</span><span style="color:#005CC5;--shiki-dark:#6CB6FF">True</span><span style="color:#24292E;--shiki-dark:#ADBAC7">)       </span><span style="color:#6A737D;--shiki-dark:#768390"># Gumbel-max：加噪声后取 argmax，等价于按概率采样</span></span></code></pre>
+<p>这样有四个好处：</p>
+<ul>
+<li>不用 Python 循环，所有请求在一个 kernel 里生成噪声。</li>
+<li>没有状态，结果和”这个请求跟谁一起组 batch""这是第几次调用”都无关。</li>
+<li>spec decode 里 draft 和 verify 在同一位置用同一份噪声，结果对得上。</li>
+<li>不碰 CPU 端的状态，可以录进 CUDA graph。</li>
+</ul>
+<h3 id="2-greedy-和随机采样合在一个-kernel-里">2. greedy 和随机采样合在一个 kernel 里</h3>
+<p>V1 先给所有行都算一次 argmax，再做完整的随机采样，最后按 temperature 挑结果（<a href="https://github.com/vllm-project/vllm/blob/e80b6c642f21fd5b24439825592f5b9ced36add8/vllm/v1/sample/sampler.py#L320-L366"><code>sampler.py</code> L320-L366</a>，节选）：</p>
+<pre class="astro-code astro-code-themes github-light github-dark-dimmed" style="background-color:#fff;--shiki-dark-bg:#22272e;color:#24292e;--shiki-dark:#adbac7; overflow-x: auto;" tabindex="0" data-language="python"><code><span class="line"><span style="color:#D73A49;--shiki-dark:#F47067">if</span><span style="color:#24292E;--shiki-dark:#ADBAC7"> sampling_metadata.all_random:</span></span>
+<span class="line"><span style="color:#24292E;--shiki-dark:#ADBAC7">    greedy_sampled </span><span style="color:#D73A49;--shiki-dark:#F47067">=</span><span style="color:#005CC5;--shiki-dark:#6CB6FF"> None</span></span>
+<span class="line"><span style="color:#D73A49;--shiki-dark:#F47067">else</span><span style="color:#24292E;--shiki-dark:#ADBAC7">:</span></span>
+<span class="line"><span style="color:#24292E;--shiki-dark:#ADBAC7">    greedy_sampled </span><span style="color:#D73A49;--shiki-dark:#F47067">=</span><span style="color:#005CC5;--shiki-dark:#6CB6FF"> self</span><span style="color:#24292E;--shiki-dark:#ADBAC7">.greedy_sample(logits)       </span><span style="color:#6A737D;--shiki-dark:#768390"># 不管是不是 greedy 行，先全部 argmax</span></span>
+<span class="line"><span style="color:#D73A49;--shiki-dark:#F47067">    if</span><span style="color:#24292E;--shiki-dark:#ADBAC7"> sampling_metadata.all_greedy:</span></span>
+<span class="line"><span style="color:#D73A49;--shiki-dark:#F47067">        return</span><span style="color:#24292E;--shiki-dark:#ADBAC7"> greedy_sampled, </span><span style="color:#005CC5;--shiki-dark:#6CB6FF">...</span></span>
+<span class="line"><span style="color:#24292E;--shiki-dark:#ADBAC7">logits </span><span style="color:#D73A49;--shiki-dark:#F47067">=</span><span style="color:#005CC5;--shiki-dark:#6CB6FF"> self</span><span style="color:#24292E;--shiki-dark:#ADBAC7">.apply_temperature(</span><span style="color:#005CC5;--shiki-dark:#6CB6FF">...</span><span style="color:#24292E;--shiki-dark:#ADBAC7">)                  </span><span style="color:#6A737D;--shiki-dark:#768390"># greedy 行的 temperature 先换成 1 再除</span></span>
+<span class="line"><span style="color:#005CC5;--shiki-dark:#6CB6FF">...</span></span>
+<span class="line"><span style="color:#24292E;--shiki-dark:#ADBAC7">random_sampled, processed_logprobs </span><span style="color:#D73A49;--shiki-dark:#F47067">=</span><span style="color:#005CC5;--shiki-dark:#6CB6FF"> self</span><span style="color:#24292E;--shiki-dark:#ADBAC7">.topk_topp_sampler(</span><span style="color:#005CC5;--shiki-dark:#6CB6FF">...</span><span style="color:#24292E;--shiki-dark:#ADBAC7">)   </span><span style="color:#6A737D;--shiki-dark:#768390"># 所有行都随机采样一次</span></span>
+<span class="line"><span style="color:#24292E;--shiki-dark:#ADBAC7">sampled </span><span style="color:#D73A49;--shiki-dark:#F47067">=</span><span style="color:#24292E;--shiki-dark:#ADBAC7"> torch.where(</span></span>
+<span class="line"><span style="color:#24292E;--shiki-dark:#ADBAC7">    sampling_metadata.temperature </span><span style="color:#D73A49;--shiki-dark:#F47067">&#x3C;</span><span style="color:#005CC5;--shiki-dark:#6CB6FF"> _SAMPLING_EPS</span><span style="color:#24292E;--shiki-dark:#ADBAC7">,</span></span>
+<span class="line"><span style="color:#24292E;--shiki-dark:#ADBAC7">    greedy_sampled,                                   </span><span style="color:#6A737D;--shiki-dark:#768390"># temperature≈0 的行用 argmax 结果</span></span>
+<span class="line"><span style="color:#24292E;--shiki-dark:#ADBAC7">    random_sampled,                                   </span><span style="color:#6A737D;--shiki-dark:#768390"># 其余用随机结果</span></span>
+<span class="line"><span style="color:#E36209;--shiki-dark:#F69D50">    out</span><span style="color:#D73A49;--shiki-dark:#F47067">=</span><span style="color:#24292E;--shiki-dark:#ADBAC7">greedy_sampled,</span></span>
+<span class="line"><span style="color:#24292E;--shiki-dark:#ADBAC7">)</span></span></code></pre>
+<p>batch 里只要 greedy 和随机请求混在一起，两条路就都要跑一遍。</p>
+<p>V2 在上面那个 <code>gumbel_noised_argmax</code> 里判断：<code>temp == 0</code> 不加噪声，直接 argmax；否则加噪声再 argmax。每一行只算一次。</p>
+<h3 id="3-不需要处理时直接跳过">3. 不需要处理时直接跳过</h3>
+<p>V2 每个 slot 有一个 <code>needs_logits_processing</code> 标记，请求加入时由各个子模块的 <code>add_request</code> 返回值决定。采样时先看这一批有没有请求需要处理（<a href="https://github.com/vllm-project/vllm/blob/e80b6c642f21fd5b24439825592f5b9ced36add8/vllm/v1/worker/gpu/sample/sampler.py#L238-L242"><code>sampler.py</code> L238-L242</a>）：</p>
+<pre class="astro-code astro-code-themes github-light github-dark-dimmed" style="background-color:#fff;--shiki-dark-bg:#22272e;color:#24292e;--shiki-dark:#adbac7; overflow-x: auto;" tabindex="0" data-language="python"><code><span class="line"><span style="color:#D73A49;--shiki-dark:#F47067">if</span><span style="color:#D73A49;--shiki-dark:#F47067"> not</span><span style="color:#24292E;--shiki-dark:#ADBAC7"> np.any(</span><span style="color:#005CC5;--shiki-dark:#6CB6FF">self</span><span style="color:#24292E;--shiki-dark:#ADBAC7">.needs_logits_processing[idx_mapping_np]):</span></span>
+<span class="line"><span style="color:#D73A49;--shiki-dark:#F47067">    return</span><span style="color:#24292E;--shiki-dark:#ADBAC7"> logits                                    </span><span style="color:#6A737D;--shiki-dark:#768390"># 没人需要：不转 fp32、不发任何 kernel</span></span>
+<span class="line"></span>
+<span class="line"><span style="color:#6A737D;--shiki-dark:#768390"># Copy logits to a new FP32 tensor.</span></span>
+<span class="line"><span style="color:#24292E;--shiki-dark:#ADBAC7">logits </span><span style="color:#D73A49;--shiki-dark:#F47067">=</span><span style="color:#24292E;--shiki-dark:#ADBAC7"> torch.empty_like(logits, </span><span style="color:#E36209;--shiki-dark:#F69D50">dtype</span><span style="color:#D73A49;--shiki-dark:#F47067">=</span><span style="color:#24292E;--shiki-dark:#ADBAC7">torch.float32).copy_(logits)</span></span></code></pre>
+<p>每个子模块也会自己判断，比如 <a href="https://github.com/vllm-project/vllm/blob/e80b6c642f21fd5b24439825592f5b9ced36add8/vllm/v1/worker/gpu/sample/penalties.py"><code>PenaltiesState.apply</code></a>：</p>
+<pre class="astro-code astro-code-themes github-light github-dark-dimmed" style="background-color:#fff;--shiki-dark-bg:#22272e;color:#24292e;--shiki-dark:#adbac7; overflow-x: auto;" tabindex="0" data-language="python"><code><span class="line"><span style="color:#D73A49;--shiki-dark:#F47067">if</span><span style="color:#D73A49;--shiki-dark:#F47067"> not</span><span style="color:#24292E;--shiki-dark:#ADBAC7"> np.any(</span><span style="color:#005CC5;--shiki-dark:#6CB6FF">self</span><span style="color:#24292E;--shiki-dark:#ADBAC7">.use_penalty[ctx.idx_mapping_np]):</span></span>
+<span class="line"><span style="color:#6A737D;--shiki-dark:#768390">    # No request uses penalties. Skip the kernel launch.</span></span>
+<span class="line"><span style="color:#D73A49;--shiki-dark:#F47067">    return</span><span style="color:#24292E;--shiki-dark:#ADBAC7"> logits</span></span></code></pre>
+<p>V1 每一步都先 <code>logits = logits.to(torch.float32)</code>，复制一整张 <code>[行数, vocab]</code>，然后再走完整的流程。</p>
+<h3 id="4-logprobs-不再生成整张词表的-log_softmax">4. logprobs 不再生成整张词表的 log_softmax</h3>
+<p>V1 只要有请求要 logprobs，就对整个 batch 生成一张 <code>[行数, vocab]</code> 的 fp32 logprobs 表，再在上面做 <code>topk</code> 和 <code>gather</code>（<a href="https://github.com/vllm-project/vllm/blob/e80b6c642f21fd5b24439825592f5b9ced36add8/vllm/v1/sample/sampler.py#L369-L421"><code>sampler.py</code> L369-L421</a>，节选）：</p>
+<pre class="astro-code astro-code-themes github-light github-dark-dimmed" style="background-color:#fff;--shiki-dark-bg:#22272e;color:#24292e;--shiki-dark:#adbac7; overflow-x: auto;" tabindex="0" data-language="python"><code><span class="line"><span style="color:#D73A49;--shiki-dark:#F47067">def</span><span style="color:#6F42C1;--shiki-dark:#DCBDFB"> compute_logprobs</span><span style="color:#24292E;--shiki-dark:#ADBAC7">(logits):</span></span>
+<span class="line"><span style="color:#D73A49;--shiki-dark:#F47067">    return</span><span style="color:#24292E;--shiki-dark:#ADBAC7"> logits.log_softmax(</span><span style="color:#E36209;--shiki-dark:#F69D50">dim</span><span style="color:#D73A49;--shiki-dark:#F47067">=-</span><span style="color:#005CC5;--shiki-dark:#6CB6FF">1</span><span style="color:#24292E;--shiki-dark:#ADBAC7">, </span><span style="color:#E36209;--shiki-dark:#F69D50">dtype</span><span style="color:#D73A49;--shiki-dark:#F47067">=</span><span style="color:#24292E;--shiki-dark:#ADBAC7">torch.float32)   </span><span style="color:#6A737D;--shiki-dark:#768390"># 整张词表都算一遍</span></span>
+<span class="line"></span>
+<span class="line"><span style="color:#D73A49;--shiki-dark:#F47067">def</span><span style="color:#6F42C1;--shiki-dark:#DCBDFB"> gather_logprobs</span><span style="color:#24292E;--shiki-dark:#ADBAC7">(logprobs, num_logprobs, token_ids):</span></span>
+<span class="line"><span style="color:#24292E;--shiki-dark:#ADBAC7">    topk_logprobs, topk_indices </span><span style="color:#D73A49;--shiki-dark:#F47067">=</span><span style="color:#24292E;--shiki-dark:#ADBAC7"> torch.topk(logprobs, num_logprobs, </span><span style="color:#E36209;--shiki-dark:#F69D50">dim</span><span style="color:#D73A49;--shiki-dark:#F47067">=-</span><span style="color:#005CC5;--shiki-dark:#6CB6FF">1</span><span style="color:#24292E;--shiki-dark:#ADBAC7">)</span></span>
+<span class="line"><span style="color:#24292E;--shiki-dark:#ADBAC7">    token_logprobs </span><span style="color:#D73A49;--shiki-dark:#F47067">=</span><span style="color:#24292E;--shiki-dark:#ADBAC7"> logprobs.gather(</span><span style="color:#D73A49;--shiki-dark:#F47067">-</span><span style="color:#005CC5;--shiki-dark:#6CB6FF">1</span><span style="color:#24292E;--shiki-dark:#ADBAC7">, token_ids)</span></span>
+<span class="line"><span style="color:#D73A49;--shiki-dark:#F47067">    with</span><span style="color:#24292E;--shiki-dark:#ADBAC7"> gpu_sync_allowed(</span><span style="color:#E36209;--shiki-dark:#F69D50">first_only</span><span style="color:#D73A49;--shiki-dark:#F47067">=</span><span style="color:#005CC5;--shiki-dark:#6CB6FF">True</span><span style="color:#24292E;--shiki-dark:#ADBAC7">):                   </span><span style="color:#6A737D;--shiki-dark:#768390"># 这里会触发 CPU-GPU 同步</span></span>
+<span class="line"><span style="color:#005CC5;--shiki-dark:#6CB6FF">        ...</span></span>
+<span class="line"><span style="color:#24292E;--shiki-dark:#ADBAC7">        token_ranks </span><span style="color:#D73A49;--shiki-dark:#F47067">=</span><span style="color:#24292E;--shiki-dark:#ADBAC7"> batched_count_greater_than(logprobs, token_logprobs)</span></span></code></pre>
+<p>V2 先在原始 logits 上 <code>topk</code> 找出要返回的 token id，然后用 <a href="https://github.com/vllm-project/vllm/blob/e80b6c642f21fd5b24439825592f5b9ced36add8/vllm/v1/worker/gpu/sample/logprob.py#L16-L58"><code>_topk_log_softmax_kernel</code></a> 只算这几个 token 的 logprob：</p>
+<pre class="astro-code astro-code-themes github-light github-dark-dimmed" style="background-color:#fff;--shiki-dark-bg:#22272e;color:#24292e;--shiki-dark:#adbac7; overflow-x: auto;" tabindex="0" data-language="python"><code><span class="line"><span style="color:#24292E;--shiki-dark:#ADBAC7">max_val </span><span style="color:#D73A49;--shiki-dark:#F47067">=</span><span style="color:#005CC5;--shiki-dark:#6CB6FF"> ...</span><span style="color:#6A737D;--shiki-dark:#768390">                                      # 第一遍扫整行：求 max</span></span>
+<span class="line"><span style="color:#24292E;--shiki-dark:#ADBAC7">se </span><span style="color:#D73A49;--shiki-dark:#F47067">=</span><span style="color:#005CC5;--shiki-dark:#6CB6FF"> ...</span><span style="color:#6A737D;--shiki-dark:#768390">                                           # 第二遍扫整行：求 sum(exp(logit - max))</span></span>
+<span class="line"><span style="color:#24292E;--shiki-dark:#ADBAC7">lse </span><span style="color:#D73A49;--shiki-dark:#F47067">=</span><span style="color:#24292E;--shiki-dark:#ADBAC7"> tl.log(se)</span></span>
+<span class="line"><span style="color:#D73A49;--shiki-dark:#F47067">for</span><span style="color:#24292E;--shiki-dark:#ADBAC7"> j </span><span style="color:#D73A49;--shiki-dark:#F47067">in</span><span style="color:#005CC5;--shiki-dark:#6CB6FF"> range</span><span style="color:#24292E;--shiki-dark:#ADBAC7">(</span><span style="color:#005CC5;--shiki-dark:#6CB6FF">0</span><span style="color:#24292E;--shiki-dark:#ADBAC7">, topk, </span><span style="color:#005CC5;--shiki-dark:#6CB6FF">TOPK_BLOCK_SIZE</span><span style="color:#24292E;--shiki-dark:#ADBAC7">):</span></span>
+<span class="line"><span style="color:#24292E;--shiki-dark:#ADBAC7">    topk_ids </span><span style="color:#D73A49;--shiki-dark:#F47067">=</span><span style="color:#24292E;--shiki-dark:#ADBAC7"> tl.load(topk_ids_ptr </span><span style="color:#D73A49;--shiki-dark:#F47067">+</span><span style="color:#24292E;--shiki-dark:#ADBAC7"> req_idx </span><span style="color:#D73A49;--shiki-dark:#F47067">*</span><span style="color:#24292E;--shiki-dark:#ADBAC7"> topk_ids_stride </span><span style="color:#D73A49;--shiki-dark:#F47067">+</span><span style="color:#24292E;--shiki-dark:#ADBAC7"> k_offset, </span><span style="color:#E36209;--shiki-dark:#F69D50">mask</span><span style="color:#D73A49;--shiki-dark:#F47067">=</span><span style="color:#24292E;--shiki-dark:#ADBAC7">k_mask, </span><span style="color:#E36209;--shiki-dark:#F69D50">other</span><span style="color:#D73A49;--shiki-dark:#F47067">=</span><span style="color:#005CC5;--shiki-dark:#6CB6FF">0</span><span style="color:#24292E;--shiki-dark:#ADBAC7">)</span></span>
+<span class="line"><span style="color:#24292E;--shiki-dark:#ADBAC7">    logits </span><span style="color:#D73A49;--shiki-dark:#F47067">=</span><span style="color:#24292E;--shiki-dark:#ADBAC7"> tl.load(row_ptr </span><span style="color:#D73A49;--shiki-dark:#F47067">+</span><span style="color:#24292E;--shiki-dark:#ADBAC7"> topk_ids, </span><span style="color:#E36209;--shiki-dark:#F69D50">mask</span><span style="color:#D73A49;--shiki-dark:#F47067">=</span><span style="color:#24292E;--shiki-dark:#ADBAC7">k_mask)</span></span>
+<span class="line"><span style="color:#24292E;--shiki-dark:#ADBAC7">    o </span><span style="color:#D73A49;--shiki-dark:#F47067">=</span><span style="color:#24292E;--shiki-dark:#ADBAC7"> logits </span><span style="color:#D73A49;--shiki-dark:#F47067">-</span><span style="color:#24292E;--shiki-dark:#ADBAC7"> max_val </span><span style="color:#D73A49;--shiki-dark:#F47067">-</span><span style="color:#24292E;--shiki-dark:#ADBAC7"> lse                     </span><span style="color:#6A737D;--shiki-dark:#768390"># 只给选中的 token 算 logprob</span></span>
+<span class="line"><span style="color:#24292E;--shiki-dark:#ADBAC7">    tl.store(output_ptr </span><span style="color:#D73A49;--shiki-dark:#F47067">+</span><span style="color:#24292E;--shiki-dark:#ADBAC7"> req_idx </span><span style="color:#D73A49;--shiki-dark:#F47067">*</span><span style="color:#24292E;--shiki-dark:#ADBAC7"> topk </span><span style="color:#D73A49;--shiki-dark:#F47067">+</span><span style="color:#24292E;--shiki-dark:#ADBAC7"> k_offset, o, </span><span style="color:#E36209;--shiki-dark:#F69D50">mask</span><span style="color:#D73A49;--shiki-dark:#F47067">=</span><span style="color:#24292E;--shiki-dark:#ADBAC7">k_mask)</span></span></code></pre>
+<p>输出只有 <code>[行数, k+1]</code>，整张 log_softmax 表不生成。采样 token 的排名由 <code>_ranks_kernel</code> 单独算。</p>
+<h3 id="5-logits-processor-的接口变了">5. logits processor 的接口变了</h3>
+<p>V1 的接口（<a href="https://github.com/vllm-project/vllm/blob/e80b6c642f21fd5b24439825592f5b9ced36add8/vllm/v1/sample/logits_processor/interface.py#L97"><code>sample/logits_processor/interface.py</code> L97</a>）每一步调用一次 <code>update_state(batch_update)</code>。<code>batch_update</code> 里有 <code>removed</code>、<code>added</code>、<code>moved</code> 三个列表，processor 要自己维护”batch 第几行是哪个请求”。以 <code>logit_bias</code> 为例（<a href="https://github.com/vllm-project/vllm/blob/e80b6c642f21fd5b24439825592f5b9ced36add8/vllm/v1/sample/logits_processor/builtin.py#L135-L162"><code>builtin.py</code> L135-L162</a>）：</p>
+<pre class="astro-code astro-code-themes github-light github-dark-dimmed" style="background-color:#fff;--shiki-dark-bg:#22272e;color:#24292e;--shiki-dark:#adbac7; overflow-x: auto;" tabindex="0" data-language="python"><code><span class="line"><span style="color:#D73A49;--shiki-dark:#F47067">def</span><span style="color:#6F42C1;--shiki-dark:#DCBDFB"> update_state</span><span style="color:#24292E;--shiki-dark:#ADBAC7">(self, batch_update):</span></span>
+<span class="line"><span style="color:#24292E;--shiki-dark:#ADBAC7">    needs_update </span><span style="color:#D73A49;--shiki-dark:#F47067">=</span><span style="color:#24292E;--shiki-dark:#ADBAC7"> process_dict_updates(</span><span style="color:#005CC5;--shiki-dark:#6CB6FF">self</span><span style="color:#24292E;--shiki-dark:#ADBAC7">.biases, batch_update, </span><span style="color:#005CC5;--shiki-dark:#6CB6FF">...</span><span style="color:#24292E;--shiki-dark:#ADBAC7">)   </span><span style="color:#6A737D;--shiki-dark:#768390"># batch 有变化？</span></span>
+<span class="line"><span style="color:#D73A49;--shiki-dark:#F47067">    if</span><span style="color:#24292E;--shiki-dark:#ADBAC7"> needs_update:</span></span>
+<span class="line"><span style="color:#24292E;--shiki-dark:#ADBAC7">        reqs, tok_ids, biases </span><span style="color:#D73A49;--shiki-dark:#F47067">=</span><span style="color:#24292E;--shiki-dark:#ADBAC7"> [], [], []</span></span>
+<span class="line"><span style="color:#D73A49;--shiki-dark:#F47067">        for</span><span style="color:#24292E;--shiki-dark:#ADBAC7"> req, lb </span><span style="color:#D73A49;--shiki-dark:#F47067">in</span><span style="color:#005CC5;--shiki-dark:#6CB6FF"> self</span><span style="color:#24292E;--shiki-dark:#ADBAC7">.biases.items():          </span><span style="color:#6A737D;--shiki-dark:#768390"># 遍历所有带 bias 的请求，不只是新来的</span></span>
+<span class="line"><span style="color:#24292E;--shiki-dark:#ADBAC7">            reqs.extend([req] </span><span style="color:#D73A49;--shiki-dark:#F47067">*</span><span style="color:#005CC5;--shiki-dark:#6CB6FF"> len</span><span style="color:#24292E;--shiki-dark:#ADBAC7">(lb))</span></span>
+<span class="line"><span style="color:#24292E;--shiki-dark:#ADBAC7">            tok_ids.extend(lb.keys())</span></span>
+<span class="line"><span style="color:#24292E;--shiki-dark:#ADBAC7">            biases.extend(lb.values())</span></span>
+<span class="line"><span style="color:#005CC5;--shiki-dark:#6CB6FF">        self</span><span style="color:#24292E;--shiki-dark:#ADBAC7">.bias_tensor </span><span style="color:#D73A49;--shiki-dark:#F47067">=</span><span style="color:#005CC5;--shiki-dark:#6CB6FF"> self</span><span style="color:#24292E;--shiki-dark:#ADBAC7">._device_tensor(biases, torch.float32)     </span><span style="color:#6A737D;--shiki-dark:#768390"># Python list → H2D</span></span>
+<span class="line"><span style="color:#005CC5;--shiki-dark:#6CB6FF">        self</span><span style="color:#24292E;--shiki-dark:#ADBAC7">.logits_slice </span><span style="color:#D73A49;--shiki-dark:#F47067">=</span><span style="color:#24292E;--shiki-dark:#ADBAC7"> (</span><span style="color:#005CC5;--shiki-dark:#6CB6FF">self</span><span style="color:#24292E;--shiki-dark:#ADBAC7">._device_tensor(reqs, torch.int32), </span><span style="color:#005CC5;--shiki-dark:#6CB6FF">self</span><span style="color:#24292E;--shiki-dark:#ADBAC7">._device_tensor(tok_ids, torch.int32))</span></span>
+<span class="line"></span>
+<span class="line"><span style="color:#D73A49;--shiki-dark:#F47067">def</span><span style="color:#6F42C1;--shiki-dark:#DCBDFB"> apply</span><span style="color:#24292E;--shiki-dark:#ADBAC7">(self, logits):</span></span>
+<span class="line"><span style="color:#D73A49;--shiki-dark:#F47067">    if</span><span style="color:#005CC5;--shiki-dark:#6CB6FF"> self</span><span style="color:#24292E;--shiki-dark:#ADBAC7">.biases:</span></span>
+<span class="line"><span style="color:#24292E;--shiki-dark:#ADBAC7">        logits[</span><span style="color:#005CC5;--shiki-dark:#6CB6FF">self</span><span style="color:#24292E;--shiki-dark:#ADBAC7">.logits_slice] </span><span style="color:#D73A49;--shiki-dark:#F47067">+=</span><span style="color:#005CC5;--shiki-dark:#6CB6FF"> self</span><span style="color:#24292E;--shiki-dark:#ADBAC7">.bias_tensor</span></span>
+<span class="line"><span style="color:#D73A49;--shiki-dark:#F47067">    return</span><span style="color:#24292E;--shiki-dark:#ADBAC7"> logits</span></span></code></pre>
+<p>V2 的接口（<a href="https://github.com/vllm-project/vllm/blob/e80b6c642f21fd5b24439825592f5b9ced36add8/vllm/v1/worker/gpu/sample/logits_processor/interface.py#L92-L150"><code>worker/gpu/sample/logits_processor/interface.py</code> L92-L150</a>）：</p>
+<pre class="astro-code astro-code-themes github-light github-dark-dimmed" style="background-color:#fff;--shiki-dark-bg:#22272e;color:#24292e;--shiki-dark:#adbac7; overflow-x: auto;" tabindex="0" data-language="python"><code><span class="line"><span style="color:#D73A49;--shiki-dark:#F47067">class</span><span style="color:#6F42C1;--shiki-dark:#F69D50"> LogitsProcessor</span><span style="color:#24292E;--shiki-dark:#ADBAC7">(</span><span style="color:#005CC5;--shiki-dark:#6CB6FF">ABC</span><span style="color:#24292E;--shiki-dark:#ADBAC7">):</span></span>
+<span class="line"><span style="color:#D73A49;--shiki-dark:#F47067">    def</span><span style="color:#6F42C1;--shiki-dark:#DCBDFB"> add_request</span><span style="color:#24292E;--shiki-dark:#ADBAC7">(self, req_idx: </span><span style="color:#005CC5;--shiki-dark:#6CB6FF">int</span><span style="color:#24292E;--shiki-dark:#ADBAC7">, sampling_params) -> </span><span style="color:#005CC5;--shiki-dark:#6CB6FF">bool</span><span style="color:#24292E;--shiki-dark:#ADBAC7">: </span><span style="color:#005CC5;--shiki-dark:#6CB6FF">...</span><span style="color:#6A737D;--shiki-dark:#768390">   # 请求加入：只写它自己的 slot，返回要不要处理</span></span>
+<span class="line"><span style="color:#D73A49;--shiki-dark:#F47067">    def</span><span style="color:#6F42C1;--shiki-dark:#DCBDFB"> apply_staged_writes</span><span style="color:#24292E;--shiki-dark:#ADBAC7">(self) -> </span><span style="color:#005CC5;--shiki-dark:#6CB6FF">None</span><span style="color:#24292E;--shiki-dark:#ADBAC7">: </span><span style="color:#005CC5;--shiki-dark:#6CB6FF">...</span><span style="color:#6A737D;--shiki-dark:#768390">                          # 把写入同步到 GPU</span></span>
+<span class="line"><span style="color:#D73A49;--shiki-dark:#F47067">    def</span><span style="color:#6F42C1;--shiki-dark:#DCBDFB"> apply</span><span style="color:#24292E;--shiki-dark:#ADBAC7">(self, logits, ctx: LogitsContext) -> torch.Tensor: </span><span style="color:#005CC5;--shiki-dark:#6CB6FF">...</span><span style="color:#6A737D;--shiki-dark:#768390">    # ctx 里有 expanded_idx_mapping、pos、input_ids</span></span></code></pre>
+<p>没有 remove 和 move：slot 不会搬，请求结束后下一个请求直接覆盖那一行。同样是 <code>logit_bias</code>，V2 的 <a href="https://github.com/vllm-project/vllm/blob/e80b6c642f21fd5b24439825592f5b9ced36add8/vllm/v1/worker/gpu/sample/logit_bias.py#L57-L116"><code>LogitBiasState.add_request</code></a> 只写这一个请求：</p>
+<pre class="astro-code astro-code-themes github-light github-dark-dimmed" style="background-color:#fff;--shiki-dark-bg:#22272e;color:#24292e;--shiki-dark:#adbac7; overflow-x: auto;" tabindex="0" data-language="python"><code><span class="line"><span style="color:#005CC5;--shiki-dark:#6CB6FF">self</span><span style="color:#24292E;--shiki-dark:#ADBAC7">.num_logit_bias.np[req_idx] </span><span style="color:#D73A49;--shiki-dark:#F47067">=</span><span style="color:#005CC5;--shiki-dark:#6CB6FF"> len</span><span style="color:#24292E;--shiki-dark:#ADBAC7">(logit_bias)</span></span>
+<span class="line"><span style="color:#005CC5;--shiki-dark:#6CB6FF">self</span><span style="color:#24292E;--shiki-dark:#ADBAC7">.logit_bias_token_ids.stage_write(req_idx, </span><span style="color:#005CC5;--shiki-dark:#6CB6FF">0</span><span style="color:#24292E;--shiki-dark:#ADBAC7">, logit_bias.keys())</span></span>
+<span class="line"><span style="color:#005CC5;--shiki-dark:#6CB6FF">self</span><span style="color:#24292E;--shiki-dark:#ADBAC7">.logit_bias.stage_write(req_idx, </span><span style="color:#005CC5;--shiki-dark:#6CB6FF">0</span><span style="color:#24292E;--shiki-dark:#ADBAC7">, logit_bias.values())</span></span></code></pre>
+<p>内置的 bias、penalties、bad words 都按这个接口实现，放在同一个列表里按顺序执行（<a href="https://github.com/vllm-project/vllm/blob/e80b6c642f21fd5b24439825592f5b9ced36add8/vllm/v1/worker/gpu/sample/sampler.py#L69-L76"><code>sampler.py</code> L69-L76</a>），自定义 processor 接在后面：</p>
+<pre class="astro-code astro-code-themes github-light github-dark-dimmed" style="background-color:#fff;--shiki-dark-bg:#22272e;color:#24292e;--shiki-dark:#adbac7; overflow-x: auto;" tabindex="0" data-language="python"><code><span class="line"><span style="color:#6A737D;--shiki-dark:#768390"># List order is pipeline order: bias adds, penalties scale, so the</span></span>
+<span class="line"><span style="color:#6A737D;--shiki-dark:#768390"># two do not commute.</span></span>
+<span class="line"><span style="color:#005CC5;--shiki-dark:#6CB6FF">self</span><span style="color:#24292E;--shiki-dark:#ADBAC7">.logits_processors: list[LogitsProcessor] </span><span style="color:#D73A49;--shiki-dark:#F47067">=</span><span style="color:#24292E;--shiki-dark:#ADBAC7"> [</span></span>
+<span class="line"><span style="color:#24292E;--shiki-dark:#ADBAC7">    logit_bias_state,          </span><span style="color:#6A737D;--shiki-dark:#768390"># 白名单、logit_bias、min_tokens</span></span>
+<span class="line"><span style="color:#005CC5;--shiki-dark:#6CB6FF">    self</span><span style="color:#24292E;--shiki-dark:#ADBAC7">.penalties_state,      </span><span style="color:#6A737D;--shiki-dark:#768390"># 三种 penalty</span></span>
+<span class="line"><span style="color:#24292E;--shiki-dark:#ADBAC7">    bad_words_state,           </span><span style="color:#6A737D;--shiki-dark:#768390"># bad words</span></span>
+<span class="line"><span style="color:#D73A49;--shiki-dark:#F47067">    *</span><span style="color:#24292E;--shiki-dark:#ADBAC7">custom_logits_processors,</span></span>
+<span class="line"><span style="color:#24292E;--shiki-dark:#ADBAC7">]</span></span></code></pre>
+<p>V1 还有一处浪费：penalties 每一步都把 Python list 拼成 tensor，H2D，再用 <code>scatter_add_</code> 从头数一遍每个 token 出现了几次（<a href="https://github.com/vllm-project/vllm/blob/e80b6c642f21fd5b24439825592f5b9ced36add8/vllm/v1/sample/ops/penalties.py#L39-L52"><code>ops/penalties.py</code></a>、<a href="https://github.com/vllm-project/vllm/blob/e80b6c642f21fd5b24439825592f5b9ced36add8/vllm/model_executor/layers/utils.py#L26-L78"><code>model_executor/layers/utils.py</code> L26-L78</a>）。V2 把计数当成 slot 状态留在 GPU 上：</p>
+<table>
+<thead>
+<tr>
+<th>什么时候</th>
+<th>谁来做</th>
+<th>做什么</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>请求加入时</td>
+<td><code>_bincount_kernel</code></td>
+<td>prompt 里出现过的 token 写进 <code>prompt_bin_mask[slot]</code>；已有的输出（比如被抢占后恢复的请求）计入 <code>output_bin_counts[slot]</code></td>
+</tr>
+<tr>
+<td>每一步采样后</td>
+<td><code>_post_update_kernel</code></td>
+<td>新采到的 token：<code>output_bin_counts[slot][token] += 1</code></td>
+</tr>
+<tr>
+<td>每一步采样时</td>
+<td><code>_penalties_kernel</code></td>
+<td>直接读这两张表算 penalty</td>
+</tr>
+</tbody>
+</table>
+<h3 id="6-验证-draft-时复用同一套参数处理">6. 验证 draft 时复用同一套参数处理</h3>
+<p>V1 的 rejection sampler（<a href="https://github.com/vllm-project/vllm/blob/e80b6c642f21fd5b24439825592f5b9ced36add8/vllm/v1/sample/rejection_sampler.py"><code>v1/sample/rejection_sampler.py</code></a>）自己再处理一遍采样参数。一个请求有多行 logits，就要用 <a href="https://github.com/vllm-project/vllm/blob/e80b6c642f21fd5b24439825592f5b9ced36add8/vllm/v1/sample/rejection_sampler.py#L581-L592"><code>expand_batch_to_tokens</code></a> 把 temperature、top_k、top_p 复制成和 logits 一样多的行。它的 docstring 举的例子是：<code>x = [a, b, c]</code>、<code>cu_num_tokens = [2, 5, 6]</code>，结果是 <code>[a, a, b, b, b, c]</code>。</p>
+<p>V2 的 rejection sampler 直接调用普通采样那一套（<a href="https://github.com/vllm-project/vllm/blob/e80b6c642f21fd5b24439825592f5b9ced36add8/vllm/v1/worker/gpu/spec_decode/rejection_sampler.py#L258"><code>spec_decode/rejection_sampler.py</code> L258</a>）：</p>
+<pre class="astro-code astro-code-themes github-light github-dark-dimmed" style="background-color:#fff;--shiki-dark-bg:#22272e;color:#24292e;--shiki-dark:#adbac7; overflow-x: auto;" tabindex="0" data-language="python"><code><span class="line"><span style="color:#24292E;--shiki-dark:#ADBAC7">processed_logits </span><span style="color:#D73A49;--shiki-dark:#F47067">=</span><span style="color:#005CC5;--shiki-dark:#6CB6FF"> self</span><span style="color:#24292E;--shiki-dark:#ADBAC7">.sampler.apply_sampling_params(</span><span style="color:#005CC5;--shiki-dark:#6CB6FF">...</span><span style="color:#24292E;--shiki-dark:#ADBAC7">)   </span><span style="color:#6A737D;--shiki-dark:#768390"># 和普通采样同一套 kernel</span></span></code></pre>
+<p>参数不用复制：<code>expanded_idx_mapping</code> 已经告诉每一行 logits 去哪个 slot 读参数。</p>
+<h3 id="7-输出里直接带上采了几个拒了几个">7. 输出里直接带上”采了几个、拒了几个”</h3>
+<p>V2 的 <a href="https://github.com/vllm-project/vllm/blob/e80b6c642f21fd5b24439825592f5b9ced36add8/vllm/v1/worker/gpu/sample/output.py#L17-L23"><code>SamplerOutput</code></a> 多了两个 GPU tensor：</p>
+<pre class="astro-code astro-code-themes github-light github-dark-dimmed" style="background-color:#fff;--shiki-dark-bg:#22272e;color:#24292e;--shiki-dark:#adbac7; overflow-x: auto;" tabindex="0" data-language="python"><code><span class="line"><span style="color:#D73A49;--shiki-dark:#F47067">class</span><span style="color:#6F42C1;--shiki-dark:#F69D50"> SamplerOutput</span><span style="color:#24292E;--shiki-dark:#ADBAC7">:</span></span>
+<span class="line"><span style="color:#24292E;--shiki-dark:#ADBAC7">    sampled_token_ids: torch.Tensor</span></span>
+<span class="line"><span style="color:#24292E;--shiki-dark:#ADBAC7">    logprobs_tensors: LogprobsTensors </span><span style="color:#D73A49;--shiki-dark:#F47067">|</span><span style="color:#005CC5;--shiki-dark:#6CB6FF"> None</span></span>
+<span class="line"><span style="color:#24292E;--shiki-dark:#ADBAC7">    num_nans: torch.Tensor </span><span style="color:#D73A49;--shiki-dark:#F47067">|</span><span style="color:#005CC5;--shiki-dark:#6CB6FF"> None</span></span>
+<span class="line"><span style="color:#24292E;--shiki-dark:#ADBAC7">    num_sampled: torch.Tensor          </span><span style="color:#6A737D;--shiki-dark:#768390"># 每个请求这一步接受了几个 token</span></span>
+<span class="line"><span style="color:#24292E;--shiki-dark:#ADBAC7">    num_rejected: torch.Tensor         </span><span style="color:#6A737D;--shiki-dark:#768390"># 每个请求这一步拒绝了几个 draft</span></span>
+<span class="line"><span style="color:#24292E;--shiki-dark:#ADBAC7">    sampling_mask_tensors: SamplingMaskTensors </span><span style="color:#D73A49;--shiki-dark:#F47067">|</span><span style="color:#005CC5;--shiki-dark:#6CB6FF"> None</span><span style="color:#D73A49;--shiki-dark:#F47067"> =</span><span style="color:#005CC5;--shiki-dark:#6CB6FF"> None</span></span></code></pre>
+<p>它们由 <code>_get_num_sampled_and_rejected_kernel</code> 算出。紧接着 <code>_post_update_kernel</code> 用它们原地更新 slot 状态：<code>last_sampled_tokens</code>、<code>total_len</code>、<code>all_token_ids</code>、<code>output_bin_counts</code>、<code>num_computed_tokens</code>。全程在 GPU 上，不用等结果拷回 CPU，下一步准备输入和下一步 penalties 都直接读这些状态。</p>
+<p>V1 的这些状态要等 CPU 拿到采样结果后，在 <code>InputBatch</code> 里用 Python 更新。</p>
+<h3 id="汇总">汇总</h3>
+<table>
+<thead>
+<tr>
+<th>差别</th>
+<th>V1</th>
+<th>V2</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>参数存放</td>
+<td>按 batch 行，batch 一变就重建</td>
+<td>按 slot，加入时写一次</td>
+</tr>
+<tr>
+<td>随机数</td>
+<td>有状态的 <code>torch.Generator</code>，逐个请求循环</td>
+<td><code>hash(seed, pos, token)</code>，无状态，一个 kernel</td>
+</tr>
+<tr>
+<td>greedy 和随机</td>
+<td>两条路都算，再 <code>torch.where</code></td>
+<td>同一个 kernel，<code>temp == 0</code> 不加噪声</td>
+</tr>
+<tr>
+<td>不需要处理时</td>
+<td>照样转 fp32、走完整流程</td>
+<td>按 slot 标记直接跳过</td>
+</tr>
+<tr>
+<td>logprobs</td>
+<td>生成整张 <code>[行数, vocab]</code> 的 log_softmax</td>
+<td>只算选中的 k+1 个 token</td>
+</tr>
+<tr>
+<td>processor 接口</td>
+<td><code>update_state(removed/added/moved)</code>，batch 变化就重建全部索引</td>
+<td><code>add_request(slot)</code> + <code>apply(logits, ctx)</code></td>
+</tr>
+<tr>
+<td>验证 draft</td>
+<td>自己一套，参数复制成 token 粒度</td>
+<td>复用 <code>apply_sampling_params</code></td>
+</tr>
+<tr>
+<td>状态更新</td>
+<td>CPU 拿到结果后用 Python 更新</td>
+<td><code>num_sampled</code>/<code>num_rejected</code> 留在 GPU，<code>_post_update_kernel</code> 原地更新</td>
+</tr>
+</tbody>
+</table>
+<h2 id="为什么换成-triton">为什么换成 Triton</h2>
+<p>主要是为了减少 CPU 调度开销，让 GPU 更直接地完成参数读取、logits 处理和采样。</p>
+<ol>
+<li>减少 Python 循环和小算子调用。</li>
+<li>配合固定 slot 的请求状态管理。</li>
+<li>减少中间结果和显存读写。</li>
+<li>减少对 CPU 获取生成结果的依赖。</li>
+</ol>
+<p>V1 的采样除了 top-k/top-p，基本都是 PyTorch 算子加 Python 循环。V2 几乎每一步都换成了 Triton kernel，展开如下。</p>
+<p><strong>1. 按 slot 查参数，正好是 kernel 擅长的”间接读”。</strong> 用 PyTorch 得先 <code>temperature[expanded_idx_mapping]</code> 把参数 gather 出来，每个参数多一个 kernel、多一块临时显存。logit_bias、stop token 这种”每个请求一串、长度不一”的数据更麻烦，要先在 CPU 上拼成扁平索引，这正是 V1 每次 batch 变化都要重建的东西。Triton kernel 里一行 <code>slot = tl.load(expanded_idx_mapping_ptr + token_idx)</code> 就解决了。</p>
+<p><strong>2. Python 循环会发出大量小 kernel，CPU 跟不上。</strong> V1 的 bad words 是”每个请求 × 每个 bad word”的双层循环，命中一次就发一个切片赋值；带 seed 的请求也是一个一个调用 <code>exponential_</code>。每发一个 kernel，CPU 都有固定开销，GPU 上的活却只有一点点。batch 一大，采样时间就主要花在 CPU 发 kernel 上。V2 一个 kernel 处理整个 batch，每行 logits 一个 program。</p>
+<p><strong>3. 每个 PyTorch 算子都要把整张 logits 读写一遍。</strong> vocab 15 万时，一行 fp32 logits 约 600 KB。V1 的 <code>to(float32)</code>、<code>masked_fill_</code>、<code>div_</code>、<code>argmax</code>、<code>log_softmax</code>、<code>torch.where</code> 几乎每一步都整张读一遍、写一遍。V2 的 kernel 可以只碰需要的部分：</p>
+<ul>
+<li><code>_bias_kernel</code> 做 logit_bias 时只读写那几个 token。</li>
+<li><code>_temperature_kernel</code> 遇到 temperature 为 0 或 1 的行直接 <code>return</code>。</li>
+<li><code>_topk_log_softmax_kernel</code> 只输出 k+1 个值。</li>
+<li>greedy 和随机采样在同一个 kernel 里完成。</li>
+</ul>
+<p><strong>4. 每个请求要做的事不一样，kernel 可以按行分支。</strong> 同一个 batch 里，有的请求是 greedy，有的设了 bias，有的什么都没设。PyTorch 算子只能对整个 batch 统一处理，要么所有行都算一遍，要么用索引把 batch 拆开。Triton 每个 program 只管一行，读到自己 slot 的参数后直接走不同分支（<a href="https://github.com/vllm-project/vllm/blob/e80b6c642f21fd5b24439825592f5b9ced36add8/vllm/v1/worker/gpu/sample/logit_bias.py#L239-L242"><code>logit_bias.py</code> L239-L242</a>）：</p>
+<pre class="astro-code astro-code-themes github-light github-dark-dimmed" style="background-color:#fff;--shiki-dark-bg:#22272e;color:#24292e;--shiki-dark:#adbac7; overflow-x: auto;" tabindex="0" data-language="python"><code><span class="line"><span style="color:#24292E;--shiki-dark:#ADBAC7">num_stop_token_ids </span><span style="color:#D73A49;--shiki-dark:#F47067">=</span><span style="color:#24292E;--shiki-dark:#ADBAC7"> tl.load(num_stop_token_ids_ptr </span><span style="color:#D73A49;--shiki-dark:#F47067">+</span><span style="color:#24292E;--shiki-dark:#ADBAC7"> req_state_idx)</span></span>
+<span class="line"><span style="color:#24292E;--shiki-dark:#ADBAC7">pos </span><span style="color:#D73A49;--shiki-dark:#F47067">=</span><span style="color:#24292E;--shiki-dark:#ADBAC7"> tl.load(pos_ptr </span><span style="color:#D73A49;--shiki-dark:#F47067">+</span><span style="color:#24292E;--shiki-dark:#ADBAC7"> token_idx)</span></span>
+<span class="line"><span style="color:#24292E;--shiki-dark:#ADBAC7">min_len </span><span style="color:#D73A49;--shiki-dark:#F47067">=</span><span style="color:#24292E;--shiki-dark:#ADBAC7"> tl.load(min_lens_ptr </span><span style="color:#D73A49;--shiki-dark:#F47067">+</span><span style="color:#24292E;--shiki-dark:#ADBAC7"> req_state_idx)</span></span>
+<span class="line"><span style="color:#D73A49;--shiki-dark:#F47067">if</span><span style="color:#24292E;--shiki-dark:#ADBAC7"> num_stop_token_ids </span><span style="color:#D73A49;--shiki-dark:#F47067">></span><span style="color:#005CC5;--shiki-dark:#6CB6FF"> 0</span><span style="color:#D73A49;--shiki-dark:#F47067"> and</span><span style="color:#24292E;--shiki-dark:#ADBAC7"> pos </span><span style="color:#D73A49;--shiki-dark:#F47067">+</span><span style="color:#005CC5;--shiki-dark:#6CB6FF"> 1</span><span style="color:#D73A49;--shiki-dark:#F47067"> &#x3C;</span><span style="color:#24292E;--shiki-dark:#ADBAC7"> min_len:   </span><span style="color:#6A737D;--shiki-dark:#768390"># 只有这一行还没够长，才屏蔽 stop token</span></span>
+<span class="line"><span style="color:#005CC5;--shiki-dark:#6CB6FF">    ...</span></span></code></pre>
+<p><strong>5. 不引起 CPU-GPU 同步，能配合异步调度和 CUDA graph。</strong> V1 的写法里有两类东西会卡住 CPU：</p>
+<ul>
+<li><strong>数据要先在 CPU 上。</strong> penalties 要用 CPU 上的 <code>output_token_ids</code>，bad words 要在 CPU 上比前缀，min_tokens 要在 CPU 上 <code>len(out_tok_ids)</code>。开了异步调度，上一步的 token 可能还没回到 CPU，这些只能等。</li>
+<li><strong>输出大小取决于数据的算子。</strong> 比如 V1 min_tokens 的恢复逻辑用了 <code>torch.unique_consecutive</code> 和 bool 索引（<a href="https://github.com/vllm-project/vllm/blob/e80b6c642f21fd5b24439825592f5b9ced36add8/vllm/v1/sample/logits_processor/builtin.py#L253-L276"><code>builtin.py</code> L253-L276</a>）。GPU 算完之前 CPU 不知道结果多长，只能停下来等。</li>
+</ul>
+<p>V2 的 kernel 输入输出形状固定，用 <code>mask</code> 区分有效和无效，数据全从 GPU 上的 slot 读。CPU 不用等，可以接着准备下一步；这些 kernel 也能录进 CUDA graph。</p>
+<p><strong>6. 有些算法 PyTorch 没有。</strong> V2 的随机数是 <code>hash(seed, pos, token id)</code>（murmur3），PyTorch 只提供有状态的 <code>torch.Generator</code>，没有”给定坐标直接算随机数”的接口，只能自己写 kernel。</p>
+<p>换成 Triton 也有代价：</p>
+<ul>
+<li><strong>有上限。</strong> 白名单最多 1024 个 token、logit_bias 最多 1024 个、stop token 最多 128 个，超出直接报错（<a href="https://github.com/vllm-project/vllm/blob/e80b6c642f21fd5b24439825592f5b9ced36add8/vllm/v1/worker/gpu/sample/logit_bias.py#L20-L22"><code>logit_bias.py</code> L20-L22</a>）。V1 用 Python list 没有这个限制。</li>
+<li><strong>要 JIT 预热。</strong> Triton kernel 第一次跑时要编译，所以 V2 多了 <a href="https://github.com/vllm-project/vllm/blob/e80b6c642f21fd5b24439825592f5b9ced36add8/vllm/v1/worker/gpu/warmup.py#L218"><code>warmup_kernels</code></a>，启动时用真实形状把 kernel 先跑一遍。</li>
+<li><strong>依赖平台的 Triton 支持。</strong> 比如 Ascend 要靠 triton-ascend，每个 kernel 都要能在上面编译、跑对。</li>
+<li><strong>更难读、更难改。</strong> 一个 kernel 里塞好几件事（比如 <code>_bias_kernel</code> 一个 kernel 做三件事），比几行 PyTorch 难维护。</li>
+</ul>
+<h2 id="triton-算子表">Triton 算子表</h2>
+<h3 id="两边共用的">两边共用的</h3>
+<table>
+<thead>
+<tr>
+<th>算子</th>
+<th>位置</th>
+<th>说明</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td><code>apply_top_k_top_p</code>（底下是 <code>_topk_topp_kernel</code> 等 Triton kernel）</td>
+<td><a href="https://github.com/vllm-project/vllm/blob/e80b6c642f21fd5b24439825592f5b9ced36add8/vllm/v1/sample/ops/topk_topp_triton.py"><code>v1/sample/ops/topk_topp_triton.py</code></a></td>
+<td>V2 直接从 V1 导入（<a href="https://github.com/vllm-project/vllm/blob/e80b6c642f21fd5b24439825592f5b9ced36add8/vllm/v1/worker/gpu/sample/states.py#L7"><code>sample/states.py#L7</code></a>）</td>
+</tr>
+<tr>
+<td><code>flashinfer_sample</code> / <code>xpu_sample</code></td>
+<td><a href="https://github.com/vllm-project/vllm/blob/e80b6c642f21fd5b24439825592f5b9ced36add8/vllm/v1/sample/ops/topk_topp_sampler.py"><code>v1/sample/ops/topk_topp_sampler.py</code></a></td>
+<td>外部库提供的融合采样。V2 只在 batch 里没有 greedy、没有显式 seed 时使用</td>
+</tr>
+</tbody>
+</table>
+<h3 id="每一步-v1-和-v2-各用什么">每一步 V1 和 V2 各用什么</h3>
+<table>
+<thead>
+<tr>
+<th>步骤</th>
+<th>V1</th>
+<th>V2</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>转 fp32</td>
+<td><code>logits.to(torch.float32)</code>，每一步都做</td>
+<td>需要处理时才 <code>empty_like + copy_</code></td>
+</tr>
+<tr>
+<td>allowed_token_ids</td>
+<td><code>masked_fill_</code>，<code>[num_reqs, vocab]</code> 的 bool 表</td>
+<td><code>_bias_kernel</code></td>
+</tr>
+<tr>
+<td>logit_bias</td>
+<td><code>logits[idx] += bias</code>，索引由 Python 拼</td>
+<td><code>_bias_kernel</code></td>
+</tr>
+<tr>
+<td>min_tokens</td>
+<td><code>index_put_</code>，需要恢复时再加 <code>unique_consecutive</code> 等</td>
+<td><code>_bias_kernel</code></td>
+</tr>
+<tr>
+<td>penalties</td>
+<td><code>make_tensor_with_pad</code> + H2D + <code>scatter_add_</code></td>
+<td><code>_bincount_kernel</code>（加入时）+ <code>_penalties_kernel</code></td>
+</tr>
+<tr>
+<td>bad words</td>
+<td>Python 双层循环 + 切片赋值</td>
+<td><code>_bad_words_kernel</code></td>
+</tr>
+<tr>
+<td>thinking budget</td>
+<td>Python 端 state holder + torch 算子</td>
+<td><code>_thinking_budget_kernel</code></td>
+</tr>
+<tr>
+<td>greedy</td>
+<td><code>logits.argmax</code></td>
+<td>合进 <code>_gumbel_sample_kernel</code></td>
+</tr>
+<tr>
+<td>temperature</td>
+<td><code>logits.div_(temp)</code></td>
+<td><code>_temperature_kernel</code></td>
+</tr>
+<tr>
+<td>min_p</td>
+<td>builtin processor，torch 算子</td>
+<td><code>_min_p_kernel</code></td>
+</tr>
+<tr>
+<td>top-k / top-p</td>
+<td><code>apply_top_k_top_p</code></td>
+<td>同一个</td>
+</tr>
+<tr>
+<td>随机采样</td>
+<td><code>exponential_</code> + 逐个 Generator + <code>probs.div_(q).argmax()</code></td>
+<td><code>_gumbel_sample_kernel</code></td>
+</tr>
+<tr>
+<td>greedy 和随机合并</td>
+<td><code>torch.where</code></td>
+<td>不需要</td>
+</tr>
+<tr>
+<td>logprobs</td>
+<td>整张 <code>log_softmax</code> + <code>topk</code> + <code>gather</code> + <code>batched_count_greater_than</code></td>
+<td><code>topk</code> + <code>_topk_log_softmax_kernel</code> + <code>_ranks_kernel</code></td>
+</tr>
+<tr>
+<td>采了几个、拒了几个</td>
+<td>没有，CPU 上更新</td>
+<td><code>_get_num_sampled_and_rejected_kernel</code> + <code>_post_update_kernel</code></td>
+</tr>
+</tbody>
+</table>
+<h3 id="v2-采样主流程">V2 采样主流程</h3>
+<table>
+<thead>
+<tr>
+<th>算子</th>
+<th>位置</th>
+<th>功能</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td><code>_bias_kernel</code></td>
+<td><a href="https://github.com/vllm-project/vllm/blob/e80b6c642f21fd5b24439825592f5b9ced36add8/vllm/v1/worker/gpu/sample/logit_bias.py#L158"><code>sample/logit_bias.py#L158</code></a></td>
+<td>一个 kernel 做三件事：<code>allowed_token_ids</code> 白名单，<code>logit_bias</code> 加偏置，<code>min_tokens</code> 未达到时屏蔽 stop token</td>
+</tr>
+<tr>
+<td><code>_bincount_kernel</code></td>
+<td><a href="https://github.com/vllm-project/vllm/blob/e80b6c642f21fd5b24439825592f5b9ced36add8/vllm/v1/worker/gpu/sample/penalties.py#L216"><code>sample/penalties.py#L216</code></a></td>
+<td>请求加入时算一次：prompt token 写成 bitmask，已有输出计入 <code>output_bin_counts</code></td>
+</tr>
+<tr>
+<td><code>_penalties_kernel</code></td>
+<td><a href="https://github.com/vllm-project/vllm/blob/e80b6c642f21fd5b24439825592f5b9ced36add8/vllm/v1/worker/gpu/sample/penalties.py#L104"><code>sample/penalties.py#L104</code></a></td>
+<td>repetition、frequency、presence 三种 penalty 一起算；spec decode 时把这一行之前的 draft token 也计入</td>
+</tr>
+<tr>
+<td><code>_bad_words_kernel</code></td>
+<td><a href="https://github.com/vllm-project/vllm/blob/e80b6c642f21fd5b24439825592f5b9ced36add8/vllm/v1/worker/gpu/sample/bad_words.py#L101"><code>sample/bad_words.py#L101</code></a></td>
+<td>在 GPU 上比较已生成 token 和 bad word 前缀，命中就把最后一个 token 设成 -inf</td>
+</tr>
+<tr>
+<td><code>_thinking_budget_kernel</code>、<code>_update_committed_marker_cache_kernel</code></td>
+<td><a href="https://github.com/vllm-project/vllm/blob/e80b6c642f21fd5b24439825592f5b9ced36add8/vllm/v1/worker/gpu/sample/thinking_budget.py#L254"><code>sample/thinking_budget.py#L254</code></a>、<a href="https://github.com/vllm-project/vllm/blob/e80b6c642f21fd5b24439825592f5b9ced36add8/vllm/v1/worker/gpu/sample/thinking_budget.py#L156"><code>#L156</code></a></td>
+<td>thinking token 用完预算后，强制输出结束标记</td>
+</tr>
+<tr>
+<td><code>_temperature_kernel</code></td>
+<td><a href="https://github.com/vllm-project/vllm/blob/e80b6c642f21fd5b24439825592f5b9ced36add8/vllm/v1/worker/gpu/sample/gumbel.py#L21"><code>sample/gumbel.py#L21</code></a></td>
+<td>按 slot 的 temperature 原地除 logits；temperature 为 0 或 1 的行直接跳过</td>
+</tr>
+<tr>
+<td><code>_min_p_kernel</code></td>
+<td><a href="https://github.com/vllm-project/vllm/blob/e80b6c642f21fd5b24439825592f5b9ced36add8/vllm/v1/worker/gpu/sample/min_p.py#L8"><code>sample/min_p.py#L8</code></a></td>
+<td>概率低于”最大概率 × min_p”的 token 设成 -inf</td>
+</tr>
+<tr>
+<td><code>_gumbel_sample_kernel</code>（内部调用 <code>gumbel_block_argmax</code>、<code>gumbel_noised_argmax</code>）</td>
+<td><a href="https://github.com/vllm-project/vllm/blob/e80b6c642f21fd5b24439825592f5b9ced36add8/vllm/v1/worker/gpu/sample/gumbel.py#L282"><code>sample/gumbel.py#L282</code></a></td>
+<td>按 vocab 分块，每块加哈希噪声后取局部 argmax，外面再取全局最大；temperature 为 0 就是 greedy</td>
+</tr>
+<tr>
+<td><code>_trace_replay_kernel</code></td>
+<td><a href="https://github.com/vllm-project/vllm/blob/e80b6c642f21fd5b24439825592f5b9ced36add8/vllm/v1/worker/gpu/sample/trace_replay.py#L61"><code>sample/trace_replay.py#L61</code></a></td>
+<td>trace replay 时，用记录下来的 token 覆盖采样结果</td>
+</tr>
+<tr>
+<td><code>_get_num_sampled_and_rejected_kernel</code></td>
+<td><a href="https://github.com/vllm-project/vllm/blob/e80b6c642f21fd5b24439825592f5b9ced36add8/vllm/v1/worker/gpu/input_batch.py#L508"><code>input_batch.py#L508</code></a></td>
+<td>每个请求这一步接受了几个 token、拒绝了几个；chunked prefill 还没完的请求记 0</td>
+</tr>
+<tr>
+<td><code>_post_update_kernel</code></td>
+<td><a href="https://github.com/vllm-project/vllm/blob/e80b6c642f21fd5b24439825592f5b9ced36add8/vllm/v1/worker/gpu/input_batch.py#L557"><code>input_batch.py#L557</code></a></td>
+<td>采样后原地更新 slot：<code>last_sampled_tokens</code>、<code>total_len</code>、<code>all_token_ids</code>、<code>output_bin_counts</code>、<code>num_computed_tokens</code></td>
+</tr>
+</tbody>
+</table>
+<h3 id="v2-logprobs-和输出">V2 logprobs 和输出</h3>
+<table>
+<thead>
+<tr>
+<th>算子</th>
+<th>位置</th>
+<th>功能</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td><code>_topk_log_softmax_kernel</code></td>
+<td><a href="https://github.com/vllm-project/vllm/blob/e80b6c642f21fd5b24439825592f5b9ced36add8/vllm/v1/worker/gpu/sample/logprob.py#L16"><code>sample/logprob.py#L16</code></a></td>
+<td>只对选中的几个 token 算 log_softmax</td>
+</tr>
+<tr>
+<td><code>_ranks_kernel</code></td>
+<td><a href="https://github.com/vllm-project/vllm/blob/e80b6c642f21fd5b24439825592f5b9ced36add8/vllm/v1/worker/gpu/sample/logprob.py#L61"><code>sample/logprob.py#L61</code></a></td>
+<td>算采样出的 token 在 vocab 里排第几</td>
+</tr>
+<tr>
+<td><code>_fill_logprob_token_ids_kernel</code></td>
+<td><a href="https://github.com/vllm-project/vllm/blob/e80b6c642f21fd5b24439825592f5b9ced36add8/vllm/v1/worker/gpu/sample/logprob.py#L192"><code>sample/logprob.py#L192</code></a></td>
+<td>把用户指定的 <code>logprob_token_ids</code> 按 slot 填进输出</td>
+</tr>
+<tr>
+<td><code>_prompt_logprobs_token_ids_kernel</code></td>
+<td><a href="https://github.com/vllm-project/vllm/blob/e80b6c642f21fd5b24439825592f5b9ced36add8/vllm/v1/worker/gpu/sample/prompt_logprob.py#L229"><code>sample/prompt_logprob.py#L229</code></a></td>
+<td>prompt logprobs：取出每个 prompt 位置的下一个 token id</td>
+</tr>
+<tr>
+<td><code>_compact_sampling_mask_kernel</code></td>
+<td><a href="https://github.com/vllm-project/vllm/blob/e80b6c642f21fd5b24439825592f5b9ced36add8/vllm/v1/worker/gpu/sample/output.py#L26"><code>sample/output.py#L26</code></a></td>
+<td>需要返回 sampling mask 时，把 top-k/top-p 之后剩下的 token 压缩成紧凑格式</td>
+</tr>
+</tbody>
+</table>
+<h3 id="v2-可选功能默认不开">V2 可选功能（默认不开）</h3>
+<table>
+<thead>
+<tr>
+<th>算子</th>
+<th>位置</th>
+<th>功能</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td><code>_philox_gumbel_kernel</code>、<code>_draft_step_kernel</code>、<code>_repeated_context_mask_kernel</code></td>
+<td><a href="https://github.com/vllm-project/vllm/blob/e80b6c642f21fd5b24439825592f5b9ced36add8/vllm/v1/worker/gpu/sample/watermark.py#L583"><code>sample/watermark.py</code></a></td>
+<td>水印采样：用 Philox 随机数做 Gumbel 采样，并屏蔽重复上下文</td>
+</tr>
+<tr>
+<td><code>_build_shard_plan_kernel</code>、<code>_pack_*</code> / <code>_unpack_*</code></td>
+<td><a href="https://github.com/vllm-project/vllm/blob/e80b6c642f21fd5b24439825592f5b9ced36add8/vllm/v1/worker/gpu/sample/batch_shard.py#L53"><code>sample/batch_shard.py</code></a></td>
+<td>把采样按请求切到各个 TP rank 并行做，再把结果收回来</td>
+</tr>
+</tbody>
+</table>
+<h3 id="spec-decode-验证">Spec decode 验证</h3>
+<p>V1 的 rejection sampler 也有 Triton kernel：<code>rejection_greedy_sample_kernel</code>、<code>rejection_random_sample_kernel</code>、<code>expand_kernel</code>、<code>sample_recovered_tokens_kernel</code>（<a href="https://github.com/vllm-project/vllm/blob/e80b6c642f21fd5b24439825592f5b9ced36add8/vllm/v1/sample/rejection_sampler.py#L725"><code>v1/sample/rejection_sampler.py#L725</code></a> 起）。V2 没有复用，而是重写了一套：V2 不需要把参数复制成 token 粒度（V1 的 <code>expand_kernel</code> 就是干这个的），随机数也换成了哈希，resample 要跟着改。</p>
+<table>
+<thead>
+<tr>
+<th>算子</th>
+<th>位置</th>
+<th>功能</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td><code>_rejection_kernel</code></td>
+<td><a href="https://github.com/vllm-project/vllm/blob/e80b6c642f21fd5b24439825592f5b9ced36add8/vllm/v1/worker/gpu/spec_decode/rejection_sampler_utils.py#L501"><code>spec_decode/rejection_sampler_utils.py#L501</code></a></td>
+<td>逐个比较 draft token 和 target 分布，决定接受到第几个</td>
+</tr>
+<tr>
+<td><code>_resample_kernel</code>、<code>_insert_resampled_kernel</code></td>
+<td><a href="https://github.com/vllm-project/vllm/blob/e80b6c642f21fd5b24439825592f5b9ced36add8/vllm/v1/worker/gpu/spec_decode/rejection_sampler_utils.py#L749"><code>#L749</code></a>、<a href="https://github.com/vllm-project/vllm/blob/e80b6c642f21fd5b24439825592f5b9ced36add8/vllm/v1/worker/gpu/spec_decode/rejection_sampler_utils.py#L964"><code>#L964</code></a></td>
+<td>被拒绝的位置从残差分布重新采一个 token，写回结果</td>
+</tr>
+<tr>
+<td><code>_compute_local_logits_stats_kernel</code>、<code>_compute_cumulative_log_p_kernel</code>、<code>_compute_local_residual_mass_kernel</code></td>
+<td><a href="https://github.com/vllm-project/vllm/blob/e80b6c642f21fd5b24439825592f5b9ced36add8/vllm/v1/worker/gpu/spec_decode/rejection_sampler_utils.py#L208"><code>#L208</code></a> 起</td>
+<td>概率型 rejection 要用的统计量：max、logsumexp、残差概率质量</td>
+</tr>
+<tr>
+<td><code>_flatten_sampled_kernel</code>、<code>_gather_draft_sampled_kernel</code></td>
+<td><a href="https://github.com/vllm-project/vllm/blob/e80b6c642f21fd5b24439825592f5b9ced36add8/vllm/v1/worker/gpu/spec_decode/rejection_sampler.py#L58"><code>spec_decode/rejection_sampler.py#L58</code></a>、<a href="https://github.com/vllm-project/vllm/blob/e80b6c642f21fd5b24439825592f5b9ced36add8/vllm/v1/worker/gpu/spec_decode/rejection_sampler.py#L78"><code>#L78</code></a></td>
+<td>整理接受的 token 和 draft 采样结果</td>
+</tr>
+</tbody>
+</table> </div> </article>  </main> <footer class="site-footer">© 2026 caocheng</footer> </div> <script>
+      (function () {
+        var button = document.getElementById('theme-toggle');
+        if (!button) return;
+        var colors = { light: '#f4f0e8', dark: '#141210' };
+        var sync = function (theme) {
+          document.documentElement.dataset.theme = theme;
+          localStorage.setItem('theme', theme);
+          button.setAttribute('aria-pressed', theme === 'dark' ? 'true' : 'false');
+          var meta = document.querySelector('meta[name="theme-color"]');
+          if (meta) meta.setAttribute('content', colors[theme]);
+        };
+        button.addEventListener('click', function () {
+          var next = document.documentElement.dataset.theme === 'dark' ? 'light' : 'dark';
+          sync(next);
+        });
+      })();
+    </script> </body> </html> <script type="module" src="/_astro/_slug_.astro_astro_type_script_index_0_lang.Dj5ilyM3.js"></script>

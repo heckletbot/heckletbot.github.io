@@ -1,0 +1,186 @@
+<!DOCTYPE html><html lang="zh-CN"> <head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>阶段 1：概念与动机（2 天） · Pinocchio</title><meta name="description" content="目标：两天内搞清 PD 分离、KVCache 池化，以及为什么 vLLM 需要独立 KV Connector。Store 只记「后面才学」，不进实现。"><meta name="author" content="caocheng"><meta name="theme-color" content="#f4f0e8"><link rel="canonical" href="https://heckletbot.github.io/posts/mooncake-learning-plan-plan-01-concepts/"><link rel="icon" href="/favicon.svg" type="image/svg+xml"><meta property="og:type" content="article"><meta property="og:title" content="阶段 1：概念与动机（2 天） · Pinocchio"><meta property="og:description" content="目标：两天内搞清 PD 分离、KVCache 池化，以及为什么 vLLM 需要独立 KV Connector。Store 只记「后面才学」，不进实现。"><meta property="og:url" content="https://heckletbot.github.io/posts/mooncake-learning-plan-plan-01-concepts/"><meta property="og:site_name" content="Pinocchio"><meta property="og:locale" content="zh_CN"><script>
+      (function () {
+        var stored = localStorage.getItem('theme');
+        var theme = stored === 'light' || stored === 'dark'
+          ? stored
+          : (window.matchMedia('(prefers-color-scheme: dark)').matches ? 'dark' : 'light');
+        document.documentElement.dataset.theme = theme;
+        var meta = document.querySelector('meta[name="theme-color"]');
+        if (meta) meta.setAttribute('content', theme === 'dark' ? '#141210' : '#f4f0e8');
+      })();
+    </script><link rel="stylesheet" href="/_astro/about.D8P7ObAV.css"></head> <body> <a class="skip" href="#content">跳到正文</a> <div class="shell"> <header class="site-header"> <a class="brand" href="/"> <span class="brand-mark">P</span> <span class="brand-name">Pinocchio</span> </a> <nav class="nav" aria-label="站内"> <a href="/">文章</a><a href="/archive/">归档</a> <button id="theme-toggle" class="theme-toggle" type="button" aria-label="切换浅色或深色外观" aria-pressed="false"> <svg class="icon-moon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" aria-hidden="true"> <path d="M21 14.5A8.5 8.5 0 1 1 9.5 3 7 7 0 0 0 21 14.5z" stroke-linejoin="round"></path> </svg> <svg class="icon-sun" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" aria-hidden="true"> <circle cx="12" cy="12" r="4"></circle> <path d="M12 3v1.5M12 19.5V21M4.9 4.9l1.1 1.1M18 18l1.1 1.1M3 12h1.5M19.5 12H21M4.9 19.1 6 18M18 6l1.1-1.1" stroke-linecap="round"></path> </svg> </button> </nav> </header> <main id="content">  <article> <header class="post-header"> <p class="post-kicker"> <time datetime="2026-08-26">2026年08月26日</time>  ·   <a href="/tags/Mooncake/">Mooncake</a>  </p> <h1 class="post-title">阶段 1：概念与动机（2 天）</h1> </header> <nav class="toc" aria-label="目录"> <p>目录</p> <ol> <li> <a href="#要看的内容">要看的内容</a> </li><li class="toc-sub"> <a href="#第-1-天架构图--论文动机">第 1 天：架构图 + 论文动机</a> </li><li class="toc-sub"> <a href="#第-2-天官方中文讨论">第 2 天：官方中文讨论</a> </li><li> <a href="#要掌握的知识">要掌握的知识</a> </li><li> <a href="#关键代码所在的文件">关键代码所在的文件</a> </li><li> <a href="#自我验证">自我验证</a> </li> </ol> </nav> <div class="prose"> <p>目标：两天内搞清 PD 分离、KVCache 池化，以及为什么 vLLM 需要独立 KV Connector。Store 只记「后面才学」，不进实现。</p>
+<p>本地仓库根目录：<code>D:\docs\Mooncake</code>。</p>
+<hr>
+<h2 id="要看的内容">要看的内容</h2>
+<h3 id="第-1-天架构图--论文动机">第 1 天：架构图 + 论文动机</h3>
+<ol>
+<li><a href="https://github.com/kvcache-ai/Mooncake#overview">仓库 README Overview</a>（本地 <code>README.md</code>）</li>
+<li>架构图：<code>image/architecture.png</code>、<code>image/components.png</code></li>
+<li>设计概述：<code>docs/source/design/architecture.md</code></li>
+<li>FAST 2025 论文：<a href="https://www.usenix.org/system/files/fast25-qin.pdf">Mooncake: Trading More Storage for Less Computation</a></li>
+<li><a href="https://www.usenix.org/system/files/fast25_slides-qin.pdf">FAST slides</a></li>
+</ol>
+<p>论文只记两件事：</p>
+<ul>
+<li>Prefill 和 Decode 为什么要拆开（计算形态不同、互相抢 GPU）</li>
+<li>KV 从 Prefill 搬到 Decode 为什么不能靠 NCCL/Gloo 凑合（对象大、路径要拓扑感知、要和推理流水重叠）</li>
+</ul>
+<h3 id="第-2-天官方中文讨论">第 2 天：官方中文讨论</h3>
+<p>按顺序读知乎 1–3，术语看到即可，不追实现：</p>
+<table>
+<thead>
+<tr>
+<th>#</th>
+<th>主题</th>
+<th>链接</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>1</td>
+<td>架构总览</td>
+<td><a href="https://zhuanlan.zhihu.com/p/705754254">https://zhuanlan.zhihu.com/p/705754254</a></td>
+</tr>
+<tr>
+<td>2</td>
+<td>调度与 SLO</td>
+<td><a href="https://zhuanlan.zhihu.com/p/705910725">https://zhuanlan.zhihu.com/p/705910725</a></td>
+</tr>
+<tr>
+<td>3</td>
+<td>KVCache 池化</td>
+<td><a href="https://zhuanlan.zhihu.com/p/706204757">https://zhuanlan.zhihu.com/p/706204757</a></td>
+</tr>
+</tbody>
+</table>
+<p>第 4 篇放到 Transfer Engine 阶段。5–7 跳过。</p>
+<p>配套官方站：<a href="https://kvcache-ai.github.io/Mooncake/">Mooncake Docs</a> 只扫首页 Overview，不要点进 Deployment。</p>
+<hr>
+<h2 id="要掌握的知识">要掌握的知识</h2>
+<p>学完应能自己画一张图，图上只有这几块：</p>
+<pre class="astro-code astro-code-themes github-light github-dark-dimmed" style="background-color:#fff;--shiki-dark-bg:#22272e;color:#24292e;--shiki-dark:#adbac7; overflow-x: auto;" tabindex="0" data-language="text"><code><span class="line"><span>请求 → Proxy</span></span>
+<span class="line"><span>        ├─ Prefill 实例（算 KV）</span></span>
+<span class="line"><span>        └─ Decode 实例（逐 token 生成）</span></span>
+<span class="line"><span>              ↑</span></span>
+<span class="line"><span>         KV 要搬走</span></span>
+<span class="line"><span>              │</span></span>
+<span class="line"><span>     Transfer Engine（传输平面）</span></span>
+<span class="line"><span>              │</span></span>
+<span class="line"><span>     vLLM KV Connector（把「哪几个 block」翻译成 TE 搬运）</span></span>
+<span class="line"><span>              │</span></span>
+<span class="line"><span>     Mooncake Store（本阶段只标名字：跨实例共享池，稍后学）</span></span></code></pre>
+<p>必须能口述的概念：</p>
+<table>
+<thead>
+<tr>
+<th>术语</th>
+<th>一句话</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>Prefill</td>
+<td>一次吃完整 prompt，产出 KV cache，算力密集、吞吐优先</td>
+</tr>
+<tr>
+<td>Decode</td>
+<td>按 token 自回归，延迟敏感，不能被 Prefill 抢 GPU</td>
+</tr>
+<tr>
+<td>PD 分离</td>
+<td>Prefill / Decode 跑在不同实例或节点上，资源按负载比独立扩</td>
+</tr>
+<tr>
+<td>XpYd</td>
+<td>X 个 Prefill 实例 + Y 个 Decode 实例的拓扑记法，如 1P2D</td>
+</tr>
+<tr>
+<td>KV Connector</td>
+<td>vLLM 的插件接口：调度侧决定「要远程拉/推哪些 block」，Worker 侧真正搬数据。基类与最小 DIY 见 <a href="/posts/kv-connector-v1/">KV Connector V1</a></td>
+</tr>
+<tr>
+<td>Transfer Engine</td>
+<td>Mooncake 的传输库：注册内存、选网卡、RDMA/TCP 批量读写</td>
+</tr>
+<tr>
+<td>Mooncake Store</td>
+<td>带 Master 的分布式对象池；和 P2P Connector 不是同一条路</td>
+</tr>
+<tr>
+<td>P2P vs 共享池</td>
+<td>Connector 是 Prefill→Decode 直传；Store 是多实例按 hash 复用 prefix KV</td>
+</tr>
+</tbody>
+</table>
+<p>论文里的调度器、early rejection、SLO 预测：<strong>知道存在即可</strong>，本计划不实现、不部署。</p>
+<hr>
+<h2 id="关键代码所在的文件">关键代码所在的文件</h2>
+<p>本阶段以文档为主，源码只用来对上「仓库里有哪些子系统」，不要顺着函数往下钻。</p>
+<table>
+<thead>
+<tr>
+<th>文件</th>
+<th>看什么</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td><code>README.md</code></td>
+<td>三块：TE / Store / EP&#x26;PG。本计划只用前两块，且 EP/PG 整段跳过</td>
+</tr>
+<tr>
+<td><code>docs/source/index.md</code></td>
+<td>官方文档目录。记住 Getting Started / Design，跳过 Deployment</td>
+</tr>
+<tr>
+<td><code>docs/source/design/architecture.md</code></td>
+<td>Master 管元数据、数据面走 TE 零拷贝</td>
+</tr>
+<tr>
+<td><code>CMakeLists.txt</code></td>
+<td><code>WITH_TE</code>、<code>WITH_STORE</code> 对应两个目录</td>
+</tr>
+<tr>
+<td><code>mooncake-transfer-engine/</code></td>
+<td>TE 源码根；第 2 阶段再进</td>
+</tr>
+<tr>
+<td><code>mooncake-wheel/mooncake/mooncake_connector_v1.py</code></td>
+<td>vLLM Connector 入口；第 3 阶段再进</td>
+</tr>
+<tr>
+<td><code>mooncake-store/</code></td>
+<td>Store 源码根；第 4 阶段再进</td>
+</tr>
+</tbody>
+</table>
+<hr>
+<h2 id="自我验证">自我验证</h2>
+<p>不看书，口头回答。卡壳就回到对应文档，不要往下阶段逃。</p>
+<ol>
+<li>Prefill 和 Decode 的计算形态差在哪？合在一个 GPU 实例上会互相伤害什么指标？</li>
+<li>PD 分离之后，Decode 实例开跑之前缺的是什么数据？这块数据大概有多大（可用「长上下文、大模型」量级描述）？</li>
+<li><code>MooncakeConnector</code> 和 <code>MooncakeStoreConnector</code> 各解决哪一类问题？一条请求能不能只走其中一个？</li>
+<li>Transfer Engine 在这张图里是「调度器」还是「搬运工」？它知不知道 prompt 语义？</li>
+<li>XpYd 里的 X、Y 分别指什么？为什么说可以按流量比独立扩？</li>
+<li>为什么论文强调「用存储换计算」？这里的「存储」主要指 GPU HBM 里的 KV，还是集群里闲置的 DRAM/SSD？</li>
+<li>画出：用户请求 → Proxy → Prefill →（什么组件）→ Decode → 回包。标出 KV 走哪条路径。</li>
+<li>本计划为什么先学 TE 和 Connector、后学 Store？如果倒过来，会卡在什么概念上？</li>
+</ol> </div> </article>  </main> <footer class="site-footer">© 2026 caocheng</footer> </div> <script>
+      (function () {
+        var button = document.getElementById('theme-toggle');
+        if (!button) return;
+        var colors = { light: '#f4f0e8', dark: '#141210' };
+        var sync = function (theme) {
+          document.documentElement.dataset.theme = theme;
+          localStorage.setItem('theme', theme);
+          button.setAttribute('aria-pressed', theme === 'dark' ? 'true' : 'false');
+          var meta = document.querySelector('meta[name="theme-color"]');
+          if (meta) meta.setAttribute('content', colors[theme]);
+        };
+        button.addEventListener('click', function () {
+          var next = document.documentElement.dataset.theme === 'dark' ? 'light' : 'dark';
+          sync(next);
+        });
+      })();
+    </script> </body> </html> <script type="module" src="/_astro/_slug_.astro_astro_type_script_index_0_lang.Dj5ilyM3.js"></script>

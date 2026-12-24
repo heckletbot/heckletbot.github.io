@@ -12,8 +12,9 @@ export async function getStaticPaths() {
 }
 
 const { post } = Astro.props;
-const { Content } = await render(post);
+const { Content, headings } = await render(post);
 const date = formatDate(post.data.date);
+const toc = headings.filter((heading) => heading.depth === 2 || heading.depth === 3);
 ---
 
 <Base title={post.data.title} description={post.data.description} ogType="article">
@@ -31,8 +32,46 @@ const date = formatDate(post.data.date);
       </p>
       <h1 class="post-title">{post.data.title}</h1>
     </header>
+    {toc.length >= 3 && (
+      <nav class="toc" aria-label="目录">
+        <p>目录</p>
+        <ol>
+          {toc.map((heading) => (
+            <li class={heading.depth === 3 ? 'toc-sub' : undefined}>
+              <a href={`#${heading.slug}`}>{heading.text}</a>
+            </li>
+          ))}
+        </ol>
+      </nav>
+    )}
     <div class="prose">
       <Content />
     </div>
   </article>
 </Base>
+
+<script>
+  const blocks = document.querySelectorAll('pre.mermaid');
+  if (blocks.length > 0) {
+    const draw = async () => {
+      const { default: mermaid } = await import('mermaid');
+      const dark = document.documentElement.dataset.theme === 'dark';
+      mermaid.initialize({
+        startOnLoad: false,
+        theme: dark ? 'dark' : 'neutral',
+        securityLevel: 'strict',
+      });
+      for (const block of blocks) {
+        const source = block.getAttribute('data-source') || block.textContent || '';
+        block.setAttribute('data-source', source);
+        block.removeAttribute('data-processed');
+        block.textContent = source;
+      }
+      await mermaid.run({ nodes: blocks });
+    };
+    draw();
+    new MutationObserver(() => {
+      draw();
+    }).observe(document.documentElement, { attributes: true, attributeFilter: ['data-theme'] });
+  }
+</script>

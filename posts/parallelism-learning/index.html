@@ -1,0 +1,113 @@
+<!DOCTYPE html><html lang="zh-CN"> <head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>切分策略学习笔记 · Pinocchio</title><meta name="description" content="先说明集合通信算子，再对照推理里的 DP、PP、TP、EP、SP 和 CP。"><meta name="author" content="caocheng"><meta name="theme-color" content="#f4f0e8"><link rel="canonical" href="https://heckletbot.github.io/posts/parallelism-learning/"><link rel="icon" href="/favicon.svg" type="image/svg+xml"><meta property="og:type" content="article"><meta property="og:title" content="切分策略学习笔记 · Pinocchio"><meta property="og:description" content="先说明集合通信算子，再对照推理里的 DP、PP、TP、EP、SP 和 CP。"><meta property="og:url" content="https://heckletbot.github.io/posts/parallelism-learning/"><meta property="og:site_name" content="Pinocchio"><meta property="og:locale" content="zh_CN"><script>
+      (function () {
+        var stored = localStorage.getItem('theme');
+        var theme = stored === 'light' || stored === 'dark'
+          ? stored
+          : (window.matchMedia('(prefers-color-scheme: dark)').matches ? 'dark' : 'light');
+        document.documentElement.dataset.theme = theme;
+        var meta = document.querySelector('meta[name="theme-color"]');
+        if (meta) meta.setAttribute('content', theme === 'dark' ? '#141210' : '#f4f0e8');
+      })();
+    </script><link rel="stylesheet" href="/_astro/about.D8P7ObAV.css"></head> <body> <a class="skip" href="#content">跳到正文</a> <div class="shell"> <header class="site-header"> <a class="brand" href="/"> <span class="brand-mark">P</span> <span class="brand-name">Pinocchio</span> </a> <nav class="nav" aria-label="站内"> <a href="/">文章</a><a href="/archive/">归档</a> <button id="theme-toggle" class="theme-toggle" type="button" aria-label="切换浅色或深色外观" aria-pressed="false"> <svg class="icon-moon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" aria-hidden="true"> <path d="M21 14.5A8.5 8.5 0 1 1 9.5 3 7 7 0 0 0 21 14.5z" stroke-linejoin="round"></path> </svg> <svg class="icon-sun" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" aria-hidden="true"> <circle cx="12" cy="12" r="4"></circle> <path d="M12 3v1.5M12 19.5V21M4.9 4.9l1.1 1.1M18 18l1.1 1.1M3 12h1.5M19.5 12H21M4.9 19.1 6 18M18 6l1.1-1.1" stroke-linecap="round"></path> </svg> </button> </nav> </header> <main id="content">  <article> <header class="post-header"> <p class="post-kicker"> <time datetime="2026-09-14">2026年09月14日</time>  ·   <a href="/tags/推理/">推理</a> 、 <a href="/tags/并行/">并行</a>  </p> <h1 class="post-title">切分策略学习笔记</h1> </header>  <div class="prose"> <p>先把集合通信算子钉死，再看推理里常用的六种切分：DP / PP / TP / EP / SP / CP。ZeRO / FSDP 是训练切分，这里不展开。</p>
+<p>读完应能自己画一张图：每种策略切的是权重、激活、KV 还是请求；对应哪几个集合通信；在 vLLM 启动参数和源码里落在哪。</p>
+<table>
+<thead>
+<tr>
+<th>阶段</th>
+<th>文档</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>集合通信</td>
+<td><a href="/posts/parallelism-learning-01-collectives/">01-collectives.md</a></td>
+</tr>
+<tr>
+<td>切分策略</td>
+<td><a href="/posts/parallelism-learning-02-strategies/">02-strategies.md</a></td>
+</tr>
+<tr>
+<td>vLLM 落地与效果</td>
+<td><a href="/posts/parallelism-learning-03-vllm/">03-vllm.md</a></td>
+</tr>
+</tbody>
+</table>
+<p>一句话对照：</p>
+<table>
+<thead>
+<tr>
+<th>策略</th>
+<th>切什么</th>
+<th>每张卡上的模型</th>
+<th>主通信</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>DP</td>
+<td>请求 / batch</td>
+<td>权重完整（每 DP 组一份）</td>
+<td>跨 DP 组 0 NCCL；MoE 时才有 EP 对齐</td>
+</tr>
+<tr>
+<td>PP</td>
+<td>层</td>
+<td>连续若干层</td>
+<td>Send / Recv 激活</td>
+</tr>
+<tr>
+<td>TP</td>
+<td>矩阵 / 头</td>
+<td>每层都有，权重按列/行切</td>
+<td>AllReduce / AllGather</td>
+</tr>
+<tr>
+<td>EP</td>
+<td>专家列表（还可再切单个 expert / 复制 MoE 副本）</td>
+<td>Attention 按 DP/TP，Expert 子集</td>
+<td>dispatch / combine（A2A 或 AG+RS）</td>
+</tr>
+<tr>
+<td>SP</td>
+<td>token / seq 维激活</td>
+<td>同 TP，激活沿序列切开</td>
+<td>ReduceScatter + AllGather</td>
+</tr>
+<tr>
+<td>CP</td>
+<td>上下文 / KV 的序列维</td>
+<td>同 TP（DCP <strong>不增卡</strong>）</td>
+<td>AllGather Q/KV，或 ring Send/Recv</td>
+</tr>
+</tbody>
+</table>
+<p>选策略的粗规则：单卡装得下就别切；单机装不下先量化再 TP；大 MoE 用 DP Attention + EP；长上下文 decode 显存不够再开 DCP。PP 通信轻但 decode 空泡重，量化后基本不用，只留给没 NVLink 或仍然装不下的超大稠密模型。</p>
+<h2 id="自我验证">自我验证</h2>
+<p>不看正文，口头回答。卡壳回到对应文档。</p>
+<ol>
+<li>AllReduce 和 ReduceScatter + AllGather 是什么关系？通信量差在哪？</li>
+<li>ColumnParallel 和 RowParallel 哪个输入完整、哪个要 AllReduce？MLP 里 gate/up 和 down 各用哪个？</li>
+<li><code>world_size</code> 和 <code>world_size_across_dp</code> 分别乘了哪些维度？DCP 为什么不在乘法里？</li>
+<li>开 <code>--enable-expert-parallel</code> 之后 EP 大小怎么算？Attention 和 Expert 各按什么切？vLLM 开 EP 后 <code>moe_tp</code> 是几？</li>
+<li><code>moe_ep_size</code> / <code>moe_tp_size</code> / <code>moe_dp_size</code> 各切什么？「TP 会切到 MoE」问的是哪一个？</li>
+<li>vLLM 的 SP 改的是权重还是通信图？它和 AsyncTP 谁依赖谁？</li>
+<li>MLA 模型 <code>-tp 8</code> 为什么会 8 倍复制 KV？<code>-dcp 8</code> 增不增加 GPU？</li>
+<li>从 <code>vllm serve</code> 到第一层 AllReduce，进程组和线性层分别在哪两个文件里建出来？</li>
+</ol> </div> </article>  </main> <footer class="site-footer">© 2026 caocheng</footer> </div> <script>
+      (function () {
+        var button = document.getElementById('theme-toggle');
+        if (!button) return;
+        var colors = { light: '#f4f0e8', dark: '#141210' };
+        var sync = function (theme) {
+          document.documentElement.dataset.theme = theme;
+          localStorage.setItem('theme', theme);
+          button.setAttribute('aria-pressed', theme === 'dark' ? 'true' : 'false');
+          var meta = document.querySelector('meta[name="theme-color"]');
+          if (meta) meta.setAttribute('content', colors[theme]);
+        };
+        button.addEventListener('click', function () {
+          var next = document.documentElement.dataset.theme === 'dark' ? 'light' : 'dark';
+          sync(next);
+        });
+      })();
+    </script> </body> </html> <script type="module" src="/_astro/_slug_.astro_astro_type_script_index_0_lang.Dj5ilyM3.js"></script>

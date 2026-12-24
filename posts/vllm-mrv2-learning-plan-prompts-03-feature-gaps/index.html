@@ -1,0 +1,187 @@
+<!DOCTYPE html><html lang="zh-CN"> <head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>03 · 双向特性缺口：V2 待补 / V1 已不支持 · Pinocchio</title><meta name="description" content="目标：拿到一份代码级可信的迁移清单，知道哪些特性还卡在 V1、为什么卡住、迁移时要动哪些模块。"><meta name="author" content="caocheng"><meta name="theme-color" content="#f4f0e8"><link rel="canonical" href="https://heckletbot.github.io/posts/vllm-mrv2-learning-plan-prompts-03-feature-gaps/"><link rel="icon" href="/favicon.svg" type="image/svg+xml"><meta property="og:type" content="article"><meta property="og:title" content="03 · 双向特性缺口：V2 待补 / V1 已不支持 · Pinocchio"><meta property="og:description" content="目标：拿到一份代码级可信的迁移清单，知道哪些特性还卡在 V1、为什么卡住、迁移时要动哪些模块。"><meta property="og:url" content="https://heckletbot.github.io/posts/vllm-mrv2-learning-plan-prompts-03-feature-gaps/"><meta property="og:site_name" content="Pinocchio"><meta property="og:locale" content="zh_CN"><script>
+      (function () {
+        var stored = localStorage.getItem('theme');
+        var theme = stored === 'light' || stored === 'dark'
+          ? stored
+          : (window.matchMedia('(prefers-color-scheme: dark)').matches ? 'dark' : 'light');
+        document.documentElement.dataset.theme = theme;
+        var meta = document.querySelector('meta[name="theme-color"]');
+        if (meta) meta.setAttribute('content', theme === 'dark' ? '#141210' : '#f4f0e8');
+      })();
+    </script><link rel="stylesheet" href="/_astro/about.D8P7ObAV.css"></head> <body> <a class="skip" href="#content">跳到正文</a> <div class="shell"> <header class="site-header"> <a class="brand" href="/"> <span class="brand-mark">P</span> <span class="brand-name">Pinocchio</span> </a> <nav class="nav" aria-label="站内"> <a href="/">文章</a><a href="/archive/">归档</a> <button id="theme-toggle" class="theme-toggle" type="button" aria-label="切换浅色或深色外观" aria-pressed="false"> <svg class="icon-moon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" aria-hidden="true"> <path d="M21 14.5A8.5 8.5 0 1 1 9.5 3 7 7 0 0 0 21 14.5z" stroke-linejoin="round"></path> </svg> <svg class="icon-sun" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" aria-hidden="true"> <circle cx="12" cy="12" r="4"></circle> <path d="M12 3v1.5M12 19.5V21M4.9 4.9l1.1 1.1M18 18l1.1 1.1M3 12h1.5M19.5 12H21M4.9 19.1 6 18M18 6l1.1-1.1" stroke-linecap="round"></path> </svg> </button> </nav> </header> <main id="content">  <article> <header class="post-header"> <p class="post-kicker"> <time datetime="2026-10-18">2026年10月18日</time>  ·   <a href="/tags/vLLM/">vLLM</a>  </p> <h1 class="post-title">03 · 双向特性缺口：V2 待补 / V1 已不支持</h1> </header> <nav class="toc" aria-label="目录"> <p>目录</p> <ol> <li> <a href="#要看的内容">要看的内容</a> </li><li> <a href="#要掌握的知识">要掌握的知识</a> </li><li class="toc-sub"> <a href="#方向一mrv2-还不支持的命中就回退-v1">方向一：MRV2 还不支持的（命中就回退 V1）</a> </li><li class="toc-sub"> <a href="#方向二v1-已经不支持的说明重心已经转移">方向二：V1 已经不支持的（说明重心已经转移）</a> </li><li class="toc-sub"> <a href="#第三类缺口不写在清单里的">第三类缺口：不写在清单里的</a> </li><li class="toc-sub"> <a href="#迁移一个特性过去要想清楚什么">迁移一个特性过去，要想清楚什么</a> </li><li> <a href="#prompt">Prompt</a> </li> </ol> </nav> <div class="prose"> <p>目标：拿到一份<strong>代码级可信</strong>的迁移清单，知道哪些特性还卡在 V1、为什么卡住、迁移时要动哪些模块。</p>
+<hr>
+<h2 id="要看的内容">要看的内容</h2>
+<ol>
+<li><code>vllm/config/vllm.py</code> · <code>_get_v2_model_runner_unsupported_features()</code>——V2 还缺什么</li>
+<li><code>vllm/config/vllm.py</code> · <code>_get_v1_model_runner_unsupported_features()</code>——V1 已经跟不上了</li>
+<li>两者的代码注释（这里的注释信息量极大，<strong>注释本身就是迁移说明</strong>）</li>
+<li><code>_get_dbo_unsupported_features()</code>（被 V2 清单在 <code>use_ubatching</code> 时复用）</li>
+<li><code>docs/design/model_runner_v2.md</code> 的 “Development Philosophy” 一节</li>
+</ol>
+<hr>
+<h2 id="要掌握的知识">要掌握的知识</h2>
+<h3 id="方向一mrv2-还不支持的命中就回退-v1">方向一：MRV2 还不支持的（命中就回退 V1）</h3>
+<table>
+<thead>
+<tr>
+<th>缺口</th>
+<th>触发条件</th>
+<th>代码注释给出的原因</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>PP + <code>external_launcher</code></td>
+<td><code>distributed_executor_backend == "external_launcher"</code> 且 <code>pipeline_parallel_size > 1</code></td>
+<td>V2 没实现 V1 用来保持各 rank 同步的 PP 输出广播（<code>broadcast_pp_output</code>）</td>
+</tr>
+<tr>
+<td>投机方法 <code>suffix</code> / <code>custom_class</code></td>
+<td><code>speculative_config.method</code> 命中</td>
+<td>V2 的 <code>init_speculator()</code> 没有对应分派</td>
+</tr>
+<tr>
+<td>EAGLE 的并行草稿</td>
+<td><code>parallel_drafting</code> 为真且 method 不是 <code>dflash</code>/<code>dspark</code></td>
+<td>V2 的 <code>EagleSpeculator</code> 不支持 parallel drafting；DFlash / DSpark 在 V2 里用自己的 speculator 原生做并行草稿</td>
+</tr>
+<tr>
+<td>异构词表 draft 模型</td>
+<td><code>use_heterogeneous_vocab</code></td>
+<td>V2 的 draft-model speculator 没有 draft↔target 的词表映射（TLI 待定）</td>
+</tr>
+<tr>
+<td>DBO（micro-batch）相关若干项</td>
+<td><code>parallel_config.use_ubatching</code> 为真时，把 <code>_get_dbo_unsupported_features()</code> 整个并进来</td>
+<td>见该函数本身</td>
+</tr>
+</tbody>
+</table>
+<p><strong>读法提醒</strong>：这张表会变，而且变得很快。别背，要记住的是「清单在哪个函数里」。每次升级 vLLM 重跑一次：</p>
+<pre class="astro-code astro-code-themes github-light github-dark-dimmed" style="background-color:#fff;--shiki-dark-bg:#22272e;color:#24292e;--shiki-dark:#adbac7; overflow-x: auto;" tabindex="0" data-language="bash"><code><span class="line"><span style="color:#6F42C1;--shiki-dark:#F69D50">rg</span><span style="color:#005CC5;--shiki-dark:#6CB6FF"> -n</span><span style="color:#032F62;--shiki-dark:#96D0FF"> "_get_v2_model_runner_unsupported_features"</span><span style="color:#005CC5;--shiki-dark:#6CB6FF"> -A</span><span style="color:#005CC5;--shiki-dark:#6CB6FF"> 40</span><span style="color:#032F62;--shiki-dark:#96D0FF"> vllm/config/vllm.py</span></span></code></pre>
+<h3 id="方向二v1-已经不支持的说明重心已经转移">方向二：V1 已经不支持的（说明重心已经转移）</h3>
+<table>
+<thead>
+<tr>
+<th>特性</th>
+<th>代码注释给出的原因</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>Prefill context parallel（PCP）</td>
+<td>PCP 的运行时只在 V2 实现（<code>gpu/pcp_manager.py</code>）</td>
+</tr>
+<tr>
+<td>PP + 异步调度</td>
+<td>V1 + PP>1 + async sched + 结构化输出 有已知 bug（issue #45014）；因为 V1 已废弃，社区决定不修而是直接禁用这个组合，V2 本来就正常</td>
+</tr>
+<tr>
+<td>DSpark 投机</td>
+<td>只在 V2 的 GPU model runner 实现</td>
+</tr>
+<tr>
+<td>自适应草稿验证（adaptive verification）</td>
+<td>只在 V2（<code>gpu/spec_decode/adaptive_verification.py</code>）</td>
+</tr>
+<tr>
+<td>draft lm_head 量化</td>
+<td>同上</td>
+</tr>
+<tr>
+<td>混合 sliding/full 的 DFlash draft</td>
+<td>需要多个 KV group，V2-only</td>
+</tr>
+<tr>
+<td>DFlash candidate-head draft</td>
+<td>candidate head 只存在于 V2 的 speculator；在 V1 上同一份权重会走 <code>DFlashProposer</code>，<strong>静默退化成 DFlash1</strong>——这是最危险的一类缺口：不报错，只是效果变差</td>
+</tr>
+<tr>
+<td>diffusion 模型</td>
+<td>V1 不支持</td>
+</tr>
+<tr>
+<td>batch-sharded sampling</td>
+<td>只在 V2（<code>gpu/sample/batch_shard.py</code>）</td>
+</tr>
+</tbody>
+</table>
+<p>注释里还有一句关键信息：<strong>MRV1 已被标记为 deprecated</strong>。所以”待迁移”的真实含义是「这些特性在 V2 补齐之前，用户会被自动降级到一个已废弃的 runner」，而不是「V2 是可选的实验分支」。</p>
+<h3 id="第三类缺口不写在清单里的">第三类缺口：不写在清单里的</h3>
+<p>上面两个函数只覆盖「会影响 runner 选型」的特性。还有一类缺口藏在别处，排查时别漏：</p>
+<ul>
+<li><code>_validate_adaptive_verification()</code> 这类<strong>特性内部的互斥校验</strong>（比如自适应验证与 LoRA、与 PP>1 不兼容，且要求 full CUDA graph）。</li>
+<li><code>_validate_batch_sharded_sampling()</code> 里的 blockers（TP=1、<code>max_num_seqs &#x3C; tp_size</code>、<code>max_logprobs == -1</code>、<code>return_sampling_mask</code> 等）。</li>
+<li>散落在 MRV2 各模块里的 <code>NotImplementedError</code> / <code>assert</code> / <code>TODO</code>。</li>
+</ul>
+<h3 id="迁移一个特性过去要想清楚什么">迁移一个特性过去，要想清楚什么</h3>
+<p>设计文档的 “Development Philosophy” 定了调子：<strong>不要照搬 V1 行为，要在 MRV2 的设计语境下重新想一遍</strong>。落到具体，至少要回答：</p>
+<ol>
+<li>这个特性要不要新增 per-request 持久状态？如果要，加在 <code>states.py</code> 的 <code>RequestState</code> 还是子系统自己的状态类里？</li>
+<li>它的 CPU 侧写入会不会破坏 async-first（有没有引入隐式同步）？</li>
+<li>它要不要参与 CUDA graph 捕获？形状是否随 batch 变化？</li>
+<li>投机解码下它的 per-request 参数怎么通过 <code>idx_mapping</code> 映射到 per-logit？</li>
+</ol>
+<hr>
+<h2 id="prompt">Prompt</h2>
+<pre class="astro-code astro-code-themes github-light github-dark-dimmed" style="background-color:#fff;--shiki-dark-bg:#22272e;color:#24292e;--shiki-dark:#adbac7; overflow-x: auto;" tabindex="0" data-language="text"><code><span class="line"><span>你是 vLLM 源码导读助手。仓库在 &#x3C;VLLM_REPO>。</span></span>
+<span class="line"><span></span></span>
+<span class="line"><span>本轮任务：给我一份代码级可信的「MRV1 ↔ MRV2 特性缺口」清单和迁移分析。</span></span>
+<span class="line"><span></span></span>
+<span class="line"><span>第一部分 · 两份清单</span></span>
+<span class="line"><span>1. 精读 vllm/config/vllm.py 的 _get_v2_model_runner_unsupported_features()，</span></span>
+<span class="line"><span>   输出表格：缺口 | 触发条件（配置字段） | 代码注释给出的原因 | 文件:行号。</span></span>
+<span class="line"><span>   注释里提到的 issue / PR 编号要原样保留。</span></span>
+<span class="line"><span>2. 同样处理 _get_v1_model_runner_unsupported_features()。</span></span>
+<span class="line"><span>3. 说明这两个函数各自被谁调用、调用结果是"自动回退"还是"抛异常"。</span></span>
+<span class="line"><span>4. 展开 _get_dbo_unsupported_features()，说明它为什么会被 V2 的清单在 use_ubatching 时复用。</span></span>
+<span class="line"><span></span></span>
+<span class="line"><span>第二部分 · 逐项深挖（挑下面这几项做，每项 10 行以内）</span></span>
+<span class="line"><span>5. "PP + external_launcher"：在 V1 里找到 broadcast_pp_output 的实现，说明它解决什么问题，</span></span>
+<span class="line"><span>   以及 V2 的 pp_utils.py 为什么没有等价物。</span></span>
+<span class="line"><span>6. "EAGLE 并行草稿"：在 vllm/v1/worker/gpu/spec_decode/eagle/ 里确认 V2 的 EagleSpeculator</span></span>
+<span class="line"><span>   确实没有 parallel drafting 路径；再说明 dflash / dspark 的 speculator 是怎么原生支持的。</span></span>
+<span class="line"><span>7. "DFlash candidate-head draft"：解释为什么这一项在 V1 上是"静默退化"而不是报错，</span></span>
+<span class="line"><span>   给出 V1 走的 DFlashProposer 路径和 V2 的 candidate head 路径的分叉点。</span></span>
+<span class="line"><span>8. "PP + 异步调度"：找到注释里提到的 issue 编号，说明社区为什么选择禁用而不是修复。</span></span>
+<span class="line"><span></span></span>
+<span class="line"><span>第三部分 · 清单之外的缺口</span></span>
+<span class="line"><span>9. 在 vllm/v1/worker/gpu/ 全目录下搜 NotImplementedError、"not supported"、"TODO"、</span></span>
+<span class="line"><span>   "FIXME"，筛掉噪声后列出真正代表功能缺口的那些，给 文件:行号 和一句话说明。</span></span>
+<span class="line"><span>10. 读 vllm/config/vllm.py 里的 _validate_adaptive_verification() 和</span></span>
+<span class="line"><span>    _validate_batch_sharded_sampling()，列出这两个 V2-only 特性各自的互斥约束。</span></span>
+<span class="line"><span></span></span>
+<span class="line"><span>第四部分 · 迁移指引</span></span>
+<span class="line"><span>11. 假设我要把其中一个 V2 缺口（你从第 1 部分里挑一个工作量适中的）迁移过去，</span></span>
+<span class="line"><span>    给我一份改动清单：需要新增/修改 vllm/v1/worker/gpu/ 下的哪些文件、</span></span>
+<span class="line"><span>    需要在 RequestState 里加什么持久状态、需要注意 async-first 的哪条约束、</span></span>
+<span class="line"><span>    要不要改 cudagraph 捕获路径、现有测试在哪（tests/v1/ 下搜 mrv2 / gpu_model_runner_v2）。</span></span>
+<span class="line"><span>12. 结合 docs/design/model_runner_v2.md 的 "Development Philosophy"，</span></span>
+<span class="line"><span>    指出哪些 V1 的实现方式是"不应该照搬"的反面教材。</span></span>
+<span class="line"><span></span></span>
+<span class="line"><span>约束：</span></span>
+<span class="line"><span>- 只依据这个仓库里的真实代码回答，不要凭记忆补全 vLLM 历史版本的行为。</span></span>
+<span class="line"><span>- 每个结论都要给出 文件路径:行号 和函数名；拿不准就直接说"代码里没找到"。</span></span>
+<span class="line"><span>- 特性清单必须完整覆盖那两个函数的每一个分支，不要省略。</span></span>
+<span class="line"><span>- 代码注释里的因果解释要原样转述，不要改写成你的猜测。</span></span>
+<span class="line"><span>- 先给 10 行以内的结论，再展开细节。</span></span>
+<span class="line"><span>- 不要贴超过 40 行的大段源码。</span></span></code></pre>
+<hr>
+<p>这一章得到的缺口清单是「还没搬过去的」。第 13 章会反过来问：已经搬过去的那些特性，在 V1 和 V2 里各自要动多少地方。</p> </div> </article>  </main> <footer class="site-footer">© 2026 caocheng</footer> </div> <script>
+      (function () {
+        var button = document.getElementById('theme-toggle');
+        if (!button) return;
+        var colors = { light: '#f4f0e8', dark: '#141210' };
+        var sync = function (theme) {
+          document.documentElement.dataset.theme = theme;
+          localStorage.setItem('theme', theme);
+          button.setAttribute('aria-pressed', theme === 'dark' ? 'true' : 'false');
+          var meta = document.querySelector('meta[name="theme-color"]');
+          if (meta) meta.setAttribute('content', colors[theme]);
+        };
+        button.addEventListener('click', function () {
+          var next = document.documentElement.dataset.theme === 'dark' ? 'light' : 'dark';
+          sync(next);
+        });
+      })();
+    </script> </body> </html> <script type="module" src="/_astro/_slug_.astro_astro_type_script_index_0_lang.Dj5ilyM3.js"></script>

@@ -1,0 +1,177 @@
+<!DOCTYPE html><html lang="zh-CN"> <head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>10 · CUDA graph 与 `dummy_run` · Pinocchio</title><meta name="description" content="> 轴二 · 异步调度"><meta name="author" content="caocheng"><meta name="theme-color" content="#f4f0e8"><link rel="canonical" href="https://heckletbot.github.io/posts/vllm-mrv2-learning-plan-prompts-10-cudagraph-dummy/"><link rel="icon" href="/favicon.svg" type="image/svg+xml"><meta property="og:type" content="article"><meta property="og:title" content="10 · CUDA graph 与 `dummy_run` · Pinocchio"><meta property="og:description" content="> 轴二 · 异步调度"><meta property="og:url" content="https://heckletbot.github.io/posts/vllm-mrv2-learning-plan-prompts-10-cudagraph-dummy/"><meta property="og:site_name" content="Pinocchio"><meta property="og:locale" content="zh_CN"><script>
+      (function () {
+        var stored = localStorage.getItem('theme');
+        var theme = stored === 'light' || stored === 'dark'
+          ? stored
+          : (window.matchMedia('(prefers-color-scheme: dark)').matches ? 'dark' : 'light');
+        document.documentElement.dataset.theme = theme;
+        var meta = document.querySelector('meta[name="theme-color"]');
+        if (meta) meta.setAttribute('content', theme === 'dark' ? '#141210' : '#f4f0e8');
+      })();
+    </script><link rel="stylesheet" href="/_astro/about.D8P7ObAV.css"></head> <body> <a class="skip" href="#content">跳到正文</a> <div class="shell"> <header class="site-header"> <a class="brand" href="/"> <span class="brand-mark">P</span> <span class="brand-name">Pinocchio</span> </a> <nav class="nav" aria-label="站内"> <a href="/">文章</a><a href="/archive/">归档</a> <button id="theme-toggle" class="theme-toggle" type="button" aria-label="切换浅色或深色外观" aria-pressed="false"> <svg class="icon-moon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" aria-hidden="true"> <path d="M21 14.5A8.5 8.5 0 1 1 9.5 3 7 7 0 0 0 21 14.5z" stroke-linejoin="round"></path> </svg> <svg class="icon-sun" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" aria-hidden="true"> <circle cx="12" cy="12" r="4"></circle> <path d="M12 3v1.5M12 19.5V21M4.9 4.9l1.1 1.1M18 18l1.1 1.1M3 12h1.5M19.5 12H21M4.9 19.1 6 18M18 6l1.1-1.1" stroke-linecap="round"></path> </svg> </button> </nav> </header> <main id="content">  <article> <header class="post-header"> <p class="post-kicker"> <time datetime="2026-10-18">2026年10月18日</time>  ·   <a href="/tags/vLLM/">vLLM</a>  </p> <h1 class="post-title">10 · CUDA graph 与 `dummy_run`</h1> </header> <nav class="toc" aria-label="目录"> <p>目录</p> <ol> <li> <a href="#两边的锚点">两边的锚点</a> </li><li> <a href="#差异的因果">差异的因果</a> </li><li class="toc-sub"> <a href="#v1-的-dummy_run-为什么会膨胀">V1 的 dummy_run 为什么会膨胀</a> </li><li class="toc-sub"> <a href="#v2-的拆法">V2 的拆法</a> </li><li class="toc-sub"> <a href="#显式图管理">显式图管理</a> </li><li class="toc-sub"> <a href="#和轴二的关系">和轴二的关系</a> </li><li> <a href="#prompt">Prompt</a> </li> </ol> </nav> <div class="prose"> <blockquote>
+<p>轴二 · 异步调度</p>
+</blockquote>
+<p><strong>对照的那件事</strong>：图的捕获与分派，以及 <code>dummy_run</code> 这个在 V1 里被当成万能抽屉的东西。</p>
+<p>对应设计文档第 8、9 条。放在轴二，是因为「哪种执行形态」这个决策必须在每步开头就无同步地做完。</p>
+<hr>
+<h2 id="两边的锚点">两边的锚点</h2>
+<table>
+<thead>
+<tr>
+<th></th>
+<th>V1</th>
+<th>V2</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>图管理</td>
+<td>散落在 runner 上：<code>_capture_cudagraphs()</code>、<code>_warmup_and_capture()</code>、<code>_check_and_update_cudagraph_mode()</code></td>
+<td><code>gpu/cudagraph_utils.py</code> · <code>CudaGraphManager</code> / <code>ModelCudaGraphManager</code>（专门的类）</td>
+</tr>
+<tr>
+<td>形态决策</td>
+<td><code>_determine_batch_execution_and_padding()</code>、<code>_is_uniform_decode()</code>、<code>_allow_microbatching()</code></td>
+<td><code>BatchExecutionDescriptor</code> + <code>dispatch()</code> + <code>dp_utils.dispatch_cg_and_sync_dp()</code></td>
+</tr>
+<tr>
+<td>捕获入口</td>
+<td><code>capture_model()</code> → <code>_warmup_and_capture()</code> → <code>_capture_cudagraphs()</code>，内部调 <code>_dummy_run()</code></td>
+<td><code>capture_model()</code> 独立路径，不走 <code>execute_model</code></td>
+</tr>
+<tr>
+<td><code>dummy_run</code></td>
+<td><code>_dummy_run()</code>（约 420 行）：profiling + compile + 捕获 + warmup + DP 空转</td>
+<td><code>_dummy_run()</code> 委托给 <code>execute_model(dummy_run=True, ...)</code></td>
+</tr>
+<tr>
+<td>profiling</td>
+<td><code>profile_run()</code>、<code>profile_cudagraph_memory()</code>、<code>_init_minimal_kv_cache_for_profiling()</code>、<code>_cleanup_profiling_kv_cache()</code></td>
+<td><code>profile_run()</code> 走 <code>execute_model</code>；<code>profile_cudagraph_memory()</code> / <code>capture_model(profile_only=True)</code> 独立</td>
+</tr>
+<tr>
+<td>多步草稿</td>
+<td>每个草稿 token 单独 replay</td>
+<td>可把全部草稿步融进一张 full graph（需后端支持）</td>
+</tr>
+</tbody>
+</table>
+<hr>
+<h2 id="差异的因果">差异的因果</h2>
+<h3 id="v1-的-dummy_run-为什么会膨胀">V1 的 <code>dummy_run</code> 为什么会膨胀</h3>
+<p>因为「跑一次假的 forward」这个能力同时被四件事需要：显存 profiling、<code>torch.compile</code> 触发、CUDA graph 捕获、warmup（再加 EP+DP 的空转 forward）。每件事都往同一个函数里加分支和参数，于是它和真实的 <code>execute_model</code> 逐渐长成两套不同的逻辑——<strong>行为漂移导致的 bug 就从这里来</strong>。</p>
+<h3 id="v2-的拆法">V2 的拆法</h3>
+<ol>
+<li><code>execute_model()</code> 自己支持 dummy 模式（<code>dummy_run</code> / <code>skip_attn_for_dummy_run</code> / <code>is_profile</code> / <code>randomize_inputs</code> / <code>valid_dummy_state_slots</code> 这几个参数），且<strong>不影响状态</strong>。</li>
+<li><code>_dummy_run()</code> / <code>profile_run()</code> 变成对 <code>execute_model()</code> 的薄封装。</li>
+<li>CUDA graph 捕获走<strong>独立</strong>路径（<code>capture_model()</code>），不再寄生。</li>
+</ol>
+<p>收益是 dummy 路径和真实路径共享同一份代码，不会漂移。</p>
+<h3 id="显式图管理">显式图管理</h3>
+<p>V1 的图生命周期是隐式的：什么形状被捕了、运行时怎么匹配，要在 runner 的多个方法里拼出来。V2 把它收进 <code>CudaGraphManager</code>：</p>
+<ul>
+<li><code>BatchExecutionDescriptor</code> 显式描述「一种执行形态」（token 数、request 数、cg_mode、是否 uniform decode、活跃 LoRA 数、是否 ubatch）。</li>
+<li><code>_init_candidates()</code> 枚举候选，<code>capture()</code> 逐个捕，<code>dispatch()</code> + <code>_is_compatible()</code> 在运行时匹配。</li>
+<li>用标准 PyTorch API 捕获完整图。</li>
+</ul>
+<p>一个直接受益：V2 能把<strong>多个草稿前向</strong>捕进一张图（设计文档第 9 节的 Fused Multi-Step Draft Decoding）。代价是后端要实现 <code>AttentionMetadataBuilder.update_draft_decode_metadata()</code>，且这个钩子只在<strong>捕获期</strong>执行 Python 体、replay 时不再执行——这条约束是整节最容易踩坑的地方。</p>
+<h3 id="和轴二的关系">和轴二的关系</h3>
+<p>DP 下所有 rank 必须选同一个描述符，否则集合通信错配。V2 把图选择和 DP padding 同步绑在 <code>dispatch_cg_and_sync_dp()</code> 一次做完，对比 V1 的 <code>_determine_batch_execution_and_padding()</code> 看这件事是怎么组织的。</p>
+<hr>
+<h2 id="prompt">Prompt</h2>
+<pre class="astro-code astro-code-themes github-light github-dark-dimmed" style="background-color:#fff;--shiki-dark-bg:#22272e;color:#24292e;--shiki-dark:#adbac7; overflow-x: auto;" tabindex="0" data-language="text"><code><span class="line"><span>你是 vLLM 源码对比助手。仓库在 &#x3C;VLLM_REPO>。</span></span>
+<span class="line"><span></span></span>
+<span class="line"><span>本轮任务：对比 V1 和 V2 的 CUDA graph 管理与 dummy_run 职责划分。</span></span>
+<span class="line"><span>V1 = vllm/v1/worker/gpu_model_runner.py（_dummy_run、capture_model、</span></span>
+<span class="line"><span>     _warmup_and_capture、_capture_cudagraphs、_check_and_update_cudagraph_mode、</span></span>
+<span class="line"><span>     _determine_batch_execution_and_padding、profile_run、profile_cudagraph_memory）</span></span>
+<span class="line"><span>V2 = vllm/v1/worker/gpu/cudagraph_utils.py + gpu/model_runner.py + gpu/warmup.py</span></span>
+<span class="line"><span></span></span>
+<span class="line"><span>=== 第一部分：dummy_run 的职责 ===</span></span>
+<span class="line"><span>1. 读 V1 的 _dummy_run()：它有多少行、多少个参数？</span></span>
+<span class="line"><span>   把每个参数列出来，标注它是为哪一类调用方服务的</span></span>
+<span class="line"><span>   （profiling / compile / 捕获 / warmup / DP 空转 / 其他）。</span></span>
+<span class="line"><span>2. 找出 V1 里所有 _dummy_run() 的调用点，按上面五类归类，</span></span>
+<span class="line"><span>   说明每类调用走的是函数里的哪些分支。</span></span>
+<span class="line"><span>3. 对照 docs/design/model_runner_v2.md 第 8 节列的四类职责，</span></span>
+<span class="line"><span>   逐条在 V1 代码里定位，确认文档说的和代码一致。</span></span>
+<span class="line"><span>4. 讲 V2 的拆法：</span></span>
+<span class="line"><span>   - execute_model() 的 dummy_run / skip_attn_for_dummy_run / is_profile /</span></span>
+<span class="line"><span>     randomize_inputs / valid_dummy_state_slots 各自改变了哪些分支？</span></span>
+<span class="line"><span>   - dummy_run=True 时，明确列出哪些持久状态不会被修改，以及代码靠什么保证这一点。</span></span>
+<span class="line"><span>   - _dummy_run() / profile_run() / _dummy_sampler_run() / _dummy_pooler_run()</span></span>
+<span class="line"><span>     各自怎么委托给 execute_model。</span></span>
+<span class="line"><span>   - capture_model() 为什么要独立，不走 execute_model？</span></span>
+<span class="line"><span>5. 回答：V1 的"dummy 路径和真实路径会漂移"这个风险，具体会以什么形式暴露成 bug？</span></span>
+<span class="line"><span>   在 V1 代码里找一个两条路径处理方式不同的地方作为例子</span></span>
+<span class="line"><span>   （比如某个状态在 dummy 下被跳过、在真实路径下被更新）。</span></span>
+<span class="line"><span></span></span>
+<span class="line"><span>=== 第二部分：形态决策 ===</span></span>
+<span class="line"><span>6. 对比 V1 的 _determine_batch_execution_and_padding() 和</span></span>
+<span class="line"><span>   V2 的 BatchExecutionDescriptor + dispatch_cg_and_sync_dp()：</span></span>
+<span class="line"><span>   - 各自的输入是什么、输出是什么？</span></span>
+<span class="line"><span>   - V1 把决策结果存在哪（runner 属性？局部变量？）V2 存在哪？</span></span>
+<span class="line"><span>   - V2 把"决策结果"显式化成一个对象，带来了什么（可比较、可枚举、可作为图的 key）？</span></span>
+<span class="line"><span>7. 讲 V2 的 _is_compatible() 和 AttentionState：运行时匹配的规则是什么？</span></span>
+<span class="line"><span>   V1 的对应判断散在哪几个方法里（_is_uniform_decode / _allow_microbatching / ...）？</span></span>
+<span class="line"><span>8. 讲 DP 的约束：为什么所有 rank 必须选同一个描述符？</span></span>
+<span class="line"><span>   V1 在哪里做这个协商？V2 的 sync_cudagraph_and_dp_padding() 又是怎么做的？</span></span>
+<span class="line"><span>   对比两者的通信时机和内容。</span></span>
+<span class="line"><span></span></span>
+<span class="line"><span>=== 第三部分：捕获与执行 ===</span></span>
+<span class="line"><span>9. 对比捕获流程：</span></span>
+<span class="line"><span>   V1 的 capture_model → _warmup_and_capture → _capture_cudagraphs → _dummy_run</span></span>
+<span class="line"><span>   ↔ V2 的 capture_model → CudaGraphManager.capture / ModelCudaGraphManager.capture</span></span>
+<span class="line"><span>      → prepare_inputs_to_capture。</span></span>
+<span class="line"><span>   说明 V2 的 ModelCudaGraphManager 覆盖了父类的什么。</span></span>
+<span class="line"><span>10. 对比运行时执行：V1 怎么决定跑 eager / piecewise / full？</span></span>
+<span class="line"><span>    V2 的三分支（ubatch_runner.run / run_pw_graph / 直接 self.model(**inputs)）</span></span>
+<span class="line"><span>    在 execute_model 的哪一段？</span></span>
+<span class="line"><span>11. 对比 LoRA 进入图 key 的方式：</span></span>
+<span class="line"><span>    V1 怎么处理不同 LoRA 数量的图？V2 的 _build_lora_dispatch_map /</span></span>
+<span class="line"><span>    _resolve_effective_loras / get_lora_capture_cases 又是怎么做的？</span></span>
+<span class="line"><span>12. 对比 warmup：V1 的 _warmup_and_capture ↔ V2 的 gpu/warmup.py</span></span>
+<span class="line"><span>    （run_mixed_prefill_decode_warmup / warmup_kernels）。</span></span>
+<span class="line"><span>    V2 为什么要专门构造混合 prefill/decode 批？</span></span>
+<span class="line"><span></span></span>
+<span class="line"><span>=== 第四部分：V2 独有的融合草稿解码 ===</span></span>
+<span class="line"><span>13. 对照设计文档第 9 节，在代码里定位融合多步草稿解码的实现。</span></span>
+<span class="line"><span>    说明 V1 是怎么跑多步草稿的（每步 replay 一张图？重建元数据？），</span></span>
+<span class="line"><span>    V2 的融合路径省掉了什么。</span></span>
+<span class="line"><span>14. 讲 AttentionMetadataBuilder.update_draft_decode_metadata() 这个钩子：</span></span>
+<span class="line"><span>    - 捕获期执行、replay 期不执行 Python 体，这意味着什么约束？</span></span>
+<span class="line"><span>    - 举一个会出错的错误实现例子。</span></span>
+<span class="line"><span>    - supports_draft_decode_metadata_update 在哪里被检查、不满足时回退到什么。</span></span>
+<span class="line"><span>    - 仓库里哪些后端已经实现了它？</span></span>
+<span class="line"><span>15. 回答：这个能力为什么在 V1 的隐式图管理下很难做？</span></span>
+<span class="line"><span></span></span>
+<span class="line"><span>=== 第五部分：收敛 ===</span></span>
+<span class="line"><span>16. 一张表总结：V1 的图管理代码分散在哪几个方法里（给行号），</span></span>
+<span class="line"><span>    V2 收进了哪几个类，分散 → 收敛带来的具体好处各是什么。</span></span>
+<span class="line"><span>17. 回答：显式图管理的代价是什么？（新增一种执行形态时两边各要改几处？）</span></span>
+<span class="line"><span></span></span>
+<span class="line"><span>约束：</span></span>
+<span class="line"><span>- 这是一次 V1 与 V2 的对比，不是 V1 代码导读。任何只讲 V1 内部细节而不落到</span></span>
+<span class="line"><span>  "V2 把它改成了什么、为什么" 的段落，请直接砍掉。</span></span>
+<span class="line"><span>- 只依据我给的仓库里的真实代码回答，不要凭记忆补全 vLLM 历史版本的行为。</span></span>
+<span class="line"><span>- 每个结论都要同时给出 V1 和 V2 的 文件路径:行号；只找到一边就明说另一边没找到。</span></span>
+<span class="line"><span>- 凡是涉及"捕获期执行 vs replay 期执行"的区别，每次都要明确写出来。</span></span>
+<span class="line"><span>- 先给 10 行以内的结论，再展开细节。</span></span>
+<span class="line"><span>- 不要贴超过 40 行的大段源码，只贴关键几行并解释。</span></span></code></pre> </div> </article>  </main> <footer class="site-footer">© 2026 caocheng</footer> </div> <script>
+      (function () {
+        var button = document.getElementById('theme-toggle');
+        if (!button) return;
+        var colors = { light: '#f4f0e8', dark: '#141210' };
+        var sync = function (theme) {
+          document.documentElement.dataset.theme = theme;
+          localStorage.setItem('theme', theme);
+          button.setAttribute('aria-pressed', theme === 'dark' ? 'true' : 'false');
+          var meta = document.querySelector('meta[name="theme-color"]');
+          if (meta) meta.setAttribute('content', colors[theme]);
+        };
+        button.addEventListener('click', function () {
+          var next = document.documentElement.dataset.theme === 'dark' ? 'light' : 'dark';
+          sync(next);
+        });
+      })();
+    </script> </body> </html> <script type="module" src="/_astro/_slug_.astro_astro_type_script_index_0_lang.Dj5ilyM3.js"></script>

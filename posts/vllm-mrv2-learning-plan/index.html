@@ -1,0 +1,60 @@
+<!DOCTYPE html><html lang="zh-CN"> <head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>vLLM Model Runner：V1 和 V2 · Pinocchio</title><meta name="description" content="对照 Model Runner V1 和 V2 的 persistent batch、异步调度、sampler 和其他特性。"><meta name="author" content="caocheng"><meta name="theme-color" content="#f4f0e8"><link rel="canonical" href="https://heckletbot.github.io/posts/vllm-mrv2-learning-plan/"><link rel="icon" href="/favicon.svg" type="image/svg+xml"><meta property="og:type" content="article"><meta property="og:title" content="vLLM Model Runner：V1 和 V2 · Pinocchio"><meta property="og:description" content="对照 Model Runner V1 和 V2 的 persistent batch、异步调度、sampler 和其他特性。"><meta property="og:url" content="https://heckletbot.github.io/posts/vllm-mrv2-learning-plan/"><meta property="og:site_name" content="Pinocchio"><meta property="og:locale" content="zh_CN"><script>
+      (function () {
+        var stored = localStorage.getItem('theme');
+        var theme = stored === 'light' || stored === 'dark'
+          ? stored
+          : (window.matchMedia('(prefers-color-scheme: dark)').matches ? 'dark' : 'light');
+        document.documentElement.dataset.theme = theme;
+        var meta = document.querySelector('meta[name="theme-color"]');
+        if (meta) meta.setAttribute('content', theme === 'dark' ? '#141210' : '#f4f0e8');
+      })();
+    </script><link rel="stylesheet" href="/_astro/about.D8P7ObAV.css"></head> <body> <a class="skip" href="#content">跳到正文</a> <div class="shell"> <header class="site-header"> <a class="brand" href="/"> <span class="brand-mark">P</span> <span class="brand-name">Pinocchio</span> </a> <nav class="nav" aria-label="站内"> <a href="/">文章</a><a href="/archive/">归档</a> <button id="theme-toggle" class="theme-toggle" type="button" aria-label="切换浅色或深色外观" aria-pressed="false"> <svg class="icon-moon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" aria-hidden="true"> <path d="M21 14.5A8.5 8.5 0 1 1 9.5 3 7 7 0 0 0 21 14.5z" stroke-linejoin="round"></path> </svg> <svg class="icon-sun" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" aria-hidden="true"> <circle cx="12" cy="12" r="4"></circle> <path d="M12 3v1.5M12 19.5V21M4.9 4.9l1.1 1.1M18 18l1.1 1.1M3 12h1.5M19.5 12H21M4.9 19.1 6 18M18 6l1.1-1.1" stroke-linecap="round"></path> </svg> </button> </nav> </header> <main id="content">  <article> <header class="post-header"> <p class="post-kicker"> <time datetime="2026-10-18">2026年10月18日</time>  ·   <a href="/tags/vLLM/">vLLM</a>  </p> <h1 class="post-title">vLLM Model Runner：V1 和 V2</h1> </header>  <div class="prose"> <p>读 <code>docs/</code>。名词用代码里的英文，说明用中文。函数短就贴原码，长就写它做哪几步，并链到 <a href="https://github.com/vllm-project/vllm/commit/e80b6c642f21fd5b24439825592f5b9ced36add8">vLLM <code>e80b6c6</code></a>。</p>
+<p>Model runner V2 把长期状态和本步输入分开，让设备直接消费设备上的结果，并用独立快照和缓冲池分开 CPU 与 GPU 的内存访问。目标是降低每一步执行的管理成本：CPU 下发一次，GPU 执行，结果回到 CPU。</p>
+<table>
+<thead>
+<tr>
+<th>文档</th>
+<th>内容</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td><a href="/posts/vllm-mrv2-learning-plan-docs-01-overview/">docs/01-overview.md</a></td>
+<td>两层解耦、官方九条主张、三处差别，以及什么配置走 V2</td>
+</tr>
+<tr>
+<td><a href="/posts/vllm-mrv2-learning-plan-docs-02-persistent-batch/">docs/02-persistent-batch.md</a></td>
+<td>Persistent batch：<code>condense</code> 与 <code>idx_mapping</code>，block table 怎么写到 GPU，以及 <code>input_ids</code> 怎么填</td>
+</tr>
+<tr>
+<td><a href="/posts/vllm-mrv2-learning-plan-docs-03-async/">docs/03-async.md</a></td>
+<td>异步调度：batch queue 优先排下一批，V1 的 <code>synchronize</code>，V2 的 <code>UvaBufferPool</code>，以及 V1 采样前仍可能等待 D2H</td>
+</tr>
+<tr>
+<td><a href="/posts/vllm-mrv2-learning-plan-docs-04-sampler/">docs/04-sampler.md</a></td>
+<td>Sampler：参数放进 slot，V1 和 V2 的 7 处不同，为什么换成 Triton，以及 Triton 算子表</td>
+</tr>
+<tr>
+<td><a href="/posts/vllm-mrv2-learning-plan-docs-05-other-features/">docs/05-other-features.md</a></td>
+<td>V2 其他特性：GPU 上准备输入和 UVA、模块拆分、<code>dummy_run</code>、<code>CudaGraphManager</code>、融合多步 draft 解码</td>
+</tr>
+</tbody>
+</table>
+<p><code>prompts/</code> 是提问稿。正文以 <code>docs/</code> 为准。</p> </div> </article>  </main> <footer class="site-footer">© 2026 caocheng</footer> </div> <script>
+      (function () {
+        var button = document.getElementById('theme-toggle');
+        if (!button) return;
+        var colors = { light: '#f4f0e8', dark: '#141210' };
+        var sync = function (theme) {
+          document.documentElement.dataset.theme = theme;
+          localStorage.setItem('theme', theme);
+          button.setAttribute('aria-pressed', theme === 'dark' ? 'true' : 'false');
+          var meta = document.querySelector('meta[name="theme-color"]');
+          if (meta) meta.setAttribute('content', colors[theme]);
+        };
+        button.addEventListener('click', function () {
+          var next = document.documentElement.dataset.theme === 'dark' ? 'light' : 'dark';
+          sync(next);
+        });
+      })();
+    </script> </body> </html> <script type="module" src="/_astro/_slug_.astro_astro_type_script_index_0_lang.Dj5ilyM3.js"></script>

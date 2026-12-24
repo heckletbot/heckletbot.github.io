@@ -1,0 +1,160 @@
+<!DOCTYPE html><html lang="zh-CN"> <head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>KV connector · Pinocchio</title><meta name="description" content="上游接口版本：vLLM e80b6c6。Mooncake 收发线程版本：vLLM-Ascend v0.34.0rc1。"><meta name="author" content="caocheng"><meta name="theme-color" content="#f4f0e8"><link rel="canonical" href="https://heckletbot.github.io/posts/vllm-framework-learning-kv-cache-06-connector/"><link rel="icon" href="/favicon.svg" type="image/svg+xml"><meta property="og:type" content="article"><meta property="og:title" content="KV connector · Pinocchio"><meta property="og:description" content="上游接口版本：vLLM e80b6c6。Mooncake 收发线程版本：vLLM-Ascend v0.34.0rc1。"><meta property="og:url" content="https://heckletbot.github.io/posts/vllm-framework-learning-kv-cache-06-connector/"><meta property="og:site_name" content="Pinocchio"><meta property="og:locale" content="zh_CN"><script>
+      (function () {
+        var stored = localStorage.getItem('theme');
+        var theme = stored === 'light' || stored === 'dark'
+          ? stored
+          : (window.matchMedia('(prefers-color-scheme: dark)').matches ? 'dark' : 'light');
+        document.documentElement.dataset.theme = theme;
+        var meta = document.querySelector('meta[name="theme-color"]');
+        if (meta) meta.setAttribute('content', theme === 'dark' ? '#141210' : '#f4f0e8');
+      })();
+    </script><link rel="stylesheet" href="/_astro/about.D8P7ObAV.css"></head> <body> <a class="skip" href="#content">跳到正文</a> <div class="shell"> <header class="site-header"> <a class="brand" href="/"> <span class="brand-mark">P</span> <span class="brand-name">Pinocchio</span> </a> <nav class="nav" aria-label="站内"> <a href="/">文章</a><a href="/archive/">归档</a> <button id="theme-toggle" class="theme-toggle" type="button" aria-label="切换浅色或深色外观" aria-pressed="false"> <svg class="icon-moon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" aria-hidden="true"> <path d="M21 14.5A8.5 8.5 0 1 1 9.5 3 7 7 0 0 0 21 14.5z" stroke-linejoin="round"></path> </svg> <svg class="icon-sun" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" aria-hidden="true"> <circle cx="12" cy="12" r="4"></circle> <path d="M12 3v1.5M12 19.5V21M4.9 4.9l1.1 1.1M18 18l1.1 1.1M3 12h1.5M19.5 12H21M4.9 19.1 6 18M18 6l1.1-1.1" stroke-linecap="round"></path> </svg> </button> </nav> </header> <main id="content">  <article> <header class="post-header"> <p class="post-kicker"> <time datetime="2026-12-23">2026年12月23日</time>  ·   <a href="/tags/vLLM/">vLLM</a>  </p> <h1 class="post-title">KV connector</h1> </header> <nav class="toc" aria-label="目录"> <p>目录</p> <ol> <li> <a href="#scheduler-侧接口">Scheduler 侧接口</a> </li><li> <a href="#worker-侧接口">Worker 侧接口</a> </li><li> <a href="#scheduler-上的顺序">Scheduler 上的顺序</a> </li><li> <a href="#worker-上的顺序">Worker 上的顺序</a> </li><li> <a href="#ascend-mooncake-的收发线程">Ascend Mooncake 的收发线程</a> </li><li class="toc-sub"> <a href="#普通路径d-侧-pull">普通路径：D 侧 Pull</a> </li><li class="toc-sub"> <a href="#layerwise-路径p-侧-push">Layerwise 路径：P 侧 Push</a> </li><li class="toc-sub"> <a href="#handshake">Handshake</a> </li><li> <a href="#控制面连接">控制面连接</a> </li> </ol> </nav> <div class="prose"> <p>上游接口版本：<a href="https://github.com/vllm-project/vllm/commit/e80b6c642f21fd5b24439825592f5b9ced36add8">vLLM <code>e80b6c6</code></a>。Mooncake 收发线程版本：vLLM-Ascend <a href="https://github.com/vllm-project/vllm-ascend/tree/v0.34.0rc1"><code>v0.34.0rc1</code></a>。</p>
+<p>vLLM 通过 <a href="https://github.com/vllm-project/vllm/blob/e80b6c642f21fd5b24439825592f5b9ced36add8/vllm/distributed/kv_transfer/kv_connector/v1/base.py"><code>KVConnectorBase_V1</code></a> 定义统一的 Connector 接口。Mooncake、NIXL、LMCache 等不同实现都通过这套接口接入。配置由 <code>KVTransferConfig</code> 管理。接口细节也可以对照仓库里已有的 <a href="/posts/kv-connector-v1/">KV Connector V1</a>。</p>
+<p>vLLM 将 Connector 分成 <code>SCHEDULER</code> 和 <code>WORKER</code> 两个 role。同一个实现类会按 role 构造。Scheduler Connector 是控制面，决定传什么、什么时候传。Worker Connector 是数据面，负责实际执行传输并反馈结果。</p>
+<h2 id="scheduler-侧接口">Scheduler 侧接口</h2>
+<table>
+<thead>
+<tr>
+<th>函数</th>
+<th>功能</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td><code>get_num_new_matched_tokens</code></td>
+<td>查询外部可复用的 KV tokens 数量</td>
+</tr>
+<tr>
+<td><code>update_state_after_alloc</code></td>
+<td>根据本地 Block 分配结果更新传输计划</td>
+</tr>
+<tr>
+<td><code>build_connector_meta</code></td>
+<td>构建当前调度轮次的 Connector Metadata</td>
+</tr>
+<tr>
+<td><code>update_connector_output</code></td>
+<td>接收 Worker 返回的 Connector 状态</td>
+</tr>
+<tr>
+<td><code>request_finished</code></td>
+<td>请求结束时判断是否需要延迟释放 Block</td>
+</tr>
+<tr>
+<td><code>take_events</code></td>
+<td>获取 Connector 产生的 KV Cache Events</td>
+</tr>
+</tbody>
+</table>
+<h2 id="worker-侧接口">Worker 侧接口</h2>
+<table>
+<thead>
+<tr>
+<th>函数</th>
+<th>功能</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td><code>register_kv_caches</code></td>
+<td>注册本地 KV Cache Tensor</td>
+</tr>
+<tr>
+<td><code>bind_connector_metadata</code></td>
+<td>绑定当前调度轮次的 Metadata</td>
+</tr>
+<tr>
+<td><code>start_load_kv</code></td>
+<td>启动 KV Cache 加载</td>
+</tr>
+<tr>
+<td><code>wait_for_layer_load</code></td>
+<td>等待指定 Layer 的 KV Cache 加载完成</td>
+</tr>
+<tr>
+<td><code>save_kv_layer</code></td>
+<td>保存或传输指定 Layer 的 KV Cache</td>
+</tr>
+<tr>
+<td><code>wait_for_save</code></td>
+<td>提交保存操作并执行必要同步</td>
+</tr>
+<tr>
+<td><code>get_finished</code></td>
+<td>获取异步收发完成的请求 ID</td>
+</tr>
+<tr>
+<td><code>clear_connector_metadata</code></td>
+<td>清除当前轮次的 Metadata</td>
+</tr>
+</tbody>
+</table>
+<h2 id="scheduler-上的顺序">Scheduler 上的顺序</h2>
+<p><code>KVTransferConfig</code> 解析之后，<code>KVConnectorFactory</code> 创建 <code>scheduler.connector</code>，后续调度循环一直用这个实例。</p>
+<ol>
+<li>和 KV cache manager 交互，查询本地命中：<code>kv_cache_manager.get_computed_blocks</code></li>
+<li>查询远端 KV Cache 命中：<code>get_num_new_matched_tokens</code></li>
+<li>KV Cache Manager 分配本地内存使用权：<code>kv_cache_manager.allocate_slots</code></li>
+<li>分配后确认哪些 block 要传输：<code>connector.update_state_after_alloc</code></li>
+<li>生成 metadata，下发给 Worker：<code>build_connector_meta(scheduler_output)</code>，放进 <code>SchedulerOutput.kv_connector_metadata</code></li>
+</ol>
+<h2 id="worker-上的顺序">Worker 上的顺序</h2>
+<p>Worker 创建 Connector。等 KV Cache Tensor 分配完成后，调用 <code>register_kv_caches</code> 注册内存，并初始化收发线程。缓存池在服务启动时分配，请求调度时再从池中分配 Block，这两件事发生在不同阶段。</p>
+<p>一步执行里：</p>
+<ol>
+<li>Worker 绑定 Metadata。Metadata 包含关联请求、远端访问、目标和本地 <code>block_id</code>、有效范围（token 数、block size）。</li>
+<li>Worker connector 按实际布局执行任务。Ascend Mooncake 把收发放到独立线程里。</li>
+</ol>
+<h2 id="ascend-mooncake-的收发线程">Ascend Mooncake 的收发线程</h2>
+<p>下面两套实现不要写成一条调用链。普通路径在 <a href="https://github.com/vllm-project/vllm-ascend/blob/v0.34.0rc1/vllm_ascend/distributed/kv_transfer/kv_p2p/mooncake_connector.py"><code>mooncake_connector.py</code></a>，逐层路径在 <a href="https://github.com/vllm-project/vllm-ascend/blob/v0.34.0rc1/vllm_ascend/distributed/kv_transfer/kv_p2p/mooncake_layerwise_connector.py"><code>mooncake_layerwise_connector.py</code></a>。</p>
+<h3 id="普通路径d-侧-pull">普通路径：D 侧 Pull</h3>
+<p><code>KVCacheSendingThread</code> 跑在 Prefill 侧。它用 ZMQ 监听指定端口，等 D 侧来取控制消息和内存信息。P 侧这个线程本身不把 KV 推出去。</p>
+<p><code>KVCacheRecvingThread</code> 跑在 Decode 侧，主动拉取 P 侧 KV：</p>
+<ol>
+<li>传输任务入队：<code>add_request()</code> 把请求的传输信息放入 <code>request_queue</code></li>
+<li>获取传输任务：<code>run()</code> 循环取出任务并提交处理</li>
+<li>获取远端 Metadata：本地没有远端内存布局时发起 Handshake</li>
+<li>构建传输地址：按 Group、Layer、Plane、Block ID 和内存布局计算地址和长度</li>
+<li>执行 KV Pull：调用 Mooncake Transfer Engine 的 <code>batch_transfer_sync_read</code>，把远端 KV 写入本地目标 Block</li>
+<li>完成通知：更新本地任务状态，并向 P 侧发送完成消息</li>
+</ol>
+<h3 id="layerwise-路径p-侧-push">Layerwise 路径：P 侧 Push</h3>
+<p><code>KVCacheSendingLayerThread</code> 跑在 Prefill 侧。P 侧计算过程中就要知道 D 侧的目标写入地址，所以 D 侧要提前分配好 Block。</p>
+<ol>
+<li>P 侧执行模型 Forward，计算当前 Layer 的 KV Cache</li>
+<li>当前层产生传输任务 <code>SendTask</code>，加入 <code>send_queue</code></li>
+<li>发送线程取出任务，等待对应的 NPU Event 或 Stream 就绪</li>
+<li>构建传输地址，调用 <code>batch_transfer_sync_write</code>，将当前层 KV 写入 D 侧内存</li>
+<li>最后一层且请求对应的 Chunk 传输完成后，触发完成通知</li>
+</ol>
+<p><code>KVCacheRecvingLayerThread</code> 跑在 Decode 侧，用 ZMQ 监听控制消息，提供内存信息并跟踪传输完成状态。</p>
+<h3 id="handshake">Handshake</h3>
+<p>Handshake 让一侧拿到对侧 Worker 的实际 KV Cache 内存布局，通过 ZMQ 做一次请求与响应。</p>
+<p>普通 connector 是 D 向 P 要布局，然后 D 去 Pull。Layerwise 是 P 需要先知道 D 的写入地址，再由 P Push。数据方向都是 P 到 D。</p>
+<h2 id="控制面连接">控制面连接</h2>
+<p>普通路径里，P 侧 <code>KVCacheSendingThread</code> 用 <code>with zmq_ctx(zmq.ROUTER, path)</code> 长期监听。D 侧 <code>KVCacheRecvingThread</code> 的控制面已经按对端地址池化：<code>remote_sockets</code> 是 <code>dict[str, deque[zmq.Socket]]</code>。<a href="https://github.com/vllm-project/vllm-ascend/blob/v0.34.0rc1/vllm_ascend/distributed/kv_transfer/kv_p2p/mooncake_connector.py#L1557-L1579"><code>_get_remote_socket</code></a> 池里有空闲 REQ 就取出，没有就新建；用完 <a href="https://github.com/vllm-project/vllm-ascend/blob/v0.34.0rc1/vllm_ascend/distributed/kv_transfer/kv_p2p/mooncake_connector.py#L1581-L1591"><code>_return_remote_socket</code></a> 放回。握手和完成通知都走这条路径。</p>
+<pre class="astro-code astro-code-themes github-light github-dark-dimmed" style="background-color:#fff;--shiki-dark-bg:#22272e;color:#24292e;--shiki-dark:#adbac7; overflow-x: auto;" tabindex="0" data-language="text"><code><span class="line"><span>发往同一 addr 的信令</span></span>
+<span class="line"><span>├─ 池里有空闲 REQ</span></span>
+<span class="line"><span>│  └─ 取出，发完放回</span></span>
+<span class="line"><span>└─ 池里没有</span></span>
+<span class="line"><span>   └─ 新建一个 REQ，发完放回这个 addr 的 deque</span></span></code></pre>
+<p>学习笔记把这个池记成 <code>_req_socket_pool</code>。公开的 v0.34.0rc1 源码里，对应字段名是 <code>remote_sockets</code>。同一对端的控制面连接借出后还回，握手和完成通知可以重复使用这条连接。池的归还日志是 <code>logger.debug</code>。</p>
+<p>Layerwise 路径里，P 侧向 D 取 metadata 也走 <code>remote_sockets</code>。完成通知 <a href="https://github.com/vllm-project/vllm-ascend/blob/v0.34.0rc1/vllm_ascend/distributed/kv_transfer/kv_p2p/mooncake_layerwise_connector.py#L2128-L2156"><code>send_done_send_signal</code></a> 仍用 <code>with zmq_ctx(zmq.REQ, path)</code>，发完就关。</p>
+<p>Group、Layer、Plane、Block 的含义见 <a href="/posts/vllm-framework-learning-kv-cache-05-managers/">05</a>。</p> </div> </article>  </main> <footer class="site-footer">© 2026 caocheng</footer> </div> <script>
+      (function () {
+        var button = document.getElementById('theme-toggle');
+        if (!button) return;
+        var colors = { light: '#f4f0e8', dark: '#141210' };
+        var sync = function (theme) {
+          document.documentElement.dataset.theme = theme;
+          localStorage.setItem('theme', theme);
+          button.setAttribute('aria-pressed', theme === 'dark' ? 'true' : 'false');
+          var meta = document.querySelector('meta[name="theme-color"]');
+          if (meta) meta.setAttribute('content', colors[theme]);
+        };
+        button.addEventListener('click', function () {
+          var next = document.documentElement.dataset.theme === 'dark' ? 'light' : 'dark';
+          sync(next);
+        });
+      })();
+    </script> </body> </html> <script type="module" src="/_astro/_slug_.astro_astro_type_script_index_0_lang.Dj5ilyM3.js"></script>

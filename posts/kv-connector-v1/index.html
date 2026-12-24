@@ -1,0 +1,161 @@
+<!DOCTYPE html><html lang="zh-CN"> <head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>vLLM KV Connector V1 · Pinocchio</title><meta name="description" content="说明 vLLM V1 的 KV Connector 插件接口，以及如何自己挂一个最小实现。"><meta name="author" content="caocheng"><meta name="theme-color" content="#f4f0e8"><link rel="canonical" href="https://heckletbot.github.io/posts/kv-connector-v1/"><link rel="icon" href="/favicon.svg" type="image/svg+xml"><meta property="og:type" content="article"><meta property="og:title" content="vLLM KV Connector V1 · Pinocchio"><meta property="og:description" content="说明 vLLM V1 的 KV Connector 插件接口，以及如何自己挂一个最小实现。"><meta property="og:url" content="https://heckletbot.github.io/posts/kv-connector-v1/"><meta property="og:site_name" content="Pinocchio"><meta property="og:locale" content="zh_CN"><script>
+      (function () {
+        var stored = localStorage.getItem('theme');
+        var theme = stored === 'light' || stored === 'dark'
+          ? stored
+          : (window.matchMedia('(prefers-color-scheme: dark)').matches ? 'dark' : 'light');
+        document.documentElement.dataset.theme = theme;
+        var meta = document.querySelector('meta[name="theme-color"]');
+        if (meta) meta.setAttribute('content', theme === 'dark' ? '#141210' : '#f4f0e8');
+      })();
+    </script><link rel="stylesheet" href="/_astro/about.D8P7ObAV.css"></head> <body> <a class="skip" href="#content">跳到正文</a> <div class="shell"> <header class="site-header"> <a class="brand" href="/"> <span class="brand-mark">P</span> <span class="brand-name">Pinocchio</span> </a> <nav class="nav" aria-label="站内"> <a href="/">文章</a><a href="/archive/">归档</a> <button id="theme-toggle" class="theme-toggle" type="button" aria-label="切换浅色或深色外观" aria-pressed="false"> <svg class="icon-moon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" aria-hidden="true"> <path d="M21 14.5A8.5 8.5 0 1 1 9.5 3 7 7 0 0 0 21 14.5z" stroke-linejoin="round"></path> </svg> <svg class="icon-sun" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" aria-hidden="true"> <circle cx="12" cy="12" r="4"></circle> <path d="M12 3v1.5M12 19.5V21M4.9 4.9l1.1 1.1M18 18l1.1 1.1M3 12h1.5M19.5 12H21M4.9 19.1 6 18M18 6l1.1-1.1" stroke-linecap="round"></path> </svg> </button> </nav> </header> <main id="content">  <article> <header class="post-header"> <p class="post-kicker"> <time datetime="2026-11-13">2026年11月13日</time>  ·   <a href="/tags/vLLM/">vLLM</a> 、 <a href="/tags/KV cache/">KV cache</a>  </p> <h1 class="post-title">vLLM KV Connector V1</h1> </header> <nav class="toc" aria-label="目录"> <p>目录</p> <ol> <li> <a href="#connector-是什么">Connector 是什么</a> </li><li> <a href="#怎么学建议顺序">怎么学（建议顺序）</a> </li><li> <a href="#一句话对照">一句话对照</a> </li> </ol> </nav> <div class="prose"> <p>目标：不依赖 Mooncake / NIXL 的传输细节，先把 <strong>vLLM V1 的 KV Connector 插件接口</strong> 学透，并能自己挂一个最小实现。</p>
+<p>仓库里已有 <a href="/posts/mooncake-learning-plan/">Mooncake 学习计划</a>。那份计划把 Connector 当成「把 block 列表翻译成 TE 搬运」的一层，<strong>刻意不翻</strong> 上游 <code>KVConnectorBase_V1</code>。本笔记补这一层：基类、调度/Worker 分工、最小 DIY。后续按 vLLM-Ascend 源码往下写时，以 <a href="/posts/mooncake-kv-connector/">Mooncake KV Connector 源码学习笔记</a> 为总纲，第三章直接引用这里；在 vLLM-Ascend v0.30.0 上做 Mooncake 冒烟和替换自编译包，见 <a href="/posts/vllm-ascend-030-mooncake-test/">测试教程</a>。</p>
+<p>对照文档：</p>
+<table>
+<thead>
+<tr>
+<th>文档</th>
+<th>看什么</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td><a href="/posts/kv-connector-v1-01-interfaces/">01-interfaces.md</a></td>
+<td>生命周期、必实现 / 选实现接口、Scheduler ↔ Worker 怎么传元数据</td>
+</tr>
+<tr>
+<td><a href="/posts/kv-connector-v1-02-minimal-diy/">02-minimal-diy.md</a></td>
+<td>NoOp → Dummy Fill → 磁盘共享 三级最小实现，以及怎么挂进 vLLM</td>
+</tr>
+</tbody>
+</table>
+<p>上游源码（vLLM 仓库，不在本仓库）：</p>
+<ul>
+<li><code>vllm/distributed/kv_transfer/kv_connector/v1/base.py</code> — <code>KVConnectorBase_V1</code></li>
+<li><code>vllm/distributed/kv_transfer/kv_connector/factory.py</code> — 注册 / 动态加载</li>
+<li><code>vllm/distributed/kv_transfer/kv_connector/v1/example_connector.py</code> — 官方调试实现（磁盘存取）</li>
+<li><code>vllm/distributed/kv_transfer/kv_connector/v1/decode_bench_connector.py</code> — 用假 KV 填 cache，测 Decode</li>
+<li><code>vllm/config/kv_transfer.py</code> — <code>KVTransferConfig</code></li>
+</ul>
+<hr>
+<h2 id="connector-是什么">Connector 是什么</h2>
+<p>vLLM 自己的 paged KV 只活在<strong>当前实例的 GPU block pool</strong> 里。一旦 KV 要离开这个池——写到磁盘、写到 CPU、写到另一台 Decode、写进共享对象池——引擎不自己搬，而是调用插件：</p>
+<pre class="astro-code astro-code-themes github-light github-dark-dimmed" style="background-color:#fff;--shiki-dark-bg:#22272e;color:#24292e;--shiki-dark:#adbac7; overflow-x: auto;" tabindex="0" data-language="text"><code><span class="line"><span>Scheduler 决定「这次要远程命中 / 写出哪些 token、哪些 block」</span></span>
+<span class="line"><span>        ↓  KVConnectorMetadata（随 SchedulerOutput 下发）</span></span>
+<span class="line"><span>Worker  在 forward 前后真正 load / save</span></span></code></pre>
+<p>同一套基类覆盖几类产品：</p>
+<table>
+<thead>
+<tr>
+<th>产品形态</th>
+<th>典型实现</th>
+<th>KV 去哪</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>PD 直传</td>
+<td>MooncakeConnector、NixlConnector</td>
+<td>Prefill GPU → Decode GPU</td>
+</tr>
+<tr>
+<td>共享池 / prefix 复用</td>
+<td>MooncakeStoreConnector、LMCache</td>
+<td>按 block hash Put/Get</td>
+</tr>
+<tr>
+<td>Offload</td>
+<td>SimpleCPUOffloadConnector</td>
+<td>GPU ↔ 本机 CPU</td>
+</tr>
+<tr>
+<td>调试 / 学习</td>
+<td>ExampleConnector、DecodeBenchConnector</td>
+<td>磁盘 或 填假值</td>
+</tr>
+</tbody>
+</table>
+<p><strong>TE / RDMA 不是接口的一部分。</strong> 接口只认「匹配了多少 token、写进哪几个 paged block」。传输库是 Worker 方法内部的实现细节。</p>
+<hr>
+<h2 id="怎么学建议顺序">怎么学（建议顺序）</h2>
+<p>先接口，后某一种传输。倒过来会把 Mooncake 的 ZMQ/TE 误当成 vLLM 的契约。</p>
+<ol>
+<li><strong>钉死两个进程、一份元数据。</strong> Scheduler 进程不算 KV、不碰 RDMA；Worker 进程才碰 tensor。两边只能通过 <code>build_connector_meta</code> → <code>bind_connector_metadata</code> 对话。Python <code>dict</code>、模块级 <code>Map</code> 跨进程无效。</li>
+<li><strong>把 7 个 abstract 方法的调用时机背下来。</strong> 见 <a href="/posts/kv-connector-v1-01-interfaces/">01-interfaces.md</a>。能口述「一次请求从 waiting 到 finished，引擎调了哪些钩子」再往下。</li>
+<li><strong>写一个 NoOp。</strong> 所有 abstract 方法空实现，<code>get_num_new_matched_tokens</code> 返回 <code>(0, False)</code>。能 <code>vllm serve</code> 起来，证明工厂、构造函数、HMA 开关都通了。</li>
+<li><strong>看 <code>DecodeBenchConnector</code>。</strong> 它几乎是最小「做了事」的例子：Scheduler 谎称 prompt 已在外部命中，Worker 往 block 里填假数。没有网络、没有磁盘，但走完 load 路径。</li>
+<li><strong>看 <code>ExampleConnector</code>。</strong> 官方 debug 实现：按 prompt hash 把每层 KV 存成 safetensors。这是最小「真的 save + load」。</li>
+<li><strong>再学一种真实传输。</strong> PD 直传说 Mooncake / NIXL；共享池说 Store / LMCache。走 <a href="/posts/mooncake-learning-plan-plan-03-vllm-kv-connector/">plan/03-vllm-kv-connector.md</a>。</li>
+</ol>
+<p>官方文档只当配置手册，不当接口手册。接口以 <code>base.py</code> 模块 docstring 为准；API 仍标 experimental。</p>
+<hr>
+<h2 id="一句话对照">一句话对照</h2>
+<table>
+<thead>
+<tr>
+<th>问题</th>
+<th>答案</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>接口在哪</td>
+<td><code>KVConnectorBase_V1</code>，V0 基类已经是它的别名</td>
+</tr>
+<tr>
+<td>谁必须实现</td>
+<td>见下一篇的 7 个 <code>@abstractmethod</code></td>
+</tr>
+<tr>
+<td>怎么挂自己的类</td>
+<td><code>--kv-transfer-config</code> 里 <code>kv_connector</code> + <code>kv_connector_module_path</code></td>
+</tr>
+<tr>
+<td>最简可运行</td>
+<td>NoOp + <code>kv_role=kv_both</code> + <code>--disable-hybrid-kv-cache-manager</code></td>
+</tr>
+<tr>
+<td>最简有数据面</td>
+<td>仿 DecodeBench：Scheduler 报命中，Worker 写 paged KV</td>
+</tr>
+<tr>
+<td>最简有存取</td>
+<td>仿 ExampleConnector：共享目录 + 按层文件</td>
+</tr>
+</tbody>
+</table>
+<p>学完应能自己画：</p>
+<pre class="astro-code astro-code-themes github-light github-dark-dimmed" style="background-color:#fff;--shiki-dark-bg:#22272e;color:#24292e;--shiki-dark:#adbac7; overflow-x: auto;" tabindex="0" data-language="text"><code><span class="line"><span>请求进入 Scheduler</span></span>
+<span class="line"><span>  get_num_new_matched_tokens  → 外部还能补多少 token（可 defer / 可 async）</span></span>
+<span class="line"><span>  CacheManager 分配 GPU block</span></span>
+<span class="line"><span>  update_state_after_alloc    → 记下 local block_ids</span></span>
+<span class="line"><span>  build_connector_meta        → 打包本 step 的 load/save 计划（并清空 scheduler 暂存）</span></span>
+<span class="line"><span></span></span>
+<span class="line"><span>Worker 本 step</span></span>
+<span class="line"><span>  bind_connector_metadata</span></span>
+<span class="line"><span>  start_load_kv               → 当前 forward 需要的 KV 必须在此前提交</span></span>
+<span class="line"><span>  wait_for_layer_load         → 分层流水才有用；整请求搬运可空</span></span>
+<span class="line"><span>  模型 forward</span></span>
+<span class="line"><span>  save_kv_layer               → 分层写出；整请求搬运可空</span></span>
+<span class="line"><span>  wait_for_save</span></span>
+<span class="line"><span>  get_finished / get_transfer_results</span></span>
+<span class="line"><span></span></span>
+<span class="line"><span>请求结束</span></span>
+<span class="line"><span>  request_finished            → 要不要 delay_free_blocks，以及回给 Proxy 的 kv_transfer_params</span></span></code></pre> </div> </article>  </main> <footer class="site-footer">© 2026 caocheng</footer> </div> <script>
+      (function () {
+        var button = document.getElementById('theme-toggle');
+        if (!button) return;
+        var colors = { light: '#f4f0e8', dark: '#141210' };
+        var sync = function (theme) {
+          document.documentElement.dataset.theme = theme;
+          localStorage.setItem('theme', theme);
+          button.setAttribute('aria-pressed', theme === 'dark' ? 'true' : 'false');
+          var meta = document.querySelector('meta[name="theme-color"]');
+          if (meta) meta.setAttribute('content', colors[theme]);
+        };
+        button.addEventListener('click', function () {
+          var next = document.documentElement.dataset.theme === 'dark' ? 'light' : 'dark';
+          sync(next);
+        });
+      })();
+    </script> </body> </html> <script type="module" src="/_astro/_slug_.astro_astro_type_script_index_0_lang.Dj5ilyM3.js"></script>
