@@ -7,6 +7,7 @@ tags:
   - KV cache
 draft: false
 listed: true
+showOnHome: false
 ---
 目标：不依赖 Mooncake / NIXL 的传输细节，先把 **vLLM V1 的 KV Connector 插件接口** 学透，并能自己挂一个最小实现。
 

@@ -6,6 +6,7 @@ tags:
   - Mooncake
 draft: false
 listed: true
+showOnHome: false
 ---
 压缩后的路线：**概念 2 天 → Transfer Engine 与 vLLM KV Connector 共 1 周 → 再学 Mooncake Store**。
 

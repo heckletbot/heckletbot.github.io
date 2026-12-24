@@ -6,6 +6,7 @@ tags:
   - vLLM
 draft: false
 listed: true
+showOnHome: false
 ---
 这一组笔记把推理框架里两条线放在一起：Worker 上的 Model Runner，以及 Scheduler 侧围绕 KV cache 的分配、复用和搬运。
 

@@ -7,6 +7,7 @@ tags:
   - 昇腾
 draft: false
 listed: true
+showOnHome: false
 ---
 目标：在 **vLLM-Ascend v0.30.0**（对齐上游 vLLM v0.30.0）上，先跑通官方 PD 直传，再把进程里的 Mooncake 换成自己编译的那一份，用同一套请求确认传输还在走。
 

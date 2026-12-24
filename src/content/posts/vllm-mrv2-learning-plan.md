@@ -6,6 +6,7 @@ tags:
   - vLLM
 draft: false
 listed: true
+showOnHome: false
 ---
 读 `docs/`。名词用代码里的英文，说明用中文。函数短就贴原码，长就写它做哪几步，并链到 [vLLM `e80b6c6`](https://github.com/vllm-project/vllm/commit/e80b6c642f21fd5b24439825592f5b9ced36add8)。
 

@@ -8,7 +8,8 @@ interface Props {
 }
 
 const { archive = false } = Astro.props;
-const posts = await getListedPosts();
+const listed = await getListedPosts();
+const posts = archive ? listed : listed.filter((post) => post.data.showOnHome);
 const entries = posts.map(({ id, data }) => ({ ...data, id, date: formatDate(data.date) }));
 // The front page shows primary topics. The archive also exposes secondary tags.
 const topics = [...new Set(entries.flatMap(({ tags }) => (archive ? tags : tags.slice(0, 1))))];
