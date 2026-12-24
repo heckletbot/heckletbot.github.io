@@ -194,7 +194,7 @@ $$
 
 5. **TP 缩减验证**
 
-配比定下来之后，再看能不能把 TP 降下来。单卡 KV 变大、AllReduce 变轻时，同样 SLO 下单卡吞吐可能更高。仓库里 Qwen3.5-122B 从 TP8 收到 TP4 的例子见 [parallelism-learning/03-vllm.md](/posts/parallelism-learning-03-vllm/)。
+配比定下来之后，再看能不能把 TP 降下来。单卡 KV 变大、AllReduce 变轻时，同样 SLO 下单卡吞吐可能更高。仓库里 Qwen3.5-122B 从 TP8 收到 TP4 的例子见 [从 vLLM 启动参数到前向通信](/posts/parallelism-learning-03-vllm/)。
 
 补充：这里的 P QPS 用 $1/(\mathrm{TTFT}\times\text{卡数})$，把 TTFT 近似成单请求 Prefill 占用。并发升高后 Prefill 会排队，TTFT 里含等待，这个近似会偏保守。D QPS 用 $\mathrm{TPOT}\times\text{输出长度}$ 估一条请求占住 Decode 的时间。两边都除以卡数，得到的是单卡能力，配比按实例数来读。
 
@@ -282,7 +282,7 @@ P 节点 OOM 了，可以看到分配内存随时间的情况。切换 Allocator
 
 在此框架下，智能体提出假设、实施变更并运行实验，然后利用反馈来保留、修改或放弃其当前方法。正确性、稳定性和端到端性能共同构成最终的验收标准。
 
-下一篇：[DeepInfer 均衡与缓存](/posts/reasoning-framework-analysis-notes-04-deepinfer-balance/)。
+
 
 ## 参考文献
 

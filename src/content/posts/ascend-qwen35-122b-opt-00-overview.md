@@ -88,7 +88,7 @@ Decode:       ⑩ MTP 零气泡            ⑪ ArgMax 前移     ⑫ AscendC
 
 编号按原文全景图。
 
-五项关键优化单独成文，见 [key-optimizations.md](/posts/ascend-qwen35-122b-opt-key-optimizations/)。其余特性只记在本总览，不另开文档。
+下文将逐项介绍[五项关键优化](/posts/ascend-qwen35-122b-opt-key-optimizations/)。
 
 ## 其他优化（只在总览）
 

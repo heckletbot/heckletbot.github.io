@@ -1,20 +1,42 @@
 ---
 import { render } from 'astro:content';
+import Series from '../../components/Series.astro';
+import { series, chapters } from '../../data/series.mjs';
 import Base from '../../layouts/Base.astro';
 import { formatDate, getPosts } from '../../data/posts';
 
 export async function getStaticPaths() {
   const posts = await getPosts();
+  const byId = new Map(posts.map(post => [post.id, post]));
   return posts.map((post) => ({
     params: { slug: post.id },
-    props: { post },
+    props: {
+      post,
+      parts: series.get(post.id)?.map(([id, title, group]) => {
+        const entry = byId.get(post.id + '-' + id);
+        if (!entry) throw new Error('Missing chapter: ' + post.id + '-' + id);
+        return { id, title, group, entry };
+      }),
+    },
   }));
 }
 
-const { post } = Astro.props;
+const { post, parts } = Astro.props;
+const chapter = chapters.get(post.id);
+if (chapter) {
+  // GitHub Pages serves static files. Keep old bookmarks, including nested heading links.
+  const url = '/posts/' + chapter.parent + '/';
+  const target = url + '#' + chapter.id;
+  return new Response(`<!doctype html><html lang="zh-CN"><meta charset="utf-8">
+<title>前往正文</title><meta name="robots" content="noindex">
+<link rel="canonical" href="${new URL(url, Astro.site)}">
+<script>location.replace('${url}'+location.search+'#${chapter.id}'+(location.hash.length>1?'--'+location.hash.slice(1):''))</script>
+<noscript><meta http-equiv="refresh" content="0;url=${target}"></noscript>
+<a href="${target}">前往正文</a></html>`, { headers: { 'Content-Type': 'text/html' } });
+}
 const { Content, headings } = await render(post);
 const date = formatDate(post.data.date);
-const toc = headings.filter((heading) => heading.depth === 2 || heading.depth === 3);
+const toc = parts ? [] : headings.filter((heading) => heading.depth === 2 || heading.depth === 3);
 ---
 
 <Base title={post.data.title} description={post.data.description} ogType="article">
@@ -45,7 +67,7 @@ const toc = headings.filter((heading) => heading.depth === 2 || heading.depth ==
       </nav>
     )}
     <div class="prose">
-      <Content />
+      {parts ? <Series parts={parts}><Content /></Series> : <Content />}
     </div>
   </article>
 </Base>

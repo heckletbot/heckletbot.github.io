@@ -87,11 +87,11 @@
 <td>第三章</td>
 </tr>
 <tr>
-<td><a href="/posts/ascend-qwen35-122b-opt-11-layerwise-cpcd/">先 P 后 D</a></td>
+<td><a href="/posts/ascend-qwen35-122b-opt/#11-layerwise-cpcd">先 P 后 D</a></td>
 <td>第七章的调度时序，不是 Connector 源码</td>
 </tr>
 <tr>
-<td><a href="/posts/ascend-qwen35-122b-opt-12-kv-batch-sync/">KV batch sync</a></td>
+<td><a href="/posts/ascend-qwen35-122b-opt/#12-kv-batch-sync">KV batch sync</a></td>
 <td>7.3、9.7。攒层再 sync，不是 Layerwise Connector 全文</td>
 </tr>
 </tbody>
@@ -489,9 +489,9 @@
 <ul>
 <li><strong>7.1 两种 Connector 的完整调用链对比</strong> — 待写。普通路径 <code>save_kv_layer</code> 往往是空的；Layerwise 的正文在 <code>save_kv_layer</code> / <code>wait_for_layer_load</code>。</li>
 <li><strong>7.2 Layerwise 计算通信重叠机制</strong> — 待写。</li>
-<li><strong>7.3 NPU Stream 与 Event 同步</strong> — 已有一条性能笔记，不是 Connector 源码。<a href="/posts/ascend-qwen35-122b-opt-12-kv-batch-sync/">KV batch sync</a>：每层 <code>Event::sync</code> 约 4ms，enqueue 间隙占 84.4%。改法是每 N 层才 sync，再 <code>batch_transfer_sync_write</code>。开关 <code>VLLM_CLOUD_KV_BATCH_SIZE</code>。这解释「同步粒度」，不代替 Layerwise Connector 的调用链。</li>
+<li><strong>7.3 NPU Stream 与 Event 同步</strong> — 已有一条性能笔记，不是 Connector 源码。<a href="/posts/ascend-qwen35-122b-opt/#12-kv-batch-sync">KV batch sync</a>：每层 <code>Event::sync</code> 约 4ms，enqueue 间隙占 84.4%。改法是每 N 层才 sync，再 <code>batch_transfer_sync_write</code>。开关 <code>VLLM_CLOUD_KV_BATCH_SIZE</code>。这解释「同步粒度」，不代替 Layerwise Connector 的调用链。</li>
 <li><strong>7.4 Buffer 管理与数据重排</strong> — 待写。batch sync 笔记里 Prefill 有一层 buffer，用来把 sync 从每层挪走。</li>
-<li><strong>7.5 不同负载下的适用场景</strong> — 待写。和调度时序是两件事：<a href="/posts/ascend-qwen35-122b-opt-11-layerwise-cpcd/">先 P 后 D</a> 改的是首 token 是否被 Decode 启动堵住，不改每层 sync。</li>
+<li><strong>7.5 不同负载下的适用场景</strong> — 待写。和调度时序是两件事：<a href="/posts/ascend-qwen35-122b-opt/#11-layerwise-cpcd">先 P 后 D</a> 改的是首 token 是否被 Decode 启动堵住，不改每层 sync。</li>
 </ul>
 <hr>
 <h2 id="八mooncake-transfer-engine-底层机制">八、Mooncake Transfer Engine 底层机制</h2>

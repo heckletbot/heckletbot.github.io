@@ -49,7 +49,7 @@ PD 分离时还要看 KV 传输是否挡在 Decode 开工之前。对照 Mooncak
 
 融合会改图，可能改变 Runtime 调度，所以融合后要重新看 Idle Gap，不能只看单算子微秒数。
 
-Ascend 上的分层、模式目录、接入路径和验收指标见 [fusion/README.md](/posts/reasoning-framework-analysis-fusion/)。
+Ascend 上的分层、模式目录、接入路径和验收指标见 [何时考虑融合](/posts/reasoning-framework-analysis-fusion/)。
 
 ---
 
@@ -72,5 +72,3 @@ DeepInfer 把 Prefill、Decode、Encoder 的均衡和 EPLB 分开做，KV 放到
 2. 先用同一 Workload Profile 回归：Throughput、TTFT、TPOT、成功率。
 3. 变好就记下配置和 Bound 判断；变差或持平就回退，避免配置堆积。
 4. 精度若在范围内，任何 Kernel / 量化改动都要带精度点测。
-
-下一篇：[口头讲稿](/posts/reasoning-framework-analysis-process-06-speak/)。

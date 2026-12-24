@@ -70,5 +70,3 @@ OpDef 要为每个目标架构 `AddConfig`（`ascend910b` / `ascend910_93` / 需
 10. 可选：`BasePattern` + `VllmInductorPass` + `GraphFusionPassManager.configure`（路径 C）  
 
 1–8 缺一环 Python 调不通。9/10 决定 Serving 会不会自动走。步骤 10 的 `is_applicable_for_range` 就是 AllReduce+RMSNorm 那种 batch 门槛。
-
-下一篇：[profiling 与跨架构](/posts/reasoning-framework-analysis-fusion-04-profile-arch/)。

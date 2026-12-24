@@ -1,4 +1,4 @@
-<!DOCTYPE html><html lang="zh-CN"> <head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>昇腾 Qwen3.5-122B 优化方案 · Pinocchio</title><meta name="description" content="记录 Qwen3.5-122B 在昇腾上的五项关键优化，以及各项对应的细稿。"><meta name="author" content="caocheng"><meta name="theme-color" content="#f4f0e8"><link rel="canonical" href="https://heckletbot.github.io/posts/ascend-qwen35-122b-opt/"><link rel="icon" href="/favicon.svg" type="image/svg+xml"><meta property="og:type" content="article"><meta property="og:title" content="昇腾 Qwen3.5-122B 优化方案 · Pinocchio"><meta property="og:description" content="记录 Qwen3.5-122B 在昇腾上的五项关键优化，以及各项对应的细稿。"><meta property="og:url" content="https://heckletbot.github.io/posts/ascend-qwen35-122b-opt/"><meta property="og:site_name" content="Pinocchio"><meta property="og:locale" content="zh_CN"><script>
+<!DOCTYPE html><html lang="zh-CN"> <head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>昇腾 Qwen3.5-122B 优化方案 · Pinocchio</title><meta name="description" content="记录 Qwen3.5-122B 在昇腾上的五项关键优化，从首 token 延迟到投机解码的同步开销。"><meta name="author" content="caocheng"><meta name="theme-color" content="#f4f0e8"><link rel="canonical" href="https://heckletbot.github.io/posts/ascend-qwen35-122b-opt/"><link rel="icon" href="/favicon.svg" type="image/svg+xml"><meta property="og:type" content="article"><meta property="og:title" content="昇腾 Qwen3.5-122B 优化方案 · Pinocchio"><meta property="og:description" content="记录 Qwen3.5-122B 在昇腾上的五项关键优化，从首 token 延迟到投机解码的同步开销。"><meta property="og:url" content="https://heckletbot.github.io/posts/ascend-qwen35-122b-opt/"><meta property="og:site_name" content="Pinocchio"><meta property="og:locale" content="zh_CN"><script>
       (function () {
         var stored = localStorage.getItem('theme');
         var theme = stored === 'light' || stored === 'dark'
@@ -8,50 +8,1365 @@
         var meta = document.querySelector('meta[name="theme-color"]');
         if (meta) meta.setAttribute('content', theme === 'dark' ? '#141210' : '#f4f0e8');
       })();
-    </script><link rel="stylesheet" href="/_astro/about.D8P7ObAV.css"></head> <body> <a class="skip" href="#content">跳到正文</a> <div class="shell"> <header class="site-header"> <a class="brand" href="/"> <span class="brand-mark">P</span> <span class="brand-name">Pinocchio</span> </a> <nav class="nav" aria-label="站内"> <a href="/">文章</a><a href="/archive/">归档</a> <button id="theme-toggle" class="theme-toggle" type="button" aria-label="切换浅色或深色外观" aria-pressed="false"> <svg class="icon-moon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" aria-hidden="true"> <path d="M21 14.5A8.5 8.5 0 1 1 9.5 3 7 7 0 0 0 21 14.5z" stroke-linejoin="round"></path> </svg> <svg class="icon-sun" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" aria-hidden="true"> <circle cx="12" cy="12" r="4"></circle> <path d="M12 3v1.5M12 19.5V21M4.9 4.9l1.1 1.1M18 18l1.1 1.1M3 12h1.5M19.5 12H21M4.9 19.1 6 18M18 6l1.1-1.1" stroke-linecap="round"></path> </svg> </button> </nav> </header> <main id="content">  <article> <header class="post-header"> <p class="post-kicker"> <time datetime="2026-08-26">2026年08月26日</time>  ·   <a href="/tags/昇腾/">昇腾</a> 、 <a href="/tags/推理/">推理</a>  </p> <h1 class="post-title">昇腾 Qwen3.5-122B 优化方案</h1> </header>  <div class="prose"> <p>五项关键优化单独成文；其余特性只记在 <a href="/posts/ascend-qwen35-122b-opt-00-overview/">00-overview.md</a>。</p>
-<p>主文：<a href="/posts/ascend-qwen35-122b-opt-key-optimizations/">key-optimizations.md</a></p>
+    </script><link rel="stylesheet" href="/_astro/about.D8P7ObAV.css"></head> <body> <a class="skip" href="#content">跳到正文</a> <div class="shell"> <header class="site-header"> <a class="brand" href="/"> <span class="brand-mark">P</span> <span class="brand-name">Pinocchio</span> </a> <nav class="nav" aria-label="站内"> <a href="/">文章</a><a href="/archive/">归档</a> <button id="theme-toggle" class="theme-toggle" type="button" aria-label="切换浅色或深色外观" aria-pressed="false"> <svg class="icon-moon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" aria-hidden="true"> <path d="M21 14.5A8.5 8.5 0 1 1 9.5 3 7 7 0 0 0 21 14.5z" stroke-linejoin="round"></path> </svg> <svg class="icon-sun" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" aria-hidden="true"> <circle cx="12" cy="12" r="4"></circle> <path d="M12 3v1.5M12 19.5V21M4.9 4.9l1.1 1.1M18 18l1.1 1.1M3 12h1.5M19.5 12H21M4.9 19.1 6 18M18 6l1.1-1.1" stroke-linecap="round"></path> </svg> </button> </nav> </header> <main id="content">  <article> <header class="post-header"> <p class="post-kicker"> <time datetime="2026-08-26">2026年08月26日</time>  ·   <a href="/tags/昇腾/">昇腾</a> 、 <a href="/tags/推理/">推理</a>  </p> <h1 class="post-title">昇腾 Qwen3.5-122B 优化方案</h1> </header>  <div class="prose"> <details class="chapter-menu" id="文档"> <summary>本文目录 <span>共 7 节</span></summary> <nav aria-label="章节目录"> <a href="#00-overview"><span>01</span>模型、部署与调优结果</a> <a href="#key-optimizations"><span>02</span>五项关键优化</a> <a href="#11-layerwise-cpcd"><span>03</span>分层传输与先 P 后 D 调度</a> <a href="#12-kv-batch-sync"><span>04</span>KV Cache 批量传输</a> <a href="#07-fine-grained-apc"><span>05</span>细粒度 APC 与混合架构页对齐</a> <a href="#08-prefill-inductor"><span>06</span>Prefill Inductor 图级编译优化</a> <a href="#14-mtp-zero-bubble"><span>07</span>MTP 零气泡的实现</a>  </nav> </details> <p>Qwen3.5-122B 在昇腾上的调优主要围绕两个问题展开。首个 token 要等多久？进入 Decode 后，每生成一个 token 又要等多久？</p>
+<p>先看部署和整体结果，再拆解调度、KV 传输、前缀复用、图编译和投机解码五项优化。表中优化前后分别采用定长和不定长负载，解读收益时需要考虑这一差异。</p> <section class="chapter" aria-labelledby="00-overview"> <h2 id="00-overview"><span aria-hidden="true">01</span>模型、部署与调优结果</h2> <h3 id="00-overview--调优结果">调优结果</h3>
+<p>纯文本（Qwen3.5-122B-A10B-w8a8）：</p>
 <table>
+<thead>
+<tr>
+<th>指标</th>
+<th>优化前（定长）</th>
+<th>优化后（不定长）</th>
+<th>提升</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>P50-TTFT</td>
+<td>2293 ms</td>
+<td>405 ms</td>
+<td>82.3%↓</td>
+</tr>
+<tr>
+<td>AVG TPOT</td>
+<td>21 ms</td>
+<td>14 ms</td>
+<td>33.3%↓</td>
+</tr>
+<tr>
+<td>单卡 QPS</td>
+<td>0.022</td>
+<td>0.57</td>
+<td>2491%↑</td>
+</tr>
+</tbody>
+</table>
+<p>多模态：</p>
+<table>
+<thead>
+<tr>
+<th>指标</th>
+<th>优化前（定长）</th>
+<th>优化后（不定长）</th>
+<th>提升</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>P50-TTFT</td>
+<td>876 ms</td>
+<td>575 ms（含图片下载 ~30ms）</td>
+<td>34.4%↓</td>
+</tr>
+<tr>
+<td>P50-TPOT</td>
+<td>21 ms</td>
+<td>14.5 ms</td>
+<td>31.0%↓</td>
+</tr>
+<tr>
+<td>单卡 QPS</td>
+<td>&#x3C; 0.1</td>
+<td>0.425</td>
+<td>325%↑</td>
+</tr>
+</tbody>
+</table>
+<h3 id="00-overview--模型架构里必须记住的约束">模型架构里必须记住的约束</h3>
+<p>混合架构：122.1B 总参 / 10B 激活；语言主干 48 层，按 <code>[L,L,L,F]×12</code>：每 3 层 Gated DeltaNet（线性注意力）接 1 层 Gated GQA（全注意力）；全层 MoE（256 专家 / top-8）；另有 1 层 MTP + 27 层 ViT。</p>
+<p>和优化直接相关的点：</p>
+<ul>
+<li><strong>两类状态物理页必须对齐</strong>：Full Attention 用分页 KV Cache，GDN/Mamba 用 SSM 递归状态（conv + recurrent）。APC 的 <code>block_size</code> 被这套对齐锁死 → 细粒度 APC。</li>
+<li><strong>GQA 极瘦</strong>：32 Q 头 / 2 KV 头，<code>head_dim=256</code>。</li>
+<li><strong>线性注意力头</strong>：<code>linear_num_key_heads=16</code>，<code>linear_num_value_heads=64</code>，<code>linear_*_head_dim=128</code>，Conv1D kernel=4。这些 kernel 就是 AscendC 重写对象。</li>
+<li><strong>MTP</strong>：draft 头 1 层，投机解码。argmax 前移、MTP 图级编译、零气泡都挂在这里。</li>
+<li><strong>Gemma-style RMSNorm + MRoPE 3D</strong>：融合算子（<code>split_rmsnorm_mrope_gate</code> 等）的来源。</li>
+<li><strong>原生 VL</strong>：ViT 27 层 / hidden 1152，视觉 token 进 LLM prefill。</li>
+</ul>
+<h3 id="00-overview--部署">部署</h3>
+<p>权重：w8a8 + GDN 量化权重。PD 分离：</p>
+<table>
+<thead>
+<tr>
+<th>场景</th>
+<th>形态</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>纯文本</td>
+<td>2P(TP4) 1D(TP4DP4)</td>
+</tr>
+<tr>
+<td>多模态</td>
+<td>6P(TP4) 1D(TP4DP4)</td>
+</tr>
+</tbody>
+</table>
+<p>第二阶段为了更高 QPS，SLO 从纯文本 TTFT 300ms 放到 500ms，部署从 TP8 改成 TP4。这个改动直接把 APC 粒度打坏，逼出细粒度 APC。</p>
+<h3 id="00-overview--沿生命周期的三条瓶颈">沿生命周期的三条瓶颈</h3>
+<pre class="astro-code astro-code-themes github-light github-dark-dimmed" style="background-color:#fff;--shiki-dark-bg:#22272e;color:#24292e;--shiki-dark:#adbac7; overflow-x: auto;" tabindex="0" data-language="text"><code><span class="line"><span>图片处理 ──► Prefill ──► KV 传输 / Decode</span></span>
+<span class="line"><span>   │              │              │</span></span>
+<span class="line"><span>   │              │              ├ 先 D 后 P：等上一轮、双份预处理、丢掉 P 首 token、TTFT 走 Decode</span></span>
+<span class="line"><span>   │              │              ├ 逐层 sync 4ms</span></span>
+<span class="line"><span>   │              │              ├ MTP 同步气泡 5ms+（0.19 零气泡未完全使能）</span></span>
+<span class="line"><span>   │              │              └ 调度粒度过粗</span></span>
+<span class="line"><span>   │              ├ 混合架构 kernel 吃不满 A3</span></span>
+<span class="line"><span>   │              ├ 动态 shape 静态图无法复用</span></span>
+<span class="line"><span>   │              └ MoE 通信</span></span>
+<span class="line"><span>   ├ API Server 上 HF 预处理太重</span></span>
+<span class="line"><span>   └ 视觉 token 太多</span></span></code></pre>
+<h3 id="00-overview--优化时间线识别顺序比清单更重要">优化时间线（识别顺序比清单更重要）</h3>
+<table>
+<thead>
+<tr>
+<th>阶段</th>
+<th>识别出的问题</th>
+<th>做了什么</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>一</td>
+<td>开箱不适配</td>
+<td>vllm-ascend 0.18 基础适配：GDN 量化、MoE 改 ReduceScatter、Turing AscendC、APC 适配</td>
+</tr>
+<tr>
+<td>二</td>
+<td>客户要更高 QPS；SLO 300→500ms</td>
+<td>TP8→TP4；发现 APC 不适配 → 细粒度 APC；升 0.19，补零气泡使能；识别 ZMQ 复用、batch KV、fastokens</td>
+</tr>
+<tr>
+<td>三</td>
+<td>重心转多模态</td>
+<td>预处理三次下沉（80ms+）；数据分布变了再做视觉 token 稀疏化（40ms+）</td>
+</tr>
+<tr>
+<td>四</td>
+<td>长期稳定</td>
+<td>绑核、GIL 等（原文本节未给出）</td>
+</tr>
+</tbody>
+</table>
+<h3 id="00-overview--13-项在链路上的位置">13 项在链路上的位置</h3>
+<pre class="astro-code astro-code-themes github-light github-dark-dimmed" style="background-color:#fff;--shiki-dark-bg:#22272e;color:#24292e;--shiki-dark:#adbac7; overflow-x: auto;" tabindex="0" data-language="text"><code><span class="line"><span>RouteServer:  ① 先 P 后 D 分层传输    ⑬ SLO 预测调度</span></span>
+<span class="line"><span>API Server:   ②③ 首 token / 分词相关（fastokens 等）</span></span>
+<span class="line"><span>MM Worker:    ④ 视觉 token 稀疏化     ⑤ 预处理下沉     ⑥ ViT 融合</span></span>
+<span class="line"><span>Prefill:      ⑦ fastokens（编码）     ⑧ Inductor 图级编译  细粒度 APC</span></span>
+<span class="line"><span>P/D 间:       ⑨ MoE AllGather+ReduceScatter</span></span>
+<span class="line"><span>Decode:       ⑩ MTP 零气泡            ⑪ ArgMax 前移     ⑫ AscendC</span></span></code></pre>
+<p>编号按原文全景图。</p>
+<p>下文将逐项介绍<a href="#key-optimizations">五项关键优化</a>。</p>
+<h3 id="00-overview--其他优化只在总览">其他优化（只在总览）</h3>
+<table>
+<thead>
+<tr>
+<th>特性</th>
+<th>一句话</th>
+<th>原文收益</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>图片预处理下沉 Worker</td>
+<td>API Server 模块计时后，下载直写 + HF 预处理下到多进程 Worker，避开 GIL 和 shm</td>
+<td>TTFT ↓ 80ms+</td>
+</tr>
+<tr>
+<td>视觉 token 稀疏化</td>
+<td>API 读文件头虚算 <code>grid_thw</code>，Worker 按同一 <code>PHASE3_IMAGE_SCALE</code> resize</td>
+<td>TTFT ↓ 40ms+</td>
+</tr>
+<tr>
+<td>AscendC 算子</td>
+<td>Triton 吃不满 A3，GDN/Conv1D/RMSNorm 等用 AscendC 重写、融合</td>
+<td>整体 ↓ 120ms+</td>
+</tr>
+<tr>
+<td>ViT 算子融合</td>
+<td>RoPE+Attention、Add+LN、跨层 Add-Norm1 融合</td>
+<td>TTFT ↓ 10ms+</td>
+</tr>
+<tr>
+<td>MoE AllGather+ReduceScatter</td>
+<td>TP4EP4、<code>top_k=8</code> 时替换 AlltoAll；仅 P 侧 DP=1</td>
+<td>TTFT ↓ 15ms</td>
+</tr>
+<tr>
+<td>ArgMax 前移</td>
+<td>MTP draft 先局部 argmax 再 AllGather token_id</td>
+<td>计算量缩 1/TP，通信从 hidden 降到 id</td>
+</tr>
+<tr>
+<td>fastokens</td>
+<td>编码换 Rust BPE，解码仍回 HF</td>
+<td>TTFT ↓ 20ms</td>
+</tr>
+<tr>
+<td>SLO 预测调度</td>
+<td>预测器 + Slack 组 batch + RS 按完成度衰减负载</td>
+<td>vs 最小请求数：P95/P99 TTFT ↓ 16.4%/28.4%</td>
+</tr>
+<tr>
+<td>ZMQ 控制面</td>
+<td>热路径 log 降级 + socket 池化（原文后半截断）</td>
+<td>未给量化收益</td>
+</tr>
+<tr>
+<td>绑核 / GIL</td>
+<td>第四阶段稳定性（原文本节未展开）</td>
+<td>—</td>
+</tr>
+</tbody>
+</table> </section><section class="chapter" aria-labelledby="key-optimizations"> <h2 id="key-optimizations"><span aria-hidden="true">02</span>五项关键优化</h2> <table>
 <thead>
 <tr>
 <th>#</th>
 <th>优化</th>
-<th>收益</th>
-<th>细稿</th>
+<th>改的是什么</th>
+<th>原文收益</th>
 </tr>
 </thead>
 <tbody>
 <tr>
 <td>1</td>
-<td>先 P 后 D 调度</td>
+<td><a href="#key-optimizations--1-%E5%85%88-p-%E5%90%8E-d-%E8%B0%83%E5%BA%A6">先 P 后 D 调度</a></td>
+<td>首 token 从哪条路径出</td>
 <td>单并发 TTFT ↓ 70ms+；纯文本再降 20ms+</td>
-<td><a href="/posts/ascend-qwen35-122b-opt-11-layerwise-cpcd/">11-layerwise-cpcd.md</a></td>
 </tr>
 <tr>
 <td>2</td>
-<td>KV batch sync</td>
+<td><a href="#key-optimizations--2-kv-batch-sync">KV batch sync</a></td>
+<td>每层 KV 同步粒度</td>
 <td>TTFT 606→531ms（↓75ms）</td>
-<td><a href="/posts/ascend-qwen35-122b-opt-12-kv-batch-sync/">12-kv-batch-sync.md</a></td>
 </tr>
 <tr>
 <td>3</td>
-<td>细粒度 APC</td>
+<td><a href="#key-optimizations--3-%E7%BB%86%E7%B2%92%E5%BA%A6-apc">细粒度 APC</a></td>
+<td>Hybrid 页对齐下的前缀命中粒度</td>
 <td>TTFT ↓ 10ms+（TP4，前缀命中 1k）</td>
-<td><a href="/posts/ascend-qwen35-122b-opt-07-fine-grained-apc/">07-fine-grained-apc.md</a></td>
 </tr>
 <tr>
 <td>4</td>
-<td>Prefill Inductor 图级编译优化</td>
+<td><a href="#key-optimizations--4-prefill-inductor-%E5%9B%BE%E7%BA%A7%E7%BC%96%E8%AF%91%E4%BC%98%E5%8C%96">Prefill Inductor 图级编译优化</a></td>
+<td>Prefill 编译路径</td>
 <td>不定长并发 TTFT ↓ 10ms+</td>
-<td><a href="/posts/ascend-qwen35-122b-opt-08-prefill-inductor/">08-prefill-inductor.md</a></td>
 </tr>
 <tr>
 <td>5</td>
-<td>MTP 零气泡</td>
-<td>同步气泡 5ms+→~1ms，TPOT ↓ 1ms+</td>
-<td><a href="/posts/ascend-qwen35-122b-opt-14-mtp-zero-bubble/">14-mtp-zero-bubble.md</a></td>
+<td><a href="#key-optimizations--5-mtp-%E9%9B%B6%E6%B0%94%E6%B3%A1">MTP 零气泡</a></td>
+<td>Decode 投机解码同步气泡</td>
+<td>气泡 5ms+→~1ms，TPOT ↓ 1ms+</td>
 </tr>
 </tbody>
-</table> </div> </article>  </main> <footer class="site-footer">© 2026 caocheng</footer> </div> <script>
+</table>
+<hr>
+<h3 id="key-optimizations--1-先-p-后-d-调度">1. 先 P 后 D 调度</h3>
+<p>社区默认是 <strong>先 D 后 P + 分层传输</strong>：Decode 收端 meta 先备好，Prefill 才跑；回给客户端的首 token 来自 Decode。</p>
+<h4 id="key-optimizations--问题怎么识别">问题怎么识别</h4>
+<p>把社区时序摊开，TTFT 上有四段不该在「出第一个 token」里的工作：</p>
+<table>
+<thead>
+<tr>
+<th>社区步骤</th>
+<th>识别出的问题</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>预处理 + 调度必须等上一轮模型执行完</td>
+<td>调度串行</td>
+</tr>
+<tr>
+<td>先发 transfer meta：<code>D.scheduler → RS → P.worker</code></td>
+<td>Prefill 被 D 的地址/meta 堵住</td>
+</tr>
+<tr>
+<td>P 再做一遍预处理，再调度，再 prefill</td>
+<td>预处理做了两次</td>
+</tr>
+<tr>
+<td>P 传完 KV <strong>丢掉自己算出的首 token</strong>，Decode 再产一个回客户端</td>
+<td>TTFT 里含一次 Decode；P 的首 token 白算</td>
+</tr>
+</tbody>
+</table>
+<p>瓶颈不是 KV 带宽，是 <strong>首 token 被焊在 Decode 启动之后</strong>。多模态还要加图预处理，这条链会把后续优化空间堵死。所以必须改调度顺序，不能只调传输。</p>
+<h4 id="key-optimizations--具体怎么改实现">具体怎么改实现</h4>
+<p>把路径拆成两条：首 token 只走 Prefill；KV / meta 异步交给 Decode。</p>
+<p><strong>TTFT（不经过 Decode）</strong></p>
+<pre class="astro-code astro-code-themes github-light github-dark-dimmed" style="background-color:#fff;--shiki-dark-bg:#22272e;color:#24292e;--shiki-dark:#adbac7; overflow-x: auto;" tabindex="0" data-language="text"><code><span class="line"><span>请求 → RS → 预处理 → 调度 → prefill</span></span>
+<span class="line"><span>     → P 的 API Server 回首 token 给 RS → 客户端</span></span></code></pre>
+<p><strong>KV 与 Decode（不挡回包）</strong></p>
+<pre class="astro-code astro-code-themes github-light github-dark-dimmed" style="background-color:#fff;--shiki-dark-bg:#22272e;color:#24292e;--shiki-dark:#adbac7; overflow-x: auto;" tabindex="0" data-language="text"><code><span class="line"><span>prefill 完成后：KV 传输 与 meta 同步异步执行</span></span>
+<span class="line"><span>D 拉完 cache → decode 后续 token</span></span></code></pre>
+<p>配置：<code>VLLM_ASCEND_ENABLE_TRANSFER_MM_FEATURES=1</code>，RS <code>--infer-mode Layerwise-CPCD</code>。P 预处理完成后仍可通过 <code>/v1/metaserver</code> 带 <code>kv_transfer_params</code> 去调度 D，但 <strong>等 D 不再挡首 token</strong>。现场还把「prefill 执行」和「等 decode KV 地址」彻底异步，并改了 PD 配比。</p>
+<table>
+<thead>
+<tr>
+<th></th>
+<th>先 D 后 P</th>
+<th>先 P 后 D</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>谁先握手</td>
+<td>D 先发 meta 到 P</td>
+<td>P 先跑</td>
+</tr>
+<tr>
+<td>预处理</td>
+<td>RS 一次 + P 再一次</td>
+<td>一次</td>
+</tr>
+<tr>
+<td>首 token</td>
+<td>Decode 现算；P 的丢掉</td>
+<td>P 直接回客户端</td>
+</tr>
+<tr>
+<td>TTFT 含不含 Decode</td>
+<td>含</td>
+<td>不含</td>
+</tr>
+</tbody>
+</table>
+<hr>
+<h3 id="key-optimizations--2-kv-batch-sync">2. KV batch sync</h3>
+<p>先 P 后 D 之后，KV 仍按层传：每层 forward 完立刻传，和计算共用 NPU stream。</p>
+<h4 id="key-optimizations--问题怎么识别-1">问题怎么识别</h4>
+<p>对齐用 <code>Event::record</code> → <code>Event::sync</code>。profiling 对上的不是拷贝慢，是同步太细：</p>
+<ul>
+<li>每次 <code>aclrtSynchronizeEvent</code> 约 <strong>4ms</strong></li>
+<li>卡住后续 kernel 下发</li>
+<li><strong>record→record 的 enqueue 间隙占 84.4%</strong></li>
+</ul>
+<p>48 层每层 sync 一次，光同步墙钟就不可接受。问题定义成 <strong>同步粒度</strong>，不是传输协议。</p>
+<h4 id="key-optimizations--具体怎么改实现-1">具体怎么改实现</h4>
+<p>Prefill 侧加 KV buffer：</p>
+<ol>
+<li>每层 forward 后把 KV 写入 buffer，<strong>立刻返回</strong>，本层不做 <code>Event::sync</code></li>
+<li>每 N 层才 sync 一次，再 <code>batch_transfer_sync_write</code> 一次送出 N 层</li>
+</ol>
+<pre class="astro-code astro-code-themes github-light github-dark-dimmed" style="background-color:#fff;--shiki-dark-bg:#22272e;color:#24292e;--shiki-dark:#adbac7; overflow-x: auto;" tabindex="0" data-language="text"><code><span class="line"><span>改前: layer_i compute → record → sync(4ms) → transfer → layer_{i+1}</span></span>
+<span class="line"><span>改后: layer_i compute → write buffer → layer_{i+1}  …  每 N 层才 sync + batch write</span></span></code></pre>
+<p>开关：<code>VLLM_CLOUD_KV_BATCH_SIZE</code>，默认 0=禁用。N 越大，下发越连，buffer 越大，D 侧看到 KV 的窗口越粗。不定长并发（2P1D，P: tp4dp1，D: tp4dp4，均长 8k）TTFT 606→531ms。</p>
+<p>和先 P 后 D 正交：那条改谁先跑、首 token 从谁出；这条改每层 sync 次数。</p>
+<p><code>Event.synchronize</code> 等的是<strong>本卡这层 KV 写完</strong>（RDMA 可以读了），不是对端收到。开源对照：vllm-ascend <code>mooncake_layerwise_connector.py</code> 已经是「计算只 <code>Event.record</code>、发送线程再 <code>synchronize</code> + <code>batch_transfer_sync_write</code>」，但 batch 单位仍是一层。<code>VLLM_CLOUD_KV_BATCH_SIZE</code> 开源搜不到。见 <a href="#12-kv-batch-sync">KV Cache 批量传输</a>。</p>
+<hr>
+<h3 id="key-optimizations--3-细粒度-apc">3. 细粒度 APC</h3>
+<p>Qwen3.5 是 Hybrid：12 层 Full Attention 用分页 KV，36 层 GDN 用 SSM 状态。APC 要求两类 block 对齐到同一物理页。</p>
+<h4 id="key-optimizations--问题怎么识别-2">问题怎么识别</h4>
+<p>命中的最小前缀长度 ≈ <code>block_size</code>，而 <code>block_size</code> 被页对齐锁死：</p>
+<pre class="astro-code astro-code-themes github-light github-dark-dimmed" style="background-color:#fff;--shiki-dark-bg:#22272e;color:#24292e;--shiki-dark:#adbac7; overflow-x: auto;" tabindex="0" data-language="text"><code><span class="line"><span>attn_single_token_k_page_size × attn_block_size == ssm_block_page_size</span></span>
+<span class="line"><span></span></span>
+<span class="line"><span>block_size = cdiv(ssm_block_page_size,</span></span>
+<span class="line"><span>                  kernel_block_size × attn_single_token_k_page_size)</span></span></code></pre>
+<p><code>attn_single_token_k_page_size</code> 由模型参数决定，不能改。第二阶段为了 QPS，部署从 <strong>TP8 改到 TP4</strong> 后：</p>
+<ul>
+<li>单卡 SSM/KV 布局变了</li>
+<li>TP=4 算出 <code>block_size = 2048</code></li>
+<li>前缀不到 2048 token 就不可能命中 → APC 形同虚设</li>
+<li>TP8 上还能用的 APC，在 TP4 上直接不适配</li>
+</ul>
+<p>这是改 TP 连带打出来的，不是一开始就做细粒度。</p>
+<h4 id="key-optimizations--具体怎么改实现-2">具体怎么改实现</h4>
+<p>不改注意力，不改 SSM 真页。人为把 attn 侧单 token 页 <strong>记账放大</strong>：</p>
+<pre class="astro-code astro-code-themes github-light github-dark-dimmed" style="background-color:#fff;--shiki-dark-bg:#22272e;color:#24292e;--shiki-dark:#adbac7; overflow-x: auto;" tabindex="0" data-language="text"><code><span class="line"><span>pad_factor = N</span></span>
+<span class="line"><span>attn_single_token_k_page_size' = attn_single_token_k_page_size × N</span></span>
+<span class="line"><span>block_size' = block_size / N</span></span></code></pre>
+<p>N=2：block 2048→1024，最小可共享前缀减半。实现上是多分配「空洞」KV 页，以显存换粒度。<code>PAD_FACTOR=2</code> 时 KV 显存大约浪费一半。</p>
+<p>开关：<code>VLLM_ASCEND_KV_CACHE_PAD_FACTOR</code>，默认 1。对所有 Hybrid（Attention + Mamba/GDN）通用。收益：TP4、前缀命中 1k 时 TTFT ↓ 10ms+。</p>
+<hr>
+<h3 id="key-optimizations--4-prefill-inductor-图级编译优化">4. Prefill Inductor 图级编译优化</h3>
+<p>Inductor 是 <code>torch.compile</code> 默认的图编译后端：Dynamo 收成 FX 图之后，在图上做融合、调度、lowering。不是 ACLGraph 那种把已下发算子录下来回放。GPU 上常出 Triton kernel；这里用 <code>torch_npu._inductor</code>，走 NPU 原生算子。叫「图级编译优化」，不叫「入图」——后者容易听成录进回放图。优化在编译期做完，运行期只跑产物。</p>
+<p>动态 shape 捕获是 Dynamo 的事：会变的维收成符号 <code>s0</code>，不焊死本次 token 数；Inductor 编一次，运行时再代入。固定 shape 是 ACLGraph 回放的要求；Inductor 是 codegen，结构固定、长度当参数。不要求每个 NPU 算子另做动态版——自己生成的 kernel 自带 <code>s0</code>，库算子大多本来就吃运行时 dim。融合少下发、动态 shape 当参数，是两件正交的事。关掉 Triton 改调 NPU 原算子时，消冗余和 buffer reuse 还在，逐点融合那档 host 收益会薄。细稿：<a href="#08-prefill-inductor">Prefill Inductor 图级编译优化</a>。</p>
+<p>Prefill 动态 shape 从几十到几十万，静态图编译产物复用不上。</p>
+<h4 id="key-optimizations--问题怎么识别-3">问题怎么识别</h4>
+<p>先试社区 <strong>Piecewise ACLGraph</strong>，两条都失败：</p>
+<ol>
+<li><strong>分档盖不住业务</strong>。bucket 有限（当时提到 8192）。XHS 不定长大量 miss 档位，编译产物复用不上，还多付编译税，实测无收益。</li>
+<li><strong>ACLGraph 和通信重叠打架，服务直接崩</strong>。ACLGraph 要求算子同一 NPU stream 顺序执行；<code>TASK_QUEUE_ENABLE=2</code>（二级流水）让 HCCL 和计算不同 stream overlap → stream 语义冲突、域错误。</li>
+</ol>
+<p>要换一条：能吃动态 shape，又不和多 stream 通信重叠冲突。</p>
+<h4 id="key-optimizations--具体怎么改实现-3">具体怎么改实现</h4>
+<p>Prefill（主模型 + MTP）改 <code>torch.compile</code> + <code>torch_npu._inductor</code>，管线：Dynamo → VllmBackend → Inductor → NPU 算子，替代 ACLGraph。</p>
+<table>
+<thead>
+<tr>
+<th>点</th>
+<th>做法</th>
+<th>为什么</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>管线复用</td>
+<td>复用 GPU 侧 vLLM 编译管线，只换 NPU backend</td>
+<td>少写一套</td>
+</tr>
+<tr>
+<td><code>fullgraph=True</code></td>
+<td>禁止 graph break</td>
+<td>整条 forward 都在图里才融得满</td>
+</tr>
+<tr>
+<td>反函数化</td>
+<td>对 <code>atb._npu_reshape_and_cache</code>、<code>atb._npu_rotary_embedding</code> 等还原原地写</td>
+<td>编译后 KV/RoPE 语义和 eager 一致</td>
+</tr>
+<tr>
+<td>禁用 Triton</td>
+<td><code>TORCHINDUCTOR_DISABLE_TRITON=1</code>，lowering 走 AscendKernel</td>
+<td>不要再生成 Triton kernel</td>
+</tr>
+<tr>
+<td>Buffer</td>
+<td><code>allow_buffer_reuse=True</code>；关掉 <code>reorder_for_locality</code> / <code>reorder_for_peak_memory</code></td>
+<td>NPU 上那些重排不兼容</td>
+</tr>
+<tr>
+<td>缓存</td>
+<td><code>TORCHINDUCTOR_CACHE_DIR</code></td>
+<td>重启不重编译</td>
+</tr>
+</tbody>
+</table>
+<p>开启：删 <code>--enforce-eager</code>；<code>--additional-config '{"ascend_turbo_graph_config":{"enabled":true}}'</code>；MTP 去掉 <code>speculative_config.enforce_eager: true</code>。不定长并发 TTFT ↓ 10ms+，短序列更明显。</p>
+<hr>
+<h3 id="key-optimizations--5-mtp-零气泡">5. MTP 零气泡</h3>
+<p>社区主干 <a href="https://github.com/vllm-project/vllm/pull/32951">vllm#32951</a>，昇腾移植 <a href="https://github.com/vllm-project/vllm-ascend/pull/7640">vllm-ascend#7640</a>。带代码和流程图的社区实现见 <a href="#14-mtp-zero-bubble">MTP 零气泡的实现</a>。</p>
+<h4 id="key-optimizations--问题怎么识别-4">问题怎么识别</h4>
+<p>传统投机解码每 step 要把 <code>num_accepted_tokens</code>、<code>num_computed_tokens</code> <strong>从设备同步回 CPU</strong>，CPU 改状态、组下一拍 input，NPU 才能启动。profiling 上每个 Decode step 有 <strong>5ms+</strong> 空闲。</p>
+<p>0.19.rc1 社区已有零气泡，但 <code>platform.py</code> 在「投机解码 + async」上会关掉 async——当时 Ascend 还没有设备侧 <code>num_computed_tokens</code> 修正，硬开会精度发散。所以升级本身不亮，要补修正并去掉禁令。</p>
+<h4 id="key-optimizations--具体怎么改实现-4">具体怎么改实现</h4>
+<p><strong>乐观假设 + 异步执行 + 设备端修正</strong>。CPU 先当「上一轮 draft 全接受」往下走，对错在 NPU 上改，不把计数拉回 CPU 再开下一拍。</p>
+<pre class="astro-code astro-code-themes github-light github-dark-dimmed" style="background-color:#fff;--shiki-dark-bg:#22272e;color:#24292e;--shiki-dark:#adbac7; overflow-x: auto;" tabindex="0" data-language="text"><code><span class="line"><span>改前: sample → D2H sync(accepted) → CPU 改状态 → 才能 launch 下一拍</span></span>
+<span class="line"><span>改后: sample → valid_count 留在设备</span></span>
+<span class="line"><span>      下一拍 CPU 按全接受 prepare/launch</span></span>
+<span class="line"><span>      NPU: num_computed = prev_gpu + valid_count（新请求走 CPU 值）</span></span>
+<span class="line"><span>      rejected = prev_drafts + 1 - valid_count</span></span></code></pre>
+<p>设备 kernel：<code>update_num_computed_tokens_for_batch_change</code>。CPU 乐观长度用 <code>correct_optimistic_seq_lens_cpu</code> 按同一式子减回（昇腾 attention 要 CPU <code>seq_lens</code>）。本项目开关 <code>ENABLE_ZERO_BUBBLE=1</code>；社区是 <code>--async-scheduling</code> + MTP spec config。</p>
+<p>气泡 5ms+ → ~1ms，TPOT ↓ 1ms+。对所有 MTP 投机解码通用。</p>
+<hr>
+<h3 id="key-optimizations--五项怎么串在一条链上">五项怎么串在一条链上</h3>
+<pre class="astro-code astro-code-themes github-light github-dark-dimmed" style="background-color:#fff;--shiki-dark-bg:#22272e;color:#24292e;--shiki-dark:#adbac7; overflow-x: auto;" tabindex="0" data-language="text"><code><span class="line"><span>请求 → RS 按「先 P 后 D」调度</span></span>
+<span class="line"><span>        │</span></span>
+<span class="line"><span>        ├─ Prefill：Inductor 图级编译把动态 shape 编进图</span></span>
+<span class="line"><span>        │           细粒度 APC 让 TP4 下前缀能命中</span></span>
+<span class="line"><span>        │           算出首 token 直接回客户端     ← TTFT</span></span>
+<span class="line"><span>        │</span></span>
+<span class="line"><span>        ├─ P→D：KV 不再每层 sync，按 N 层 batch 传</span></span>
+<span class="line"><span>        │</span></span>
+<span class="line"><span>        └─ Decode：拉完 KV 后接后续 token</span></span>
+<span class="line"><span>                   MTP 零气泡把投机解码同步税压到 ~1ms  ← TPOT</span></span></code></pre>
+<p>先 P 后 D 决定首 token 还在不在 Decode 上；batch sync 决定 KV 传的时候算不算得动；APC / Inductor 决定 Prefill 本身快不快、前缀能不能复用；零气泡决定 Decode 每步还被同步卡住多少。</p> </section><section class="chapter" aria-labelledby="11-layerwise-cpcd"> <h2 id="11-layerwise-cpcd"><span aria-hidden="true">03</span>分层传输与先 P 后 D 调度</h2> <ul>
+<li>链路：RouteServer ↔ Prefill ↔ Decode 的调度顺序、meta 握手、首 token 回包</li>
+<li>收益：单并发 TTFT ↓ 70ms+；适配后 PD 配比调整 + P 执行与等 D 地址异步化，纯文本再降 20ms+</li>
+<li>配置：<code>VLLM_ASCEND_ENABLE_TRANSFER_MM_FEATURES=1</code>；RS <code>--infer-mode Layerwise-CPCD</code></li>
+</ul>
+<p>社区原方案是 <strong>先 D 后 P</strong>：先把 Decode 收端 meta 备好，Prefill 才跑；<strong>回给客户端的首 token 来自 Decode</strong>。优化后拆成两条并行路径：首 token 只走 Prefill，KV/meta 异步交给 Decode。</p>
+<h3 id="11-layerwise-cpcd--问题怎么识别">问题怎么识别</h3>
+<p>对照社区时序，TTFT 关键路径上有四段不该在「出第一个 token」里的工作：</p>
+<table>
+<thead>
+<tr>
+<th>社区步骤</th>
+<th>识别出的问题</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>预处理 + 调度必须等上一轮请求的模型执行完成</td>
+<td>调度串行，上一请求还在跑，下一请求进不了调度</td>
+</tr>
+<tr>
+<td>先发 transfer meta：<code>D.scheduler → RS → P.worker</code></td>
+<td>Prefill 启动被 D 侧地址/meta 堵住</td>
+</tr>
+<tr>
+<td>P 侧再做一遍预处理，再调度，再 prefill</td>
+<td>预处理做了两次</td>
+</tr>
+<tr>
+<td>P 把 KV 传给 D，<strong>丢掉 P 算出的首 token</strong>；Decode 再产首 token 回客户端</td>
+<td>TTFT 包含一次 Decode；P 的首 token 白算</td>
+</tr>
+</tbody>
+</table>
+<p>所以瓶颈不是 KV 带宽，是 <strong>首 token 被绑在 Decode 启动之后</strong>。多模态还要加图预处理，先 D 后 P 会把「等 D + 双份预处理 + 丢首 token」和更重的 P 焊死，后面没法继续叠优化。</p>
+<h3 id="11-layerwise-cpcd--社区方案先-d-后-p">社区方案：先 D 后 P</h3>
+<pre class="astro-code astro-code-themes github-light github-dark-dimmed" style="background-color:#fff;--shiki-dark-bg:#22272e;color:#24292e;--shiki-dark:#adbac7; overflow-x: auto;" tabindex="0" data-language="text"><code><span class="line"><span>1. 推理请求 → Route Server</span></span>
+<span class="line"><span></span></span>
+<span class="line"><span>2. 推理请求预处理（图片预处理、tokenizer 等）</span></span>
+<span class="line"><span>   请求调度</span></span>
+<span class="line"><span>   ※ 必须等待上一轮请求的模型执行完成，才能进入本轮调度</span></span>
+<span class="line"><span></span></span>
+<span class="line"><span>3. 发送 transfer meta</span></span>
+<span class="line"><span>   D.scheduler → RS → P.worker</span></span>
+<span class="line"><span>   （Decode 收端信息先到位，Prefill 才能继续）</span></span>
+<span class="line"><span></span></span>
+<span class="line"><span>4. P 侧再次推理请求预处理</span></span>
+<span class="line"><span>   请求调度</span></span>
+<span class="line"><span>   执行 prefill</span></span>
+<span class="line"><span></span></span>
+<span class="line"><span>5. P 向 D 传输 KV Cache</span></span>
+<span class="line"><span>   丢掉 P 侧首 token</span></span>
+<span class="line"><span></span></span>
+<span class="line"><span>6. 执行 Decode，产生首 token，返回客户端</span></span></code></pre>
+<pre class="mermaid">sequenceDiagram
+    participant C as Client
+    participant RS as Route Server
+    participant D as Decode
+    participant P as Prefill
+
+    C->>RS: 推理请求
+    Note over RS: 预处理（图、tokenizer）
+    Note over RS: 等上一轮模型执行完才能调度
+    D->>RS: transfer meta
+    RS->>P: meta 转到 P.worker
+    Note over P: 再次预处理 + 调度 + prefill
+    P->>D: 传 KV Cache
+    Note over P: 丢掉首 token
+    D->>C: Decode 产生首 token</pre>
+<p>TTFT 实际串了：等上一轮 → 预处理① → D meta → 预处理② → prefill → KV 传输 → decode 出 token。</p>
+<h3 id="11-layerwise-cpcd--优化方案先-p-后-d">优化方案：先 P 后 D</h3>
+<p>首 token 和 KV/Decode <strong>拆开</strong>。客户端看到的 TTFT 只走上面这条；Decode 只负责后续 token。</p>
+<h4 id="11-layerwise-cpcd--首-token-生成ttft-路径不经过-decode">首 token 生成（TTFT 路径，不经过 Decode）</h4>
+<pre class="astro-code astro-code-themes github-light github-dark-dimmed" style="background-color:#fff;--shiki-dark-bg:#22272e;color:#24292e;--shiki-dark:#adbac7; overflow-x: auto;" tabindex="0" data-language="text"><code><span class="line"><span>1. 推理请求 → Route Server</span></span>
+<span class="line"><span>2. 请求预处理 → 请求调度 → 执行 prefill</span></span>
+<span class="line"><span>3. prefill 完成，返回首 token</span></span>
+<span class="line"><span>   Prefill 模块 API Server → Route Server</span></span>
+<span class="line"><span>4. Route Server → 客户端</span></span></code></pre>
+<h4 id="11-layerwise-cpcd--kv-cache-传输和-decode与首-token-异步">KV Cache 传输和 Decode（与首 token 异步）</h4>
+<pre class="astro-code astro-code-themes github-light github-dark-dimmed" style="background-color:#fff;--shiki-dark-bg:#22272e;color:#24292e;--shiki-dark:#adbac7; overflow-x: auto;" tabindex="0" data-language="text"><code><span class="line"><span>1. 推理请求 → Route Server</span></span>
+<span class="line"><span>2. 请求预处理 → 请求调度 → 执行 prefill</span></span>
+<span class="line"><span>3. prefill 完成，返回首 token（同时进入下面，不阻塞回包）</span></span>
+<span class="line"><span>4. KV Cache 传输 与 meta 信息同步 异步执行</span></span>
+<span class="line"><span>5. D 侧拉取完 cache，开始 decode（后续 token）</span></span></code></pre>
+<pre class="mermaid">sequenceDiagram
+    participant C as Client
+    participant RS as Route Server
+    participant P as Prefill
+    participant D as Decode
+
+    C->>RS: 推理请求
+    RS->>P: 预处理 → 调度 → prefill
+    P-->>RS: 首 token
+    RS-->>C: 首 token（TTFT 到此结束）
+
+    par KV / meta 异步
+        P->>D: KV Cache 传输
+        Note over P,D: meta 同步
+    end
+    D->>D: 拉完 cache 后 decode
+    D-->>C: 后续 token</pre>
+<p>和原文 Layerwise-CPCD 的衔接：RS 仍可在 P 预处理完成后经 <code>/v1/metaserver</code> 带 <code>kv_transfer_params</code> 去调度 D；P 在等 D 地址期间继续异步推理。关键语义是 <strong>等 D 不再挡首 token 回包</strong>，meta/KV 与回包重叠。</p>
+<h3 id="11-layerwise-cpcd--改前改后差在哪">改前改后差在哪</h3>
+<table>
+<thead>
+<tr>
+<th></th>
+<th>先 D 后 P（社区）</th>
+<th>先 P 后 D（本方案）</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>调度何时能进</td>
+<td>等上一轮模型执行完</td>
+<td>预处理完即可进 P 调度</td>
+</tr>
+<tr>
+<td>谁先握手</td>
+<td>D 先发 transfer meta 到 P</td>
+<td>P 先跑；meta/KV 异步</td>
+</tr>
+<tr>
+<td>预处理次数</td>
+<td>RS 一次 + P 再一次</td>
+<td>一次（随 P 执行）</td>
+</tr>
+<tr>
+<td>首 token 从哪来</td>
+<td>Decode 现算；P 的丢掉</td>
+<td>Prefill 直接回 RS→客户端</td>
+</tr>
+<tr>
+<td>TTFT 是否含 Decode</td>
+<td>含：传完 KV 再 decode 出第一个</td>
+<td>不含：D 只接后续 token</td>
+</tr>
+<tr>
+<td>等 KV 地址</td>
+<td>在 P 启动前，全同步</td>
+<td>不挡首 token；与传输异步</td>
+</tr>
+</tbody>
+</table>
+<p>现场还改了 PD 配比，并把「prefill 执行」与「等待 decode kvcache 地址」彻底异步，给多模态留出 P 侧先跑图处理和 ViT 的空间。</p>
+<h3 id="11-layerwise-cpcd--学习要点">学习要点</h3>
+<ul>
+<li>识别时把 <strong>首 token 回包路径</strong> 和 <strong>KV 传输路径</strong> 画成两张图。社区方案把它们焊成一条，还会丢掉 P 的首 token。</li>
+<li>实现改动是调度顺序 + 回包归属：RS 模式 <code>Layerwise-CPCD</code>，P 的 API Server 负责首 token，D 只在拉完 cache 后接 decode。</li>
+<li>和 <a href="#12-kv-batch-sync">12</a> 正交：本条改「谁先跑、首 token 从谁出」；那条改每层 <code>Event::sync</code> 粒度。</li>
+</ul> </section><section class="chapter" aria-labelledby="12-kv-batch-sync"> <h2 id="12-kv-batch-sync"><span aria-hidden="true">04</span>KV Cache 批量传输</h2> <ul>
+<li>链路：Prefill 每层 forward 之后 → 把该层 KV 写到 Decode（与计算共享 NPU stream）</li>
+<li>场景：2P1D，P: tp4dp1，D: tp4dp4，输入均长 8k，不定长并发</li>
+<li>收益：TTFT 606ms → 531ms（↓75ms）</li>
+<li>开关：<code>VLLM_CLOUD_KV_BATCH_SIZE</code>，默认 0=禁用；>0 表示一次 sync 覆盖的层数</li>
+</ul>
+<p>开源仓库里<strong>搜不到</strong> <code>VLLM_CLOUD_KV_BATCH_SIZE</code>。下面对照的是社区已经公开的同名原语：<code>Event.record</code> → 发送线程 <code>Event.synchronize</code> → <code>batch_transfer_sync_write</code>。社区粒度是<strong>每层 1 次</strong>，不是每 N 层攒一次。</p>
+<p>主文件：<a href="https://github.com/vllm-project/vllm-ascend/blob/main/vllm_ascend/distributed/kv_transfer/kv_p2p/mooncake_layerwise_connector.py">vllm-ascend <code>mooncake_layerwise_connector.py</code></a>。Attention 侧 hook 在 <a href="https://github.com/vllm-project/vllm-ascend/blob/main/vllm_ascend/attention/utils.py"><code>vllm_ascend/attention/utils.py</code></a>。</p>
+<h3 id="12-kv-batch-sync--问题怎么识别">问题怎么识别</h3>
+<p>分层传输策略：每层 forward 完立刻传 KV，和计算共用 NPU stream，用 <code>Event::record</code> → <code>Event::sync</code> 对齐。</p>
+<p>profiling 结论：</p>
+<ul>
+<li>每次 <code>aclrtSynchronizeEvent</code> 约 <strong>4ms</strong></li>
+<li>阻塞后续 kernel 下发</li>
+<li><strong>record→record 的 enqueue 间隙占 84.4%</strong> —— 大头不是 DMA 拷贝，是同步把 launch 管道掐断</li>
+</ul>
+<p>48 层满同步的话，光 sync 墙钟就不可接受。所以问题定义为 <strong>同步粒度太细</strong>，不是传输协议太慢。</p>
+<h3 id="12-kv-batch-sync--sync-该怎么理解">sync 该怎么理解</h3>
+<p>名字里有两个「sync」，不是一回事。</p>
+<p><strong><code>Event.record()</code></strong>：在计算 stream 上钉一个章，意思是「stream 执行到这里时，章被盖上」。CPU 立刻返回，NPU 还在往后算。每层都可以 record，本身几乎不挡人。</p>
+<p><strong><code>Event.synchronize()</code> / <code>aclrtSynchronizeEvent</code>（这里说的 sync）</strong>：CPU <strong>坐等这枚章被盖上</strong>。章一盖上，说明 record 之前、同一条 stream 上的 kernel 都算完了——对本路径就是「这层 paged KV 已经写进显存，RDMA 可以读」。</p>
+<p>它<strong>不是</strong>：</p>
+<ul>
+<li>等 Decode 收到了</li>
+<li>等发送线程和计算线程握手</li>
+<li>等网络 ACK</li>
+</ul>
+<p>发送线程调用 <code>wait_event.synchronize()</code>，语义只是：<strong>在确认本卡这层 KV 写完之前，不准发起 <code>batch_transfer_sync_write</code></strong>。否则 DMA 会读到旧数据。</p>
+<p><code>batch_transfer_sync_write</code> 名字里的 sync 是另一件事：这次 RDMA 提交在引擎返回前会卡住调用方。优化砍的是前面那个 <strong>Event sync</strong>，不是改 RDMA 协议。</p>
+<p>同 stream 是 FIFO：等第 N 层的 event，等于前 N 层的写 KV 都已经完成。所以可以每层都 record（便宜），但只在第 N 层 <code>synchronize()</code> 一次，再把 N 层一起传出去。</p>
+<pre class="astro-code astro-code-themes github-light github-dark-dimmed" style="background-color:#fff;--shiki-dark-bg:#22272e;color:#24292e;--shiki-dark:#adbac7; overflow-x: auto;" tabindex="0" data-language="text"><code><span class="line"><span>改前（每层）:</span></span>
+<span class="line"><span>  layer_i 算完 → record_i → synchronize(event_i)  ← CPU 在这空等 ~4ms</span></span>
+<span class="line"><span>               → 传 layer_i → 才能安心下发 layer_{i+1}</span></span>
+<span class="line"><span></span></span>
+<span class="line"><span>改后（每 N 层）:</span></span>
+<span class="line"><span>  layer_i   算完 → 写入 buffer → record_i → 立刻算下一层   （不 synchronize）</span></span>
+<span class="line"><span>  layer_i+1 算完 → 写入 buffer → record_{i+1} → …</span></span>
+<span class="line"><span>  layer_i+N 算完 → 写入 buffer → synchronize(event_{i+N})  ← 只等这一次</span></span>
+<span class="line"><span>               → 一次传这 N 层</span></span></code></pre>
+<p>你的理解对的部分：减的是 <strong>synchronize 次数</strong>，不是 record。中间那几层只打点、不等；攒满 N 层再用最后一枚 event 对齐，然后一批送走。CPU 少被掐几次，后面的计算 kernel 才能连着 enqueue——profiling 里 84.4% 的 record→record 间隙，指的就是被这次等待掐断的下发。</p>
+<h3 id="12-kv-batch-sync--具体怎么改实现">具体怎么改实现</h3>
+<p>Prefill 侧加 KV buffer：每层写入后立刻返回，本层不做 <code>Event::synchronize</code>；每 N 层才 sync 一次，再 <code>batch_transfer_sync_write</code> 一次送出这 N 层。</p>
+<p>N 由 <code>VLLM_CLOUD_KV_BATCH_SIZE</code> 控制。N 越大，sync 次数越少、下发越连；但 buffer 更大，D 侧看到 KV 的延迟也更批量化（分层 overlap 的窗口变粗）。原实验在不定长并发下 606→531ms。</p>
+<h3 id="12-kv-batch-sync--社区开源实现每层-1-次不是每-n-层">社区开源实现（每层 1 次，不是每 N 层）</h3>
+<h4 id="12-kv-batch-sync--调用链">调用链</h4>
+<pre class="astro-code astro-code-themes github-light github-dark-dimmed" style="background-color:#fff;--shiki-dark-bg:#22272e;color:#24292e;--shiki-dark:#adbac7; overflow-x: auto;" tabindex="0" data-language="text"><code><span class="line"><span>reshape_and_cache 写完本层 paged KV</span></span>
+<span class="line"><span>    → notify_kv_cache_written(layer_name)          # attention 立刻打 Event.record</span></span>
+<span class="line"><span>        → MooncakeLayerwiseConnector.on_kv_cache_written</span></span>
+<span class="line"><span>            → Worker.on_kv_cache_written</span></span>
+<span class="line"><span>                → cache_write_event.record()        # 挂在计算 stream，不 wait</span></span>
+<span class="line"><span></span></span>
+<span class="line"><span>本层 o_proj / attention 收尾</span></span>
+<span class="line"><span>    → maybe_save_kv_layer_to_connector(layer, kv)</span></span>
+<span class="line"><span>        → Connector.save_kv_layer</span></span>
+<span class="line"><span>            → Worker.save_kv_layer</span></span>
+<span class="line"><span>                → 组 SendTask(wait_event=cache_write_event)</span></span>
+<span class="line"><span>                → send_queue.put(task)              # 计算线程到此返回</span></span>
+<span class="line"><span>                → current_layer += 1</span></span>
+<span class="line"><span></span></span>
+<span class="line"><span>KVCacheSendingLayerThread（后台）</span></span>
+<span class="line"><span>    → send_queue.get()</span></span>
+<span class="line"><span>    → _transfer_kv_cache</span></span>
+<span class="line"><span>        → wait_event.synchronize()                  # 这里才 Event::sync</span></span>
+<span class="line"><span>        → engine.batch_transfer_sync_write(...)     # 本层（可含同物理层多个 tensor）一次发出</span></span></code></pre>
+<p>Attention 入口：</p>
+<ul>
+<li><code>notify_kv_cache_written</code>：<code>reshape_and_cache</code> 之后立刻调。<code>attention_v1.py</code> / MLA / SFA / DSA 都有。</li>
+<li><code>maybe_save_kv_layer_to_connector</code>：本层计算收尾再调（MLA/SFA/DSA 在 <code>o_proj</code> 之后）。它只是把 <code>connector.save_kv_layer</code> 包一层。</li>
+</ul>
+<p><code>wait_for_save()</code> 在 Mooncake layerwise 上是空实现：保存已经按层丢给发送线程，计算路径不再挡一层总 barrier。</p>
+<h4 id="12-kv-batch-sync--1-计算-stream-只-record不-sync">1. 计算 stream 只 record，不 sync</h4>
+<p><code>Worker.on_kv_cache_written</code>：</p>
+<pre class="astro-code astro-code-themes github-light github-dark-dimmed" style="background-color:#fff;--shiki-dark-bg:#22272e;color:#24292e;--shiki-dark:#adbac7; overflow-x: auto;" tabindex="0" data-language="python"><code><span class="line"><span style="color:#24292E;--shiki-dark:#ADBAC7">cache_write_event </span><span style="color:#D73A49;--shiki-dark:#F47067">=</span><span style="color:#24292E;--shiki-dark:#ADBAC7"> torch.npu.Event()</span></span>
+<span class="line"><span style="color:#24292E;--shiki-dark:#ADBAC7">cache_write_event.record()</span></span>
+<span class="line"><span style="color:#005CC5;--shiki-dark:#6CB6FF">self</span><span style="color:#24292E;--shiki-dark:#ADBAC7">._cache_write_events[</span><span style="color:#005CC5;--shiki-dark:#6CB6FF">self</span><span style="color:#24292E;--shiki-dark:#ADBAC7">.current_layer] </span><span style="color:#D73A49;--shiki-dark:#F47067">=</span><span style="color:#24292E;--shiki-dark:#ADBAC7"> cache_write_event</span></span></code></pre>
+<p><code>Worker.save_kv_layer</code> 把这个 event 塞进 <code>SendTask.wait_event</code>，<code>put</code> 进发送队列后立刻 <code>current_layer += 1</code> 返回。计算线程<strong>不</strong>在这里 <code>synchronize()</code>。</p>
+<p>若 attention 没走到 early hook，<code>save_kv_layer</code> 会自己再 <code>Event()</code> + <code>record()</code>，注释写明：正确性还在，但丢掉和计算的 overlap。</p>
+<h4 id="12-kv-batch-sync--2-发送线程里才-sync然后-batch-write">2. 发送线程里才 sync，然后 batch write</h4>
+<p><code>KVCacheSendingLayerThread._transfer_kv_cache</code>（<code>pd_head_ratio == 1</code> 的主路径）：</p>
+<pre class="astro-code astro-code-themes github-light github-dark-dimmed" style="background-color:#fff;--shiki-dark-bg:#22272e;color:#24292e;--shiki-dark:#adbac7; overflow-x: auto;" tabindex="0" data-language="python"><code><span class="line"><span style="color:#24292E;--shiki-dark:#ADBAC7">send_task.wait_event.synchronize()   </span><span style="color:#6A737D;--shiki-dark:#768390"># aclrtSynchronizeEvent</span></span>
+<span class="line"><span style="color:#24292E;--shiki-dark:#ADBAC7">ret </span><span style="color:#D73A49;--shiki-dark:#F47067">=</span><span style="color:#005CC5;--shiki-dark:#6CB6FF"> self</span><span style="color:#24292E;--shiki-dark:#ADBAC7">.engine.batch_transfer_sync_write(</span></span>
+<span class="line"><span style="color:#24292E;--shiki-dark:#ADBAC7">    session_id, transfer_meta.src, transfer_meta.dst, transfer_meta.length</span></span>
+<span class="line"><span style="color:#24292E;--shiki-dark:#ADBAC7">)</span></span></code></pre>
+<p><code>batch</code> 在这里的意思是：<strong>同一 session 上，本层若干 src/dst/length 描述符一次提交</strong>（多 request、K/V 两块、连续 block 合并）。不是「N 个 transformer 层攒成一次」。</p>
+<p><code>get_transfer_meta</code> 会按 <code>group_concurrent_contiguous</code> 把连续 block 合成一条 length，再按 session 合并进 <code>TransferMeta</code>。</p>
+<p><code>SendTask.layer_names</code> 可以带多个名字，但它们都属于 <code>index_to_name[current_layer]</code>——同一物理层的多个 tensor（例如 hybrid 里 attn + mamba），不是跨 N 层。</p>
+<h4 id="12-kv-batch-sync--3-k_buffer--v_buffer-不是攒层-buffer">3. <code>k_buffer</code> / <code>v_buffer</code> 不是攒层 buffer</h4>
+<p><code>create_kv_buffer</code> 只在 <code>pd_head_ratio > 1</code>（P/D TP 不等，要 alltoall reshard）或 KV/C8 量化时分配，尺寸是<strong>单层</strong> cache 对齐到 2MB 后注册给 Mooncake TE。</p>
+<p>发送线程里的用法是：resharding stream 上 <code>k_buffer[:].copy_(key)</code>，再拿 <code>k_buffer.data_ptr()</code> 当 RDMA src。TP 相等、无量化时，直接用各层已注册的 <code>kv_caches_base_addr</code>，不走这块 staging。</p>
+<p>队列深度也说明没有攒层：<code>pd_head_ratio == 1</code> 时 <code>Queue(maxsize=0)</code>（无界），<code>put</code> 不挡计算；<code>pd_head_ratio != 1</code> 时 <code>maxsize=1</code>，上一层没被发送线程取走，<code>put</code> 会堵住下一层。</p>
+<h4 id="12-kv-batch-sync--4-和这篇优化差在哪">4. 和这篇优化差在哪</h4>
+<table>
+<thead>
+<tr>
+<th></th>
+<th>社区 Mooncake layerwise</th>
+<th>这篇的 KV batch sync</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>开关</td>
+<td><code>--kv-transfer-config</code> 选 <code>MooncakeLayerwiseConnector</code></td>
+<td><code>VLLM_CLOUD_KV_BATCH_SIZE=N</code>（开源搜不到）</td>
+</tr>
+<tr>
+<td>Event.record</td>
+<td>每层，计算 stream</td>
+<td>每层写入 buffer</td>
+</tr>
+<tr>
+<td>Event.sync</td>
+<td><strong>每层</strong>，在发送线程</td>
+<td><strong>每 N 层</strong>一次</td>
+</tr>
+<tr>
+<td><code>batch_transfer_sync_write</code></td>
+<td>每层 1 次（该层所有 descriptor）</td>
+<td>每 N 层 1 次（N 层 KV）</td>
+</tr>
+<tr>
+<td>buffer</td>
+<td>单层 staging（reshard/量化）</td>
+<td>多层 KV buffer</td>
+</tr>
+</tbody>
+</table>
+<p>社区已经把 sync 从计算线程挪到 <code>KVCacheSendingLayerThread</code>。这篇要再砍的是：<strong>发送侧仍然每层一次 <code>synchronize()</code></strong>。若 <code>aclrtSynchronizeEvent</code> 仍干扰 launch 管道（或 <code>pd_head_ratio != 1</code> 时 <code>put</code> 反压），48 层就会叠出那 4ms × N 和 84.4% enqueue 间隙。解法是延迟同步 + 攒层传输，不是换 RDMA 协议。</p>
+<h4 id="12-kv-batch-sync--不要和这两条搞混">不要和这两条搞混</h4>
+<ol>
+<li><strong>上游 Mooncake Cross-layer</strong>（<a href="https://github.com/vllm-project/vllm/pull/41093">vllm#41093</a>）：一块连续 buffer，<strong>一次传所有层</strong>。粒度是「整网」，不是可调的 N。</li>
+<li><strong>AscendStore layerwise pool</strong>：<code>layerwise_max_transfer_blocks</code> / <code>layerwise_max_transfer_bytes</code> 限制的是单次传输的 block/字节，防止一层太大占满总线；<code>layerwise_prefetch_layers</code> 是 Decode 侧预取层数。都不是「每 N 层才 sync」。</li>
+</ol>
+<h3 id="12-kv-batch-sync--学习要点">学习要点</h3>
+<ul>
+<li>sync = CPU 等本卡 KV 写完，不是等 Decode 收到。<code>batch_transfer_sync_write</code> 是另一次（RDMA）等待。</li>
+<li>识别手段是 <strong>Event sync 耗时 + enqueue 间隙占比（84.4%）</strong>，直接指向 host/device 同步，而不是 RDMA 带宽。</li>
+<li>实现是 <strong>延迟同步 + 攒层传输</strong>：record 仍可每层打，synchronize 改成每 N 层一次。</li>
+<li>社区公开实现已经是「计算只 record、发送线程再 sync + batch write」，但 batch 的单位仍是<strong>一层</strong>。<code>VLLM_CLOUD_KV_BATCH_SIZE</code> 是在这之上把 sync/write 粒度从 1 层改成 N 层。</li>
+<li>和先 P 后 D（<a href="#11-layerwise-cpcd">11</a>）正交：那条改调度与首 token 路径，这条改数据面每层 sync 粒度。</li>
+</ul> </section><section class="chapter" aria-labelledby="07-fine-grained-apc"> <h2 id="07-fine-grained-apc"><span aria-hidden="true">05</span>细粒度 APC 与混合架构页对齐</h2> <ul>
+<li>链路：Prefill 前缀缓存（Automatic Prefix Caching）</li>
+<li>收益：TTFT ↓ 10ms+（TP4，前缀命中 1k）</li>
+<li>开关：<code>VLLM_ASCEND_KV_CACHE_PAD_FACTOR</code>，默认 1；N=2 时 block 减半、粒度加倍</li>
+<li>代价：PAD_FACTOR=2 时 KV 显存大约浪费一半</li>
+<li>通用：所有 Hybrid（Attention + Mamba/GDN）模型</li>
+</ul>
+<h3 id="07-fine-grained-apc--问题怎么识别">问题怎么识别</h3>
+<p>APC 能命中的最小前缀长度 ≈ <code>block_size</code>。Hybrid 架构里这件事被物理页对齐锁死：</p>
+<ul>
+<li>Full Attention：KV 按 token 分页</li>
+<li>GDN/Mamba：SSM 状态（conv state + recurrent state）也按页</li>
+<li><strong>两类 block 必须落在相同物理页大小上</strong></li>
+</ul>
+<p>公式：</p>
+<pre class="astro-code astro-code-themes github-light github-dark-dimmed" style="background-color:#fff;--shiki-dark-bg:#22272e;color:#24292e;--shiki-dark:#adbac7; overflow-x: auto;" tabindex="0" data-language="text"><code><span class="line"><span>attn_single_token_k_page_size × attn_block_size == ssm_block_page_size</span></span>
+<span class="line"><span></span></span>
+<span class="line"><span>block_size = cdiv(ssm_block_page_size,</span></span>
+<span class="line"><span>                  kernel_block_size × attn_single_token_k_page_size)</span></span></code></pre>
+<p><code>attn_single_token_k_page_size</code> 由模型参数决定，不能改。</p>
+<p>部署从 <strong>TP8 改到 TP4</strong> 之后：</p>
+<ul>
+<li>单卡上的 SSM/KV 布局变了</li>
+<li>Qwen3.5 TP=4 算出 <code>block_size = 2048</code></li>
+<li>前缀必须攒到 2048 token 才可能命中 → APC 形同虚设</li>
+<li>原 TP8 上还能用的 APC，在 TP4 上直接不适配</li>
+</ul>
+<p>这是第二阶段「客户要更高 QPS → 改 TP」连带打出来的，不是一开始就设计细粒度 APC。</p>
+<h3 id="07-fine-grained-apc--具体怎么改实现">具体怎么改实现</h3>
+<p>不能改 SSM 页，也不能改模型算出来的单 token K 页真实大小。做法是 <strong>人为把 attn 侧单 token 页算大</strong>：padding <code>attn_single_token_k_page_size</code>，同样物理页下 <code>attn_block_size</code> 按比例变小。</p>
+<pre class="astro-code astro-code-themes github-light github-dark-dimmed" style="background-color:#fff;--shiki-dark-bg:#22272e;color:#24292e;--shiki-dark:#adbac7; overflow-x: auto;" tabindex="0" data-language="text"><code><span class="line"><span>原始:</span></span>
+<span class="line"><span>  block_size = cdiv(ssm_page, kernel_block × attn_single_token_k_page_size)</span></span>
+<span class="line"><span></span></span>
+<span class="line"><span>引入 pad_factor = N:</span></span>
+<span class="line"><span>  attn_single_token_k_page_size' = attn_single_token_k_page_size × N</span></span>
+<span class="line"><span>  block_size' = block_size / N</span></span></code></pre>
+<p>N=2 → block 2048→1024，前缀共享最小 token 数减半，命中率上去。实现上就是多分配「空洞」KV 页：以显存换粒度。</p>
+<p>环境变量 <code>VLLM_ASCEND_KV_CACHE_PAD_FACTOR</code> 注入这个 N，默认 1（行为与改前一致）。</p>
+<h3 id="07-fine-grained-apc--学习要点">学习要点</h3>
+<ul>
+<li>识别链路：SLO/QPS 压力 → TP8→TP4 → 代入页对齐公式 → <code>block_size=2048</code> → APC 命中崩。</li>
+<li>实现不改注意力算法，只改 <strong>页大小记账</strong>：把 attn 单 token 页乘 N，逼 block 变细。</li>
+<li>必须同时保证 Attention block 与 Mamba block 仍对齐到同一物理页，否则 Hybrid 无法 APC。</li>
+</ul> </section><section class="chapter" aria-labelledby="08-prefill-inductor"> <h2 id="08-prefill-inductor"><span aria-hidden="true">06</span>Prefill Inductor 图级编译优化</h2> <ul>
+<li>链路：主模型 + MTP 的 Prefill 编译</li>
+<li>收益：不定长并发下 TTFT ↓ 10ms+（短序列更明显）</li>
+<li>开启：删 <code>--enforce-eager</code>；加 <code>--additional-config '{"ascend_turbo_graph_config":{"enabled":true}}'</code>；MTP 去掉 <code>speculative_config.enforce_eager: true</code></li>
+</ul>
+<h3 id="08-prefill-inductor--什么是-inductor">什么是 Inductor</h3>
+<p>Inductor 是 PyTorch <code>torch.compile</code> 默认的<strong>图编译后端</strong>，不是一种图格式，也不是 ACLGraph 那种「把已经下发的算子录下来回放」。</p>
+<p><code>torch.compile</code> 三截：</p>
+<pre class="astro-code astro-code-themes github-light github-dark-dimmed" style="background-color:#fff;--shiki-dark-bg:#22272e;color:#24292e;--shiki-dark:#adbac7; overflow-x: auto;" tabindex="0" data-language="text"><code><span class="line"><span>Python forward</span></span>
+<span class="line"><span>    → Dynamo：把 eager 代码收成一张 FX 图（带 shape/类型守卫）</span></span>
+<span class="line"><span>    → Inductor：在这张图上做融合、调度、内存规划，再 lowering 成可执行 kernel</span></span>
+<span class="line"><span>    → 运行：走编译产物；命中缓存就不再编</span></span></code></pre>
+<p>eager 是一算子一 launch。Inductor 把一段 forward 当成一张图优化：相邻逐点算子合成一个 kernel、少几次 HBM 往返、少几次 host 下发。GPU 上它常生成 Triton kernel；这条优化用的是昇腾后端 <code>torch_npu._inductor</code>，关掉 Triton，lowering 到 NPU 原生算子（AscendKernel）。</p>
+<p>和这篇里先试过的 <strong>ACLGraph</strong> 对比：</p>
+<table>
+<thead>
+<tr>
+<th></th>
+<th>ACLGraph（类 CUDA Graph）</th>
+<th>Inductor</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>干什么</td>
+<td>录一段已有算子序列，之后 replay</td>
+<td>真正编译图：融合、codegen、内存规划</td>
+</tr>
+<tr>
+<td>动态 shape</td>
+<td>基本靠分档（piecewise / bucket）</td>
+<td>符号 shape，同一套产物能吃一档跨度</td>
+</tr>
+<tr>
+<td>和多 stream</td>
+<td>整段绑在同一 stream 顺序执行</td>
+<td>不强制单 stream，能和 HCCL overlap 共存</td>
+</tr>
+<tr>
+<td>图是什么</td>
+<td>录制后的 replay 图</td>
+<td><code>torch.compile</code> 的 FX 图，用来做编译优化</td>
+</tr>
+</tbody>
+</table>
+<p>所以「Prefill Inductor 图级编译优化」= 把 Prefill 的 forward 交给 Dynamo 收成 FX 图，Inductor 在这张图上做融合 / 消冗余 / buffer 规划 / codegen。不是 eager 逐算子下发，也不是 ACLGraph 回放。不用「入图」这个词：它容易听成「录进回放图」。</p>
+<h3 id="08-prefill-inductor--图级编译怎么理解优化在不在运行时做">图级编译怎么理解；优化在不在运行时做</h3>
+<p><strong>图级编译</strong> = 这段 forward 不再 eager 一个算子立刻 launch，而是先被收成一张 FX 图，再在图上做编译期优化。</p>
+<pre class="astro-code astro-code-themes github-light github-dark-dimmed" style="background-color:#fff;--shiki-dark-bg:#22272e;color:#24292e;--shiki-dark:#adbac7; overflow-x: auto;" tabindex="0" data-language="text"><code><span class="line"><span>eager：      op1 launch → op2 launch → op3 launch     （没有图，编译器看不见整段）</span></span>
+<span class="line"><span>图级编译：   [op1 → op2 → op3] 收成 FX 图 → Inductor 优化 → 之后按编译产物执行</span></span></code></pre>
+<p><code>fullgraph=True</code> 表示整条 Prefill forward 都必须留在这张图里，不许中途 graph break 掉回 eager。</p>
+<p><strong>优化在编译期做完</strong>（融合、消冗余、buffer 规划、codegen）。运行期每个请求不做第二遍优化，只是：</p>
+<ol>
+<li>查守卫：这次的 rank/dtype/动态维还适用这张图吗</li>
+<li>代入本次 <code>s0</code>，launch 已经编好的 kernel</li>
+</ol>
+<p>不是每个请求现场再融合、再规划内存。首次或守卫 miss 时，编译会发生在服务进程里，那仍是在<strong>做一次编译</strong>，不是运行时优化器。</p>
+<h3 id="08-prefill-inductor--动态-shape-的捕获是什么">动态 shape 的捕获是什么</h3>
+<p>「捕获」是 <strong>Dynamo 的事</strong>，发生在 Inductor 编译之前。第一次（或守卫失败后）跑 Prefill forward 时，Dynamo 跟着 Python 走一遍，把算子收成一张 FX 图，并记下这张图什么时候还能用——这套记录叫 <strong>guard（守卫）</strong>。</p>
+<p>图上每个 tensor 都有 shape。捕获时有两条路：</p>
+<p><strong>静态捕获（默认容易走成这样）</strong><br>
+第一次请求是 1024 token，图里把 <code>seq=1024</code> 焊死，守卫写成「长度必须还是 1024」。下一条 800 token 进来，守卫 miss → 重新捕获、重新编译。Prefill 从几十到几十万，等于几乎一请求一编，编译税把融合收益吃光。</p>
+<p><strong>动态 shape 捕获</strong><br>
+预先（或由 Dynamo 自动）把<strong>会变的维</strong>标成符号，比如 <code>seq = s0</code>，而不是 1024。图里写的是「长度为 s0 的 matmul / RMSNorm / RoPE」，守卫只卡 rank、dtype、device，以及「这维是动态的」。800 和 1024 共用同一张图、同一份 Inductor 产物；运行时把 <code>s0=800</code> 填进去。</p>
+<pre class="astro-code astro-code-themes github-light github-dark-dimmed" style="background-color:#fff;--shiki-dark-bg:#22272e;color:#24292e;--shiki-dark:#adbac7; overflow-x: auto;" tabindex="0" data-language="text"><code><span class="line"><span>捕获（Dynamo）</span></span>
+<span class="line"><span>    静态:  input[1024, H] → 图焊死 1024，守卫: seq==1024</span></span>
+<span class="line"><span>    动态:  input[s0, H]   → 图留下符号 s0，守卫: rank/dtype 对，s0 可变</span></span>
+<span class="line"><span></span></span>
+<span class="line"><span>编译（Inductor）</span></span>
+<span class="line"><span>    对着这张带 s0 的图做融合 / lowering，生成「按运行时长度工作」的 kernel</span></span>
+<span class="line"><span></span></span>
+<span class="line"><span>运行</span></span>
+<span class="line"><span>    命中缓存：代入本次的 s0，直接跑</span></span>
+<span class="line"><span>    未命中：再走一遍捕获+编译（结构变了，或之前按静态编过）</span></span></code></pre>
+<p>这就是原文说的三阶段：<strong>捕获 / 编译 / 运行期缓存复用</strong>。动态指的是捕获阶段留下符号维，不是 Inductor 每次现场重编。</p>
+<p>和 ACLGraph 分档的差别：piecewise 是「准备好几张固定长度的回放图（1、2、4、…、8192），请求 pad 进某个桶」。桶盖不住就 miss，还多付编译税。动态 shape 捕获是「一张带 s0 的编译图，很多长度都能套」。业务不定长跨度远超当时 8192 档，所以 piecewise 无收益，才换 Inductor 这条。</p>
+<p>代价：符号维上有些优化更保守（不能按某个固定长度死展开）。<code>fullgraph=True</code> 是为了整条 forward 都留在同一张带 s0 的图里，融合才吃得满；中途 graph break 会把后面踢回 eager，动态捕获也救不了那截。</p>
+<h3 id="08-prefill-inductor--符号维是怎么做出来的为什么不必焊死-shape">符号维是怎么做出来的（为什么不必焊死 shape）</h3>
+<p>「编译必须固定 shape」对的是 <strong>ACLGraph / CUDA Graph</strong>：回放图把 launch 配置、tensor 地址、grid 都录死，长度一变就不能 replay。Inductor 不是回放器，它是 <strong>codegen</strong>：生成「长度当参数」的 kernel，所以编译期不必知道 800 还是 1024。</p>
+<p>实现上分三步，符号是在捕获时种下的，不是 Inductor 事后猜的。</p>
+<p><strong>1. 捕获时用 FakeTensor + SymInt，不拿真实数往前推</strong></p>
+<p>Dynamo 不跑真 NPU。每个中间结果是 FakeTensor：dtype / rank / device 是真的，尺寸可以是符号 <code>s0</code>（<code>torch.SymInt</code>），派生长度是表达式（<code>s0 * 2</code>、<code>s0 // 32</code>）。第一次请求的 1024 只当 <strong>hint</strong>（给 Inductor 看个例子、估个 grid），不写进守卫。</p>
+<p>维变成符号的来源：</p>
+<ul>
+<li>显式：<code>torch._dynamo.mark_dynamic(x, 0)</code>，或 <code>torch.compile(dynamic=True)</code></li>
+<li>自动：第一次常按静态编；第二次换了长度，守卫失败，Dynamo 把这维升成 <code>s0</code> 再编一次（automatic dynamic）</li>
+</ul>
+<p>图结构（有哪些算子、谁连谁、几维、dtype）是编译期固定的；<strong>各维有多长</strong>是运行期才填的。</p>
+<p><strong>2. Inductor 对着符号表达式 lowering，kernel 带运行时长度</strong></p>
+<p>IR 里 size 是 <code>sympy</code> 表达式，不是常量。生成出来的 kernel 类似：</p>
+<pre class="astro-code astro-code-themes github-light github-dark-dimmed" style="background-color:#fff;--shiki-dark-bg:#22272e;color:#24292e;--shiki-dark:#adbac7; overflow-x: auto;" tabindex="0" data-language="text"><code><span class="line"><span>kernel(x, y, s0):          # s0 是入参</span></span>
+<span class="line"><span>    for i in 0..s0:        # 循环上界运行时才知道</span></span>
+<span class="line"><span>        y[i] = f(x[i])</span></span>
+<span class="line"><span>grid = cdiv(s0, BLOCK)     # launch 配置也按本次 s0 算</span></span></code></pre>
+<p>融合、buffer 复用看的是「这两段同长度 / 生命周期不重叠」，用的是符号等式（<code>s0 == s0</code>），不依赖具体是 800。昇腾侧关掉 Triton 之后，同样把 <code>s0</code> 传给 AscendKernel / NPU 原生算子——这些 API 本来就接受运行时 dim。</p>
+<p><strong>3. 守卫卡住的是结构，不是某个长度</strong></p>
+<p>还要固定、会触发重编的：rank、dtype、device、stride 模式、以及「<code>if seq > 512:</code>」这种按具体值走的控制流。<br>
+不必固定的：token 数、batch 里实际 token 总和。</p>
+<p>所以不是「编译突然不需要 shape 了」，而是 <strong>编译需要的是 shape 的结构，不是 shape 的数值</strong>。ACLGraph 把数值也录进去了；Inductor 只把结构编进去，数值当参数。</p>
+<p>仍会被迫焊死的情况：某个 NPU 算子没有动态实现、或 Inductor 为了对齐假设了 <code>s0 % 8 == 0</code>。之后来了不满足的长度，守卫 miss，再编一份。动态不是无限万能，是把「每个长度一份图」收成「同一结构一份图」。</p>
+<h3 id="08-prefill-inductor--是不是必须算子先有动态实现才能用-inductor">是不是必须算子先有「动态实现」才能用 Inductor</h3>
+<p>不是。打开 Inductor <strong>不要求</strong> GPU/NPU 上每个算子都另做一套动态版。分两类：</p>
+<p><strong>Inductor 自己生成的 kernel</strong>（逐点、融合、不少 reduction）<br>
+动态能力在 codegen 里：<code>s0</code> 当参数写进 kernel。不存在「先向厂家要一份动态实现」这一步。GPU 上是 Triton/C++，这里关掉 Triton 后走 AscendKernel，同样按运行时 dim 生成。</p>
+<p><strong>Inductor 调不着、只能调用现成库算子的</strong>（GEMM、FlashAttn、HCCL、<code>reshape_and_cache</code>、RoPE…）<br>
+这些本来就是「调用时传入 m/n/k」的 API，大多数 <strong>eager 就接受运行时长度</strong>，并没有单独的 static/dynamic 两个实现。Inductor 只是在图里把这次的 <code>s0</code> 传进去。</p>
+<p>会卡住的是第三种：算子内部自己是 <strong>固定 shape 回放</strong>（里面套了 ACLGraph / 只编过一个长度），或符号维 lowering 失败。这时 Inductor 只能：</p>
+<ul>
+<li>把这维焊死（每个长度一份守卫/一份编译），或</li>
+<li>graph break，这段回 eager</li>
+</ul>
+<p>所以：</p>
+<ul>
+<li><strong>能用 Inductor</strong>：不依赖「全家都有动态实现」</li>
+<li><strong>一整张 Prefill 图都吃动态 shape</strong>：热路径上的库算子必须能按运行时 dim 工作（或 Inductor 能自己生成）。做不到的那截就会特化或掉出图</li>
+</ul>
+<p>这篇优化关掉 Triton、走 NPU 原生算子，前提是这些 ACLNN/ATB 接口本身吃运行时 dim。<code>reshape_and_cache</code> / RoPE 要改的是原地写语义（反函数化），不是「缺动态版」。</p>
+<h3 id="08-prefill-inductor--融合一次下发和动态-shape-是两件事">融合一次下发，和动态 shape 是两件事</h3>
+<p>容易把 Inductor 收成一句话：「融合了，中间不必带动态 shape，输入传一次长度，launch 一次就下发多个算子。」前半（融合少 launch）对，后半（所以才能动态）不对。</p>
+<p>Inductor 做两件<strong>正交</strong>的事：</p>
+<table>
+<thead>
+<tr>
+<th></th>
+<th>融合 / 少下发</th>
+<th>动态 shape</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>何时发生</td>
+<td><strong>编译期</strong>把 add+mul+rms 收成一个 kernel</td>
+<td><strong>编译期</strong>把长度写成 kernel 参数 <code>s0</code></td>
+</tr>
+<tr>
+<td>运行期（launch）</td>
+<td>一次 launch 跑完原来好几个小算子</td>
+<td>把本次 <code>s0=800</code> 填进去</td>
+</tr>
+<tr>
+<td>没有它时</td>
+<td>仍可动态：每个小算子各自带 <code>s0</code> launch</td>
+<td>仍可融合：焊死 1024 也能融，只是换长度要重编</td>
+</tr>
+</tbody>
+</table>
+<p>eager：<code>rms</code> launch 一次、<code>mul</code> 一次、<code>add</code> 一次，中间结果写 HBM。<br>
+融合后：一个 kernel 里在寄存器里做完，<strong>少的是 launch 次数和 HBM 往返</strong>，不是「中间不再有长度」。循环仍是 <code>for i in 0..s0</code>，中间值跟着同一个 <code>s0</code> 走，只是不再变成独立的全局 tensor。</p>
+<p>没融进去的大算子（matmul、attention）照样各自 launch，它们的输入/输出 tensor 该有动态 shape 还是有，只是 Inductor 做了 buffer 复用。</p>
+<p>动态 shape 能用，是因为 <strong>codegen 把长度当参数</strong>；融合只是顺带让一次 launch 多干点活。ACLGraph 也能「一次 replay 很多算子」，但长度焊死——说明少下发 ≠ 能动态。</p>
+<p>时间线也要分开：编译（融合 + 生成带 <code>s0</code> 的 kernel）在捕获之后做一次；之后每个请求只是 launch，带上这次的长度。不是每个请求 launch 时现场再融合。</p>
+<h3 id="08-prefill-inductor--关掉-tritonfallback-到-npu-原算子这些优化还在吗">关掉 Triton、fallback 到 NPU 原算子，这些优化还在吗</h3>
+<p>还在的是<strong>图级</strong>优化；变薄的是「很多小算子收成一个自研 kernel」那一档。</p>
+<p>Inductor 先在 FX / Inductor IR 上做一遍，再决定每个节点 lowering 到哪。不写 Triton、改调 ACLNN/ATB，只换最后一截，前面那遍还在。</p>
+<table>
+<thead>
+<tr>
+<th>优化</th>
+<th>fallback 到 NPU 原算子之后</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>消除冗余（DCE / CSE / 常量折叠 / 代数简化）</td>
+<td><strong>还在</strong>。编译期从图里删掉死代码、合并重复计算，和是不是 Triton 无关</td>
+</tr>
+<tr>
+<td>Buffer reuse（存活区间、中间 tensor 复用同一块显存）</td>
+<td><strong>还在</strong>，这篇的 <code>allow_buffer_reuse=True</code> 就是干这个。管不到算子内部自己申请的 workspace</td>
+</tr>
+<tr>
+<td>Host 下发</td>
+<td><strong>还在一点</strong>：编好的图不再走 Python 逐算子调度，少一层解释器税。<strong>薄很多</strong>：每个还在的库算子仍要单独 launch，没有「10 个逐点合成 1 个 Triton kernel」那种数量级下降</td>
+</tr>
+<tr>
+<td>逐点融合进寄存器、中间不落 HBM</td>
+<td><strong>基本没了</strong>，除非 NPU 侧正好有对应的融合算子（AscendKernel / 融合 ACLNN）可被 lowering 选中</td>
+</tr>
+</tbody>
+</table>
+<p>所以：能在 NPU 上把 Inductor 跑起来，不等于还拥有 GPU+Triton 那套融合收益。图还是图，冗余能消、buffer 能复用、动态 <code>s0</code> 还能传；host 大头取决于 lowering 之后还剩多少次库算子 launch。</p>
+<p>这篇 Prefill 优化不是纯 1:1 fallback。<code>torch_npu._inductor</code> 走 AscendKernel，仍可能把一部分节点降到 NPU 融合接口，再加 buffer 复用。原文说的「下发次数下降、融合减 HBM」指的是这一层，不是「每个 aten 都原样调一次 ACLNN」。若真做成纯 fallback，TTFT 那 10ms+ 里融合/下发的部分会小很多，剩下主要是去 Python 和消冗余。</p>
+<h3 id="08-prefill-inductor--问题怎么识别">问题怎么识别</h3>
+<p>Prefill 动态 shape 跨度极大（几十 token 到几十万）。先试了社区 <strong>Piecewise ACLGraph</strong>：</p>
+<ol>
+<li>
+<p><strong>分档盖不住业务</strong><br>
+bucket 有限。XHS 不定长跨度远超当时 piecewise 覆盖（已提到 8192，后续没再跟）。大量请求 miss 档位 → 编译产物复用不上，还多付编译税。实测无收益。</p>
+</li>
+<li>
+<p><strong>ACLGraph 和通信重叠打架，直接把服务打崩</strong></p>
+<ul>
+<li>ACLGraph：所有算子同一 NPU stream 顺序执行</li>
+<li><code>TASK_QUEUE_ENABLE=2</code>（二级流水）：HCCL 与计算不同 stream overlap</li>
+<li>结果：stream 语义冲突、域错误，Prefill 侧崩溃</li>
+</ul>
+</li>
+</ol>
+<p>所以要换一条：<strong>能吃动态 shape，又不和多 stream 通信重叠冲突</strong> 的图级编译路径。</p>
+<h3 id="08-prefill-inductor--具体怎么改实现">具体怎么改实现</h3>
+<p>Prefill 全面改 <code>torch.compile</code> + Inductor（<code>torch_npu._inductor</code>），端到端：Dynamo 捕获 → VllmBackend → Inductor → NPU 算子。替代 ACLGraph。</p>
+<p>三阶段生命周期（原文图）：捕获 / 编译 / 运行期缓存复用。</p>
+<p>关键实现选择：</p>
+<table>
+<thead>
+<tr>
+<th>点</th>
+<th>做法</th>
+<th>为什么</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>管线复用</td>
+<td>复用 GPU 侧 vLLM 的 Dynamo → VllmBackend → Inductor，只换 NPU backend</td>
+<td>少写一套编译器</td>
+</tr>
+<tr>
+<td><code>fullgraph=True</code></td>
+<td>禁止 graph break</td>
+<td>整条 forward 都在图里，融合才吃得满</td>
+</tr>
+<tr>
+<td>Fix Functionalization</td>
+<td>Post-Grad 对 <code>atb._npu_reshape_and_cache</code>、<code>atb._npu_rotary_embedding</code> 等 <code>auto_functionalized</code> 算子反函数化，还原原地写</td>
+<td>否则编译后 KV 写入/RoPE 语义和 eager 不一致</td>
+</tr>
+<tr>
+<td>禁用 Triton</td>
+<td><code>TORCHINDUCTOR_DISABLE_TRITON=1</code>，aten lowering 走 AscendKernel，调 NPU 原生算子</td>
+<td>不要再生成 Triton kernel</td>
+</tr>
+<tr>
+<td>Buffer 复用</td>
+<td><code>allow_buffer_reuse=True</code>；<strong>关掉</strong> <code>reorder_for_locality</code> / <code>reorder_for_peak_memory</code></td>
+<td>静态分析复用 buffer；NPU 上那些重排不兼容</td>
+</tr>
+<tr>
+<td>编译缓存</td>
+<td><code>TORCHINDUCTOR_CACHE_DIR</code> / <code>TRITON_CACHE_DIR</code></td>
+<td>重启不重编译</td>
+</tr>
+</tbody>
+</table>
+<p>收益机制：算子下发次数下降、融合减 HBM 压力、静态编译 + buffer 复用。昇腾 Inductor 还能对矩阵计算单元自动调优（原文称为昇腾特有能力），对动态 shape Prefill 通用。</p>
+<h3 id="08-prefill-inductor--学习要点">学习要点</h3>
+<ul>
+<li>图级编译 = 把 forward 收成 FX 图，在图上做编译期优化（融合 / 消冗余 / buffer 规划）。运行期只执行产物 + 守卫。不用「入图」，以免理解成 ACLGraph 录制回放。</li>
+<li>「动态 shape 捕获」= Dynamo 把会变的维收成符号 <code>s0</code>，不是焊死本次长度。编译一次，运行时代入不同 seq。</li>
+<li>固定 shape 是 ACLGraph 回放的约束。Inductor 是 codegen：结构固定、长度当 kernel 参数。FakeTensor + SymInt 种符号，lowering 时不把 1024 写进指令。</li>
+<li>用 Inductor 不要求每个算子另做动态版。自己生成的 kernel 自带 <code>s0</code>；库算子大多本来就吃运行时 dim。只有内部焊死 shape 或 lowering 失败的，才会特化 / graph break。</li>
+<li>融合（一次 launch 多个小算子）和动态 shape（长度当参数）是两件事。中间结果进寄存器，不是「中间不需要 shape」；少下发也不等于能动态（ACLGraph 就是反例）。</li>
+<li>关掉 Triton、改调 NPU 原算子：DCE/CSE 和 buffer reuse 还在；逐点融合成一个 kernel 基本没了，host 下发收益变薄。这篇实际走的是 AscendKernel，不是纯 1:1 fallback。</li>
+<li>识别有两层：业务上 piecewise <strong>无收益</strong>；工程上 ACLGraph × 二级流水 <strong>不可用</strong>。后者比「慢」更硬。</li>
+<li>实现不是「打开 compile 开关」就完，必须处理 <strong>NPU 原地算子的反函数化</strong> 和 <strong>关掉 Triton / 内存重排</strong>。</li>
+<li>MTP Prefill 要单独去掉 <code>enforce_eager</code>，否则主模型走图级编译、draft 仍 eager。</li>
+</ul> </section><section class="chapter" aria-labelledby="14-mtp-zero-bubble"> <h2 id="14-mtp-zero-bubble"><span aria-hidden="true">07</span>MTP 零气泡的实现</h2> <p>对的是社区合并稿 <a href="https://github.com/vllm-project/vllm/pull/32951">vllm#32951</a>（<code>fafe76b</code>，从 <a href="https://github.com/vllm-project/vllm/pull/29957">#29957</a> 重构）。主文件：</p>
+<ul>
+<li><code>vllm/v1/worker/gpu_model_runner.py</code></li>
+<li><code>vllm/v1/spec_decode/utils.py</code> 里的 <code>update_num_computed_tokens_for_batch_change</code></li>
+</ul>
+<p>本项目侧：开关 <code>ENABLE_ZERO_BUBBLE=1</code>；昇腾移植 <a href="https://github.com/vllm-project/vllm-ascend/pull/7640">#7640</a>。收益：同步气泡 5ms+ → ~1ms，TPOT ↓ 1ms+。</p>
+<hr>
+<h3 id="14-mtp-zero-bubble--1-先看开关怎么亮">1. 先看开关怎么亮</h3>
+<p>社区没有 <code>ENABLE_ZERO_BUBBLE</code> 这个名字。零气泡 = <strong>async scheduling 开着，并且本步有投机 token</strong>：</p>
+<pre class="astro-code astro-code-themes github-light github-dark-dimmed" style="background-color:#fff;--shiki-dark-bg:#22272e;color:#24292e;--shiki-dark:#adbac7; overflow-x: auto;" tabindex="0" data-language="python"><code><span class="line"><span style="color:#6A737D;--shiki-dark:#768390"># vllm/v1/worker/gpu_model_runner.py</span></span>
+<span class="line"><span style="color:#005CC5;--shiki-dark:#6CB6FF">self</span><span style="color:#24292E;--shiki-dark:#ADBAC7">.use_async_spec_decode </span><span style="color:#D73A49;--shiki-dark:#F47067">=</span><span style="color:#24292E;--shiki-dark:#ADBAC7"> (</span></span>
+<span class="line"><span style="color:#005CC5;--shiki-dark:#6CB6FF">    self</span><span style="color:#24292E;--shiki-dark:#ADBAC7">.use_async_scheduling </span><span style="color:#D73A49;--shiki-dark:#F47067">and</span><span style="color:#005CC5;--shiki-dark:#6CB6FF"> self</span><span style="color:#24292E;--shiki-dark:#ADBAC7">.num_spec_tokens </span><span style="color:#D73A49;--shiki-dark:#F47067">></span><span style="color:#005CC5;--shiki-dark:#6CB6FF"> 0</span></span>
+<span class="line"><span style="color:#24292E;--shiki-dark:#ADBAC7">)</span></span></code></pre>
+<p>用户侧：<code>--async-scheduling</code> + <code>--speculative-config '{"method":"mtp", ...}'</code>。<br>
+<code>use_async_spec_decode == False</code> 时走老路：<code>_get_valid_sampled_token_count()</code> 里 <code>event.synchronize()</code>，每 step 等 D2H。</p>
+<hr>
+<h3 id="14-mtp-zero-bubble--2-气泡从哪来改前">2. 气泡从哪来（改前）</h3>
+<p>投机解码一步要做两件事：target 验 draft（rejection sample），再按 <strong>真正接受了几个</strong> 改 <code>num_computed_tokens</code>，才能组下一拍的 positions / slot mapping / input_ids。</p>
+<p>老路径把「接受个数」当成 CPU 权威：</p>
+<pre class="astro-code astro-code-themes github-light github-dark-dimmed" style="background-color:#fff;--shiki-dark-bg:#22272e;color:#24292e;--shiki-dark:#adbac7; overflow-x: auto;" tabindex="0" data-language="text"><code><span class="line"><span>sample 在 GPU 上算出 accepted</span></span>
+<span class="line"><span>    → D2H + Event.synchronize()     ← 这里出气泡</span></span>
+<span class="line"><span>    → CPU 改 num_computed_tokens</span></span>
+<span class="line"><span>    → 再 H2D、prepare、launch 下一拍</span></span></code></pre>
+<p>对应代码就是 <code>_get_valid_sampled_token_count()</code>：先等 copy stream 上的 event，再读 pinned CPU tensor。</p>
+<pre class="astro-code astro-code-themes github-light github-dark-dimmed" style="background-color:#fff;--shiki-dark-bg:#22272e;color:#24292e;--shiki-dark:#adbac7; overflow-x: auto;" tabindex="0" data-language="python"><code><span class="line"><span style="color:#D73A49;--shiki-dark:#F47067">def</span><span style="color:#6F42C1;--shiki-dark:#DCBDFB"> _get_valid_sampled_token_count</span><span style="color:#24292E;--shiki-dark:#ADBAC7">(self) -> list[</span><span style="color:#005CC5;--shiki-dark:#6CB6FF">int</span><span style="color:#24292E;--shiki-dark:#ADBAC7">]:</span></span>
+<span class="line"><span style="color:#24292E;--shiki-dark:#ADBAC7">    sampled_count_event </span><span style="color:#D73A49;--shiki-dark:#F47067">=</span><span style="color:#005CC5;--shiki-dark:#6CB6FF"> self</span><span style="color:#24292E;--shiki-dark:#ADBAC7">.valid_sampled_token_count_event</span></span>
+<span class="line"><span style="color:#005CC5;--shiki-dark:#6CB6FF">    ...</span></span>
+<span class="line"><span style="color:#24292E;--shiki-dark:#ADBAC7">    sampled_count_event.synchronize()   </span><span style="color:#6A737D;--shiki-dark:#768390"># 阻塞，等 GPU→CPU</span></span>
+<span class="line"><span style="color:#D73A49;--shiki-dark:#F47067">    return</span><span style="color:#24292E;--shiki-dark:#ADBAC7"> counts_cpu[: prev_sampled_token_ids.shape[</span><span style="color:#005CC5;--shiki-dark:#6CB6FF">0</span><span style="color:#24292E;--shiki-dark:#ADBAC7">]].tolist()</span></span></code></pre>
+<p><code>synchronize()</code> 卡住的是 <strong>CPU</strong>，不是 GPU 还在算没算完。sample 算接受个数这件事 GPU 早就做完了；CPU 不把这个数拿回来、不组好下一拍 input，就 <strong>不会 launch 下一串 kernel</strong>。GPU 队列空了，只能空转。这才是气泡。</p>
+<p>async + spec 但不走零气泡时，本拍 CPU 准备（<code>_update_states</code> + <code>_prepare_inputs</code> + 图 launch）只能和 <strong>上一拍 draft 的 GPU</strong> 重叠。draft 比这段 CPU 短，draft 结束后 GPU 又空一截。XHS 场景 profiling 是 <strong>每 Decode step 5ms+</strong>。</p>
+<pre class="mermaid">sequenceDiagram
+    participant CPU
+    participant GPU
+
+    Note over GPU: step N target forward + sample
+    GPU->>CPU: D2H valid_sampled_token_count
+    CPU->>CPU: synchronize() 等待
+    Note over GPU: 空闲（气泡）
+    CPU->>CPU: 改 num_computed_tokens / 组 input
+    CPU->>GPU: launch step N+1
+    Note over GPU: step N+1 forward</pre>
+<hr>
+<h3 id="14-mtp-zero-bubble--3-改后总流程乐观假设--异步--设备端修正">3. 改后总流程：乐观假设 + 异步 + 设备端修正</h3>
+<p>核心：CPU 先当「上一轮 draft 全接受」，<strong>立刻</strong>组下一拍并 launch；真正接受个数留在 GPU 上的 <code>valid_sampled_token_count_gpu</code>，在 <code>_prepare_inputs</code> 里用 kernel 改 <code>num_computed_tokens</code> / <code>num_accepted_tokens</code> / positions / seq_lens。CPU 记账推迟到 <strong>本拍 forward 已经发出之后</strong>。</p>
+<pre class="mermaid">flowchart TD
+    A["step N: target forward + sample"] --> B["算出 valid_sampled_token_count 留在 GPU"]
+    B --> C["_copy_valid_sampled_token_count&#x3C;br/>非阻塞 D2H + stash GPU 指针"]
+    C --> D["step N+1 _update_states&#x3C;br/>乐观：accepted = prev_num_draft_len&#x3C;br/>rejected = 0，不 synchronize"]
+    D --> E["_prepare_inputs&#x3C;br/>optimistic_seq_lens = computed_cpu + scheduled"]
+    E --> F["GPU kernel&#x3C;br/>update_num_computed_tokens_for_batch_change"]
+    F --> G["用修正后的 num_computed_tokens&#x3C;br/>算 positions / seq_lens / slot_mapping"]
+    G --> H["launch step N+1 forward"]
+    H --> I["forward 发出后才跑&#x3C;br/>deferred_state_corrections_fn&#x3C;br/>此时才 synchronize 改 CPU 账本"]</pre>
+<p>和改前比，<strong>launch 不再等 synchronize</strong>。GPU 权威，CPU 乐观。</p>
+<pre class="mermaid">sequenceDiagram
+    participant CPU
+    participant GPU
+
+    Note over GPU: step N sample
+    GPU-->>CPU: 非阻塞 copy count（不 wait）
+    Note over CPU: step N+1 按全接受 prepare
+    CPU->>GPU: launch kernel 修正长度
+    CPU->>GPU: launch step N+1 forward
+    Note over GPU: 计算连续，几乎无空闲
+    GPU-->>CPU: forward 发出后再 sync 改 CPU 账</pre>
+<h4 id="14-mtp-zero-bubble--不等的话-gpu-在做什么">不等的话 GPU 在做什么</h4>
+<p>不等，不是让 GPU 空着瞎跑，也不是 GPU 还在算「接受了几个」。<strong>接受个数 GPU 在 step N sample 时已经算完了</strong>，就放在 <code>valid_sampled_token_count_gpu</code> 上。CPU 再等一次 D2H，只是为了自己改账本，GPU 从这次等里拿不到任何新计算。</p>
+<p>CPU 不等之后，它马上按乐观假设把下一拍 kernel 推进 GPU 队列。GPU 接着干的是 <strong>step N+1 自己的活</strong>：</p>
+<pre class="astro-code astro-code-themes github-light github-dark-dimmed" style="background-color:#fff;--shiki-dark-bg:#22272e;color:#24292e;--shiki-dark:#adbac7; overflow-x: auto;" tabindex="0" data-language="text"><code><span class="line"><span>step N 已经做完:</span></span>
+<span class="line"><span>  target forward → sample →（可选）draft</span></span>
+<span class="line"><span>  valid_count 已经在 GPU 上</span></span>
+<span class="line"><span></span></span>
+<span class="line"><span>CPU 不等，立刻 enqueue:</span></span>
+<span class="line"><span>  ① update_num_computed_tokens_for_batch_change   用 GPU 上的 valid_count 改长度</span></span>
+<span class="line"><span>  ② positions / seq_lens / slot_mapping            用修正后的 computed 算</span></span>
+<span class="line"><span>  ③ step N+1 的 target forward                     大头，几十 ms 量级的 MoE/注意力</span></span>
+<span class="line"><span></span></span>
+<span class="line"><span>与此同时（旁路，不挡 ①②③）:</span></span>
+<span class="line"><span>  copy stream 把 valid_count 非阻塞抄到 CPU</span></span>
+<span class="line"><span>  CPU 在 ③ 已经 launch 之后才 synchronize，改自己的账本</span></span></code></pre>
+<p>所以时间线上比的是这件事：</p>
+<pre class="astro-code astro-code-themes github-light github-dark-dimmed" style="background-color:#fff;--shiki-dark-bg:#22272e;color:#24292e;--shiki-dark:#adbac7; overflow-x: auto;" tabindex="0" data-language="text"><code><span class="line"><span>改前 GPU:  [step N sample/draft] [---- 空等 CPU 5ms+ ----] [step N+1 forward]</span></span>
+<span class="line"><span>改后 GPU:  [step N sample/draft] [修正 kernel ~0.1ms] [step N+1 forward 立刻接上]</span></span>
+<span class="line"><span>                                         ↑</span></span>
+<span class="line"><span>                                    旁路 D2H，CPU 自己慢慢拿</span></span></code></pre>
+<p>GPU 不等 CPU 的原因：下一拍要的「真实长度」GPU 自己有，kernel 当场改；CPU 要的只是 scheduler / hybrid 账本，可以等 forward 飞起来再拿。</p>
+<hr>
+<h3 id="14-mtp-zero-bubble--4-逐步对代码">4. 逐步对代码</h3>
+<p>下面都来自 <code>#32951</code> 的 <code>gpu_model_runner.py</code> / <code>spec_decode/utils.py</code>。</p>
+<h4 id="14-mtp-zero-bubble--41-step-n把接受个数留在-gpu不堵下一拍">4.1 step N：把接受个数留在 GPU，不堵下一拍</h4>
+<p>sample 之后，drafter 在 GPU 上算出 <code>valid_sampled_tokens_count</code>（<code>1 + 真正接受的 draft 数</code>）。<code>_copy_valid_sampled_token_count</code> 做两件事：</p>
+<ol>
+<li>另开 copy stream，<strong>non_blocking</strong> 抄到 CPU（给以后记账用）</li>
+<li>零气泡模式下把 <strong>GPU tensor 指针 stash 住</strong>，下一拍 <code>_prepare_inputs</code> 直接用</li>
+</ol>
+<pre class="astro-code astro-code-themes github-light github-dark-dimmed" style="background-color:#fff;--shiki-dark-bg:#22272e;color:#24292e;--shiki-dark:#adbac7; overflow-x: auto;" tabindex="0" data-language="python"><code><span class="line"><span style="color:#D73A49;--shiki-dark:#F47067">def</span><span style="color:#6F42C1;--shiki-dark:#DCBDFB"> _copy_valid_sampled_token_count</span><span style="color:#24292E;--shiki-dark:#ADBAC7">(</span></span>
+<span class="line"><span style="color:#24292E;--shiki-dark:#ADBAC7">    self, next_token_ids: torch.Tensor, valid_sampled_tokens_count: torch.Tensor</span></span>
+<span class="line"><span style="color:#24292E;--shiki-dark:#ADBAC7">) -> </span><span style="color:#005CC5;--shiki-dark:#6CB6FF">None</span><span style="color:#24292E;--shiki-dark:#ADBAC7">:</span></span>
+<span class="line"><span style="color:#D73A49;--shiki-dark:#F47067">    with</span><span style="color:#24292E;--shiki-dark:#ADBAC7"> torch.cuda.stream(</span><span style="color:#005CC5;--shiki-dark:#6CB6FF">self</span><span style="color:#24292E;--shiki-dark:#ADBAC7">.valid_sampled_token_count_copy_stream):</span></span>
+<span class="line"><span style="color:#005CC5;--shiki-dark:#6CB6FF">        self</span><span style="color:#24292E;--shiki-dark:#ADBAC7">.valid_sampled_token_count_copy_stream.wait_stream(default_stream)</span></span>
+<span class="line"><span style="color:#24292E;--shiki-dark:#ADBAC7">        counts_cpu[: counts.shape[</span><span style="color:#005CC5;--shiki-dark:#6CB6FF">0</span><span style="color:#24292E;--shiki-dark:#ADBAC7">]].copy_(counts, </span><span style="color:#E36209;--shiki-dark:#F69D50">non_blocking</span><span style="color:#D73A49;--shiki-dark:#F47067">=</span><span style="color:#005CC5;--shiki-dark:#6CB6FF">True</span><span style="color:#24292E;--shiki-dark:#ADBAC7">)</span></span>
+<span class="line"><span style="color:#005CC5;--shiki-dark:#6CB6FF">        self</span><span style="color:#24292E;--shiki-dark:#ADBAC7">.valid_sampled_token_count_event.record()</span></span>
+<span class="line"></span>
+<span class="line"><span style="color:#D73A49;--shiki-dark:#F47067">    if</span><span style="color:#005CC5;--shiki-dark:#6CB6FF"> self</span><span style="color:#24292E;--shiki-dark:#ADBAC7">.use_async_spec_decode:</span></span>
+<span class="line"><span style="color:#6A737D;--shiki-dark:#768390">        # 下一拍 GPU 修正用，不经过 CPU</span></span>
+<span class="line"><span style="color:#005CC5;--shiki-dark:#6CB6FF">        self</span><span style="color:#24292E;--shiki-dark:#ADBAC7">.valid_sampled_token_count_gpu </span><span style="color:#D73A49;--shiki-dark:#F47067">=</span><span style="color:#24292E;--shiki-dark:#ADBAC7"> valid_sampled_tokens_count</span></span></code></pre>
+<p>这里 <strong>没有 synchronize</strong>。</p>
+<h4 id="14-mtp-zero-bubble--42-step-n1-_update_statescpu-当全接受">4.2 step N+1 <code>_update_states</code>：CPU 当全接受</h4>
+<p>scheduler 送来的 <code>num_computed_tokens</code> 已经按「上一拍 scheduled 的 draft 全进了」往前加。零气泡路径不再立刻 <code>_get_valid_sampled_token_count()</code>，而是：</p>
+<pre class="astro-code astro-code-themes github-light github-dark-dimmed" style="background-color:#fff;--shiki-dark-bg:#22272e;color:#24292e;--shiki-dark:#adbac7; overflow-x: auto;" tabindex="0" data-language="python"><code><span class="line"><span style="color:#6A737D;--shiki-dark:#768390"># 乐观：上一拍 draft 全接受</span></span>
+<span class="line"><span style="color:#24292E;--shiki-dark:#ADBAC7">optimistic_num_accepted </span><span style="color:#D73A49;--shiki-dark:#F47067">=</span><span style="color:#24292E;--shiki-dark:#ADBAC7"> req_state.prev_num_draft_len</span></span>
+<span class="line"><span style="color:#24292E;--shiki-dark:#ADBAC7">req_state.output_token_ids.extend([</span><span style="color:#D73A49;--shiki-dark:#F47067">-</span><span style="color:#005CC5;--shiki-dark:#6CB6FF">1</span><span style="color:#24292E;--shiki-dark:#ADBAC7">] </span><span style="color:#D73A49;--shiki-dark:#F47067">*</span><span style="color:#24292E;--shiki-dark:#ADBAC7"> optimistic_num_accepted)</span></span>
+<span class="line"></span>
+<span class="line"><span style="color:#24292E;--shiki-dark:#ADBAC7">deferred_spec_decode_corrections.append(</span></span>
+<span class="line"><span style="color:#24292E;--shiki-dark:#ADBAC7">    (req_id, optimistic_num_accepted, req_state)</span></span>
+<span class="line"><span style="color:#24292E;--shiki-dark:#ADBAC7">)</span></span>
+<span class="line"><span style="color:#005CC5;--shiki-dark:#6CB6FF">self</span><span style="color:#24292E;--shiki-dark:#ADBAC7">.prev_num_draft_tokens.np[prev_req_index] </span><span style="color:#D73A49;--shiki-dark:#F47067">=</span><span style="color:#24292E;--shiki-dark:#ADBAC7"> optimistic_num_accepted</span></span></code></pre>
+<p>注释写得很直：<em>Optimistically assume all accepted; queue up a correction to be called after the model forward… Corrected on GPU in <code>_prepare_inputs</code>.</em></p>
+<p><code>prev_num_draft_len</code> 的步进（注释里的例子）：</p>
+<pre class="astro-code astro-code-themes github-light github-dark-dimmed" style="background-color:#fff;--shiki-dark-bg:#22272e;color:#24292e;--shiki-dark:#adbac7; overflow-x: auto;" tabindex="0" data-language="text"><code><span class="line"><span>step1: computed=0,           spec=[],    prev_draft=0</span></span>
+<span class="line"><span>step2: computed=prompt_len,  spec=[a,b], prev_draft=0</span></span>
+<span class="line"><span>step3: computed=prompt_len+2, spec=[c,d], prev_draft=2</span></span>
+<span class="line"><span>        ↑ 从这一拍起，CPU 账里已经含上一拍的 spec 长度</span></span></code></pre>
+<p><code>_update_states</code> 返回一个 <strong>闭包</strong> <code>correct_spec_decode_token_counts</code>，先不跑。真正 sync、按拒绝个数往回减，要等本拍 forward launch 之后（见 4.5）。</p>
+<h4 id="14-mtp-zero-bubble--43-_prepare_inputs先算乐观-seq_lens">4.3 <code>_prepare_inputs</code>：先算乐观 seq_lens</h4>
+<pre class="astro-code astro-code-themes github-light github-dark-dimmed" style="background-color:#fff;--shiki-dark-bg:#22272e;color:#24292e;--shiki-dark:#adbac7; overflow-x: auto;" tabindex="0" data-language="python"><code><span class="line"><span style="color:#6A737D;--shiki-dark:#768390"># 假定上一拍 draft 全接受</span></span>
+<span class="line"><span style="color:#24292E;--shiki-dark:#ADBAC7">torch.add(</span></span>
+<span class="line"><span style="color:#005CC5;--shiki-dark:#6CB6FF">    self</span><span style="color:#24292E;--shiki-dark:#ADBAC7">.input_batch.num_computed_tokens_cpu_tensor[:num_reqs],</span></span>
+<span class="line"><span style="color:#24292E;--shiki-dark:#ADBAC7">    torch.from_numpy(num_scheduled_tokens),</span></span>
+<span class="line"><span style="color:#E36209;--shiki-dark:#F69D50">    out</span><span style="color:#D73A49;--shiki-dark:#F47067">=</span><span style="color:#005CC5;--shiki-dark:#6CB6FF">self</span><span style="color:#24292E;--shiki-dark:#ADBAC7">.optimistic_seq_lens_cpu[:num_reqs],</span></span>
+<span class="line"><span style="color:#24292E;--shiki-dark:#ADBAC7">)</span></span></code></pre>
+<p><code>optimistic_seq_lens = computed_cpu + scheduled</code>。attention metadata 的 <code>max_seq_len</code>、discard mask 先用这个乐观值，避免等 GPU。</p>
+<p>同时建 <code>prev_positions</code>：当前 batch 第 i 行 ↔ 上一拍第几行（新请求是 -1）。后面 kernel 用它去 gather 上一拍的 <code>valid_sampled_token_count_gpu</code>。</p>
+<h4 id="14-mtp-zero-bubble--44-设备端修正这条是零气泡的心脏">4.4 设备端修正（这条是零气泡的心脏）</h4>
+<pre class="astro-code astro-code-themes github-light github-dark-dimmed" style="background-color:#fff;--shiki-dark-bg:#22272e;color:#24292e;--shiki-dark:#adbac7; overflow-x: auto;" tabindex="0" data-language="python"><code><span class="line"><span style="color:#D73A49;--shiki-dark:#F47067">if</span><span style="color:#24292E;--shiki-dark:#ADBAC7"> (</span></span>
+<span class="line"><span style="color:#005CC5;--shiki-dark:#6CB6FF">    self</span><span style="color:#24292E;--shiki-dark:#ADBAC7">.use_async_spec_decode</span></span>
+<span class="line"><span style="color:#D73A49;--shiki-dark:#F47067">    and</span><span style="color:#005CC5;--shiki-dark:#6CB6FF"> self</span><span style="color:#24292E;--shiki-dark:#ADBAC7">.valid_sampled_token_count_gpu </span><span style="color:#D73A49;--shiki-dark:#F47067">is</span><span style="color:#D73A49;--shiki-dark:#F47067"> not</span><span style="color:#005CC5;--shiki-dark:#6CB6FF"> None</span></span>
+<span class="line"><span style="color:#D73A49;--shiki-dark:#F47067">    and</span><span style="color:#24292E;--shiki-dark:#ADBAC7"> prev_req_id_to_index</span></span>
+<span class="line"><span style="color:#24292E;--shiki-dark:#ADBAC7">):</span></span>
+<span class="line"><span style="color:#24292E;--shiki-dark:#ADBAC7">    update_num_computed_tokens_for_batch_change(</span></span>
+<span class="line"><span style="color:#005CC5;--shiki-dark:#6CB6FF">        self</span><span style="color:#24292E;--shiki-dark:#ADBAC7">.num_computed_tokens,              </span><span style="color:#6A737D;--shiki-dark:#768390"># 本拍 GPU 上的 computed</span></span>
+<span class="line"><span style="color:#005CC5;--shiki-dark:#6CB6FF">        self</span><span style="color:#24292E;--shiki-dark:#ADBAC7">.num_accepted_tokens.gpu[:num_reqs],</span></span>
+<span class="line"><span style="color:#005CC5;--shiki-dark:#6CB6FF">        self</span><span style="color:#24292E;--shiki-dark:#ADBAC7">.prev_positions.gpu[:num_reqs],    </span><span style="color:#6A737D;--shiki-dark:#768390"># 当前行 → 上一拍行</span></span>
+<span class="line"><span style="color:#005CC5;--shiki-dark:#6CB6FF">        self</span><span style="color:#24292E;--shiki-dark:#ADBAC7">.valid_sampled_token_count_gpu,    </span><span style="color:#6A737D;--shiki-dark:#768390"># 上一拍真实 valid_count</span></span>
+<span class="line"><span style="color:#005CC5;--shiki-dark:#6CB6FF">        self</span><span style="color:#24292E;--shiki-dark:#ADBAC7">.prev_num_draft_tokens.gpu,        </span><span style="color:#6A737D;--shiki-dark:#768390"># 上一拍乐观 draft 数</span></span>
+<span class="line"><span style="color:#24292E;--shiki-dark:#ADBAC7">        cpu_values,                            </span><span style="color:#6A737D;--shiki-dark:#768390"># 乐观 CPU computed</span></span>
+<span class="line"><span style="color:#24292E;--shiki-dark:#ADBAC7">    )</span></span></code></pre>
+<p>kernel 全文（<code>vllm/v1/spec_decode/utils.py</code>）：</p>
+<pre class="astro-code astro-code-themes github-light github-dark-dimmed" style="background-color:#fff;--shiki-dark-bg:#22272e;color:#24292e;--shiki-dark:#adbac7; overflow-x: auto;" tabindex="0" data-language="python"><code><span class="line"><span style="color:#6F42C1;--shiki-dark:#DCBDFB">@torch.compile</span><span style="color:#24292E;--shiki-dark:#ADBAC7">(</span><span style="color:#E36209;--shiki-dark:#F69D50">dynamic</span><span style="color:#D73A49;--shiki-dark:#F47067">=</span><span style="color:#005CC5;--shiki-dark:#6CB6FF">True</span><span style="color:#24292E;--shiki-dark:#ADBAC7">, </span><span style="color:#E36209;--shiki-dark:#F69D50">backend</span><span style="color:#D73A49;--shiki-dark:#F47067">=</span><span style="color:#24292E;--shiki-dark:#ADBAC7">current_platform.simple_compile_backend)</span></span>
+<span class="line"><span style="color:#D73A49;--shiki-dark:#F47067">def</span><span style="color:#6F42C1;--shiki-dark:#DCBDFB"> update_num_computed_tokens_for_batch_change</span><span style="color:#24292E;--shiki-dark:#ADBAC7">(</span></span>
+<span class="line"><span style="color:#24292E;--shiki-dark:#ADBAC7">    num_computed_tokens,</span></span>
+<span class="line"><span style="color:#24292E;--shiki-dark:#ADBAC7">    num_accepted_tokens,</span></span>
+<span class="line"><span style="color:#24292E;--shiki-dark:#ADBAC7">    prev_positions,</span></span>
+<span class="line"><span style="color:#24292E;--shiki-dark:#ADBAC7">    valid_sampled_token_count,</span></span>
+<span class="line"><span style="color:#24292E;--shiki-dark:#ADBAC7">    prev_num_draft_tokens,</span></span>
+<span class="line"><span style="color:#24292E;--shiki-dark:#ADBAC7">    cpu_num_computed_tokens,</span></span>
+<span class="line"><span style="color:#24292E;--shiki-dark:#ADBAC7">) -> </span><span style="color:#005CC5;--shiki-dark:#6CB6FF">None</span><span style="color:#24292E;--shiki-dark:#ADBAC7">:</span></span>
+<span class="line"><span style="color:#24292E;--shiki-dark:#ADBAC7">    gather_indices </span><span style="color:#D73A49;--shiki-dark:#F47067">=</span><span style="color:#24292E;--shiki-dark:#ADBAC7"> prev_positions.clamp(</span><span style="color:#E36209;--shiki-dark:#F69D50">min</span><span style="color:#D73A49;--shiki-dark:#F47067">=</span><span style="color:#005CC5;--shiki-dark:#6CB6FF">0</span><span style="color:#24292E;--shiki-dark:#ADBAC7">)</span></span>
+<span class="line"></span>
+<span class="line"><span style="color:#24292E;--shiki-dark:#ADBAC7">    valid_counts </span><span style="color:#D73A49;--shiki-dark:#F47067">=</span><span style="color:#24292E;--shiki-dark:#ADBAC7"> valid_sampled_token_count[gather_indices]</span></span>
+<span class="line"><span style="color:#24292E;--shiki-dark:#ADBAC7">    prev_computed </span><span style="color:#D73A49;--shiki-dark:#F47067">=</span><span style="color:#24292E;--shiki-dark:#ADBAC7"> num_computed_tokens[gather_indices]</span></span>
+<span class="line"><span style="color:#24292E;--shiki-dark:#ADBAC7">    prev_drafts </span><span style="color:#D73A49;--shiki-dark:#F47067">=</span><span style="color:#24292E;--shiki-dark:#ADBAC7"> prev_num_draft_tokens[gather_indices]</span></span>
+<span class="line"></span>
+<span class="line"><span style="color:#24292E;--shiki-dark:#ADBAC7">    participating </span><span style="color:#D73A49;--shiki-dark:#F47067">=</span><span style="color:#24292E;--shiki-dark:#ADBAC7"> (prev_positions </span><span style="color:#D73A49;--shiki-dark:#F47067">>=</span><span style="color:#005CC5;--shiki-dark:#6CB6FF"> 0</span><span style="color:#24292E;--shiki-dark:#ADBAC7">) </span><span style="color:#D73A49;--shiki-dark:#F47067">&#x26;</span><span style="color:#24292E;--shiki-dark:#ADBAC7"> (prev_drafts </span><span style="color:#D73A49;--shiki-dark:#F47067">></span><span style="color:#005CC5;--shiki-dark:#6CB6FF"> 0</span><span style="color:#24292E;--shiki-dark:#ADBAC7">)</span></span>
+<span class="line"><span style="color:#24292E;--shiki-dark:#ADBAC7">    corrected </span><span style="color:#D73A49;--shiki-dark:#F47067">=</span><span style="color:#24292E;--shiki-dark:#ADBAC7"> prev_computed </span><span style="color:#D73A49;--shiki-dark:#F47067">+</span><span style="color:#24292E;--shiki-dark:#ADBAC7"> valid_counts.int()</span></span>
+<span class="line"></span>
+<span class="line"><span style="color:#24292E;--shiki-dark:#ADBAC7">    num_computed_tokens[:n].copy_(</span></span>
+<span class="line"><span style="color:#24292E;--shiki-dark:#ADBAC7">        torch.where(participating, corrected, cpu_num_computed_tokens)</span></span>
+<span class="line"><span style="color:#24292E;--shiki-dark:#ADBAC7">    )</span></span>
+<span class="line"><span style="color:#24292E;--shiki-dark:#ADBAC7">    num_accepted_tokens.copy_(</span></span>
+<span class="line"><span style="color:#24292E;--shiki-dark:#ADBAC7">        torch.where(participating, valid_counts, num_accepted_tokens)</span></span>
+<span class="line"><span style="color:#24292E;--shiki-dark:#ADBAC7">    )</span></span></code></pre>
+<p>用数字走一遍。上一拍 draft 2 个，target 只接受 1 个（再加 bonus token，<code>valid_count = 2</code>）：</p>
+<pre class="astro-code astro-code-themes github-light github-dark-dimmed" style="background-color:#fff;--shiki-dark-bg:#22272e;color:#24292e;--shiki-dark:#adbac7; overflow-x: auto;" tabindex="0" data-language="text"><code><span class="line"><span>valid_count     = 1 + accepted_drafts = 2</span></span>
+<span class="line"><span>CPU 乐观 computed 已经 +3（2 draft + 1 bonus）</span></span>
+<span class="line"><span>kernel:</span></span>
+<span class="line"><span>  participating = True</span></span>
+<span class="line"><span>  num_computed  = prev_gpu_computed + 2     # 只加真正有效的</span></span>
+<span class="line"><span>  rejected      = prev_drafts + 1 - valid_count</span></span>
+<span class="line"><span>                = 2 + 1 - 2 = 1             # 拒掉 1 个</span></span>
+<span class="line"><span>新请求 / prefill（prev_positions &#x3C; 0 或 prev_drafts == 0）:</span></span>
+<span class="line"><span>  直接用 cpu_num_computed_tokens，不改</span></span></code></pre>
+<p>修正完立刻在 GPU 上重算，不再等 CPU：</p>
+<pre class="astro-code astro-code-themes github-light github-dark-dimmed" style="background-color:#fff;--shiki-dark-bg:#22272e;color:#24292e;--shiki-dark:#adbac7; overflow-x: auto;" tabindex="0" data-language="python"><code><span class="line"><span style="color:#005CC5;--shiki-dark:#6CB6FF">self</span><span style="color:#24292E;--shiki-dark:#ADBAC7">.positions[</span><span style="color:#005CC5;--shiki-dark:#6CB6FF">...</span><span style="color:#24292E;--shiki-dark:#ADBAC7">] </span><span style="color:#D73A49;--shiki-dark:#F47067">=</span><span style="color:#24292E;--shiki-dark:#ADBAC7"> num_computed_tokens[req_indices] </span><span style="color:#D73A49;--shiki-dark:#F47067">+</span><span style="color:#24292E;--shiki-dark:#ADBAC7"> query_pos</span></span>
+<span class="line"><span style="color:#005CC5;--shiki-dark:#6CB6FF">self</span><span style="color:#24292E;--shiki-dark:#ADBAC7">.seq_lens[:num_reqs] </span><span style="color:#D73A49;--shiki-dark:#F47067">=</span><span style="color:#24292E;--shiki-dark:#ADBAC7"> num_computed_tokens </span><span style="color:#D73A49;--shiki-dark:#F47067">+</span><span style="color:#24292E;--shiki-dark:#ADBAC7"> num_scheduled_tokens</span></span>
+<span class="line"><span style="color:#005CC5;--shiki-dark:#6CB6FF">self</span><span style="color:#24292E;--shiki-dark:#ADBAC7">.input_batch.block_table.compute_slot_mapping(</span><span style="color:#005CC5;--shiki-dark:#6CB6FF">...</span><span style="color:#24292E;--shiki-dark:#ADBAC7">)  </span><span style="color:#6A737D;--shiki-dark:#768390"># 也在 GPU</span></span></code></pre>
+<p>M-RoPE / XD-RoPE 再补一刀 drift：<code>gpu_computed - cpu_optimistic</code>，把位置编码扳回来。</p>
+<pre class="mermaid">flowchart LR
+    subgraph CPU乐观
+      C1["computed_cpu 按全接受往前加"]
+      C2["optimistic_seq_lens"]
+    end
+    subgraph GPU权威
+      G1["valid_count 来自上一拍 sample"]
+      G2["kernel: computed = prev + valid_count"]
+      G3["positions / seq_lens / slot"]
+    end
+    C1 --> G2
+    G1 --> G2
+    G2 --> G3</pre>
+<h4 id="14-mtp-zero-bubble--45-forward-发出之后才改-cpu-账本">4.5 forward 发出之后，才改 CPU 账本</h4>
+<p><code>execute_model</code> 里：</p>
+<pre class="astro-code astro-code-themes github-light github-dark-dimmed" style="background-color:#fff;--shiki-dark-bg:#22272e;color:#24292e;--shiki-dark:#adbac7; overflow-x: auto;" tabindex="0" data-language="python"><code><span class="line"><span style="color:#24292E;--shiki-dark:#ADBAC7">deferred_state_corrections_fn </span><span style="color:#D73A49;--shiki-dark:#F47067">=</span><span style="color:#005CC5;--shiki-dark:#6CB6FF"> self</span><span style="color:#24292E;--shiki-dark:#ADBAC7">._update_states(scheduler_output)</span></span>
+<span class="line"><span style="color:#6A737D;--shiki-dark:#768390"># ... _prepare_inputs（GPU 已修正）...</span></span>
+<span class="line"><span style="color:#6A737D;--shiki-dark:#768390"># ... launch target forward ...</span></span>
+<span class="line"></span>
+<span class="line"><span style="color:#6A737D;--shiki-dark:#768390"># Now the batch has been launched we can wait for corrections</span></span>
+<span class="line"><span style="color:#6A737D;--shiki-dark:#768390"># from the previous model forward without breaking async scheduling.</span></span>
+<span class="line"><span style="color:#D73A49;--shiki-dark:#F47067">if</span><span style="color:#24292E;--shiki-dark:#ADBAC7"> deferred_state_corrections_fn:</span></span>
+<span class="line"><span style="color:#24292E;--shiki-dark:#ADBAC7">    deferred_state_corrections_fn()</span></span></code></pre>
+<p>闭包这时才 <code>synchronize()</code>，按真实接受个数把 CPU 上多加的减回去：</p>
+<pre class="astro-code astro-code-themes github-light github-dark-dimmed" style="background-color:#fff;--shiki-dark-bg:#22272e;color:#24292e;--shiki-dark:#adbac7; overflow-x: auto;" tabindex="0" data-language="python"><code><span class="line"><span style="color:#D73A49;--shiki-dark:#F47067">def</span><span style="color:#6F42C1;--shiki-dark:#DCBDFB"> correct_spec_decode_token_counts</span><span style="color:#24292E;--shiki-dark:#ADBAC7">():</span></span>
+<span class="line"><span style="color:#24292E;--shiki-dark:#ADBAC7">    valid_sampled_token_count </span><span style="color:#D73A49;--shiki-dark:#F47067">=</span><span style="color:#005CC5;--shiki-dark:#6CB6FF"> self</span><span style="color:#24292E;--shiki-dark:#ADBAC7">._get_valid_sampled_token_count()  </span><span style="color:#6A737D;--shiki-dark:#768390"># 这里才 sync</span></span>
+<span class="line"><span style="color:#005CC5;--shiki-dark:#6CB6FF">    ...</span></span>
+<span class="line"><span style="color:#24292E;--shiki-dark:#ADBAC7">    num_accepted </span><span style="color:#D73A49;--shiki-dark:#F47067">=</span><span style="color:#24292E;--shiki-dark:#ADBAC7"> valid_sampled_token_count[prev_req_index] </span><span style="color:#D73A49;--shiki-dark:#F47067">-</span><span style="color:#005CC5;--shiki-dark:#6CB6FF"> 1</span></span>
+<span class="line"><span style="color:#24292E;--shiki-dark:#ADBAC7">    correction </span><span style="color:#D73A49;--shiki-dark:#F47067">=</span><span style="color:#24292E;--shiki-dark:#ADBAC7"> optimistic_num_accepted </span><span style="color:#D73A49;--shiki-dark:#F47067">-</span><span style="color:#24292E;--shiki-dark:#ADBAC7"> num_accepted</span></span>
+<span class="line"><span style="color:#24292E;--shiki-dark:#ADBAC7">    req_state.num_computed_tokens </span><span style="color:#D73A49;--shiki-dark:#F47067">-=</span><span style="color:#24292E;--shiki-dark:#ADBAC7"> correction</span></span>
+<span class="line"><span style="color:#005CC5;--shiki-dark:#6CB6FF">    self</span><span style="color:#24292E;--shiki-dark:#ADBAC7">.input_batch.num_computed_tokens_cpu[cur_req_index] </span><span style="color:#D73A49;--shiki-dark:#F47067">-=</span><span style="color:#24292E;--shiki-dark:#ADBAC7"> correction</span></span></code></pre>
+<p>sync 和 GPU 计算重叠，不再挡 launch。例外：<code>mamba_cache_mode == "align"</code> 时，<code>preprocess_mamba</code> 必须读 CPU 上的 <code>num_computed_tokens</code>，会在 preprocess <strong>之前</strong>先跑这个闭包（会牺牲一点零气泡，换对齐正确）。</p>
+<p>Hybrid（Qwen3.5 GDN）在 sample 之后还有 <code>_update_states_after_model_execute</code>：在 GPU 上从 <code>sampled_token_ids</code> 里找第一个 <code>-1</code>，得到 <code>num_accepted_tokens</code>，下一拍用来挪线性注意力状态。<code>#32951</code> 里对 align 模式仍有一处 <code>.cpu()</code>，注释写着 <em>TODO: Remove .cpu() sync to enable fully async for hybrid</em>。后面社区又用 <code>#38556</code> / <code>#45100</code> 修 async 下行重排把接受个数抄错的问题。</p>
+<hr>
+<h3 id="14-mtp-zero-bubble--5-和本项目--昇腾的对应">5. 和本项目 / 昇腾的对应</h3>
+<table>
+<thead>
+<tr>
+<th></th>
+<th>社区 vLLM</th>
+<th>本项目 / vllm-ascend</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>开关</td>
+<td><code>--async-scheduling</code> + spec</td>
+<td><code>ENABLE_ZERO_BUBBLE=1</code>（外加适配）</td>
+</tr>
+<tr>
+<td>修正 kernel</td>
+<td><code>update_num_computed_tokens_for_batch_change</code></td>
+<td>同名，在 <code>vllm_ascend/spec_decode/utils.py</code></td>
+</tr>
+<tr>
+<td>seq_lens</td>
+<td>以 GPU tensor 为权威</td>
+<td>昇腾 page attention 要 CPU <code>seq_lens</code>，所以多了 <code>optimistic_seq_lens_cpu</code> 的非阻塞回抄，或 <code>correct_optimistic_seq_lens_cpu</code>（同一套 <code>rejected = prev_drafts+1-valid_count</code>）</td>
+</tr>
+<tr>
+<td>0.19.rc1</td>
+<td>已合入</td>
+<td><code>platform.py</code> 曾因缺设备侧修正而关掉 async+spec，要 <code>#7640</code> + <code>#8461</code> 才真正亮</td>
+</tr>
+</tbody>
+</table>
+<hr>
+<h3 id="14-mtp-zero-bubble--6-一句话串起来">6. 一句话串起来</h3>
+<pre class="astro-code astro-code-themes github-light github-dark-dimmed" style="background-color:#fff;--shiki-dark-bg:#22272e;color:#24292e;--shiki-dark:#adbac7; overflow-x: auto;" tabindex="0" data-language="text"><code><span class="line"><span>CPU 不再问「上一拍接受了几个」才敢 launch。</span></span>
+<span class="line"><span>它先当全接受把下一步发到 GPU；</span></span>
+<span class="line"><span>GPU 用上一拍留下的 valid_count 把 computed/positions/slot 改对；</span></span>
+<span class="line"><span>CPU 账本等 forward 已经在飞再 synchronize 减回去。</span></span></code></pre>
+<p>这就是「所有修正在设备端完成，不把计数拉回 CPU 再开下一轮」。</p> </section> <script>
+  (() => {
+    const menu = document.querySelector('.chapter-menu');
+    document.addEventListener('click', event => {
+      if (menu.open && (!menu.contains(event.target) || event.target.closest('a'))) menu.open = false;
+    });
+    menu.addEventListener('keydown', event => {
+      if (event.key === 'Escape') {
+        menu.open = false;
+        menu.querySelector('summary').focus();
+      }
+    });
+    menu.addEventListener('focusout', event => {
+      if (event.relatedTarget && !menu.contains(event.relatedTarget)) menu.open = false;
+    });
+  })();
+</script> <style>
+  html { scroll-behavior: auto; }
+  .prose [id] { scroll-margin-top: 4rem; }
+  .chapter-menu {
+    position: sticky;
+    top: 0;
+    z-index: 5;
+    font: 0.95rem/1.6 var(--sans);
+    background: var(--bg);
+    border-block: 1px solid var(--line);
+  }
+  .chapter-menu summary { cursor: pointer; padding-block: .7rem; color: var(--accent); }
+  .chapter-menu summary span { float: right; color: var(--muted); font-size: .85rem; }
+  .chapter-menu nav {
+    position: absolute;
+    inset: 100% 0 auto;
+    display: grid;
+    grid-template-columns: repeat(auto-fit, minmax(min(16rem, 100%), 1fr));
+    max-height: 65vh;
+    overflow-y: auto;
+    overscroll-behavior: contain;
+    padding: .5rem .75rem 1rem;
+    background: var(--bg);
+    border: 1px solid var(--line);
+    box-shadow: 0 12px 20px var(--shadow);
+  }
+  .chapter-menu strong { grid-column: 1 / -1; padding: .6rem .25rem .2rem; color: var(--accent); }
+  .prose .chapter-menu a { display: flex; padding: .55rem .25rem; color: var(--ink); }
+  .chapter-menu a:is(:hover,:focus-visible) { background: var(--accent-soft); }
+  .chapter-menu a span { font-family: var(--mono); margin-right: .65rem; color: var(--muted); }
+  .prose .chapter > h2 {
+    border-top: 1px solid var(--line);
+    padding-top: 1.25rem;
+    margin: 3rem 0 1.25rem;
+    display: flex;
+    align-items: baseline;
+    gap: .8rem;
+  }
+  .chapter > h2 span { font: 1rem var(--mono); color: var(--accent); }
+  .chapter { overflow-wrap: anywhere; }
+</style> </div> </article>  </main> <footer class="site-footer">© 2026 caocheng</footer> </div> <script>
       (function () {
         var button = document.getElementById('theme-toggle');
         if (!button) return;

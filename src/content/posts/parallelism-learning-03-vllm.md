@@ -158,7 +158,7 @@ last rank:   RMSNorm + lm_head
 
 ### DP：调度而不是层
 
-稠密 DP 没有模型层分支，详细逐步方法见 [02-strategies.md](/posts/parallelism-learning-02-strategies/)。这里只钉文件：
+稠密 DP 没有模型层分支，详细逐步方法见 [六种并行策略](/posts/parallelism-learning-02-strategies/)。这里只钉文件：
 
 ```text
 launch_core_engines
@@ -189,7 +189,7 @@ DPEngineCoreProc.run_busy_loop（仅 MoE）
 
 ### EP：FusedMoE
 
-三维切分（`moe_ep` / `moe_tp` / `moe_dp`）的概念见 [02-strategies.md](/posts/parallelism-learning-02-strategies/)。vLLM 的暴露更窄：
+三维切分（`moe_ep` / `moe_tp` / `moe_dp`）的概念见 [六种并行策略](/posts/parallelism-learning-02-strategies/)。vLLM 的暴露更窄：
 
 ```text
 不开 --enable-expert-parallel

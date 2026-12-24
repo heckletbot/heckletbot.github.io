@@ -1,0 +1,88 @@
+---
+import { render } from 'astro:content';
+import type { Post } from '../data/posts';
+
+interface Props {
+  parts: { id: string; title: string; group?: string; entry: Post }[];
+}
+const chapters = await Promise.all(Astro.props.parts.map(async ({ entry, ...part }, i) => ({
+  ...part, number: String(i + 1).padStart(2, '0'), Content: (await render(entry)).Content,
+})));
+---
+<details class="chapter-menu" id="文档">
+  <summary>本文目录 <span>共 {chapters.length} 节</span></summary>
+  <nav aria-label="章节目录">
+    {chapters.map(({ id, title, number, group }) => (
+      <>
+        {group && <strong>{group}</strong>}
+        <a href={'#' + id}><span>{number}</span>{title}</a>
+      </>
+    ))}
+  </nav>
+</details>
+<slot />
+{chapters.map(({ id, title, number, Content }) => (
+  <section class="chapter" aria-labelledby={id}>
+    <h2 id={id}><span aria-hidden="true">{number}</span>{title}</h2>
+    <Content />
+  </section>
+))}
+
+<script is:inline>
+  (() => {
+    const menu = document.querySelector('.chapter-menu');
+    document.addEventListener('click', event => {
+      if (menu.open && (!menu.contains(event.target) || event.target.closest('a'))) menu.open = false;
+    });
+    menu.addEventListener('keydown', event => {
+      if (event.key === 'Escape') {
+        menu.open = false;
+        menu.querySelector('summary').focus();
+      }
+    });
+    menu.addEventListener('focusout', event => {
+      if (event.relatedTarget && !menu.contains(event.relatedTarget)) menu.open = false;
+    });
+  })();
+</script>
+<style is:inline>
+  html { scroll-behavior: auto; }
+  .prose [id] { scroll-margin-top: 4rem; }
+  .chapter-menu {
+    position: sticky;
+    top: 0;
+    z-index: 5;
+    font: 0.95rem/1.6 var(--sans);
+    background: var(--bg);
+    border-block: 1px solid var(--line);
+  }
+  .chapter-menu summary { cursor: pointer; padding-block: .7rem; color: var(--accent); }
+  .chapter-menu summary span { float: right; color: var(--muted); font-size: .85rem; }
+  .chapter-menu nav {
+    position: absolute;
+    inset: 100% 0 auto;
+    display: grid;
+    grid-template-columns: repeat(auto-fit, minmax(min(16rem, 100%), 1fr));
+    max-height: 65vh;
+    overflow-y: auto;
+    overscroll-behavior: contain;
+    padding: .5rem .75rem 1rem;
+    background: var(--bg);
+    border: 1px solid var(--line);
+    box-shadow: 0 12px 20px var(--shadow);
+  }
+  .chapter-menu strong { grid-column: 1 / -1; padding: .6rem .25rem .2rem; color: var(--accent); }
+  .prose .chapter-menu a { display: flex; padding: .55rem .25rem; color: var(--ink); }
+  .chapter-menu a:is(:hover,:focus-visible) { background: var(--accent-soft); }
+  .chapter-menu a span { font-family: var(--mono); margin-right: .65rem; color: var(--muted); }
+  .prose .chapter > h2 {
+    border-top: 1px solid var(--line);
+    padding-top: 1.25rem;
+    margin: 3rem 0 1.25rem;
+    display: flex;
+    align-items: baseline;
+    gap: .8rem;
+  }
+  .chapter > h2 span { font: 1rem var(--mono); color: var(--accent); }
+  .chapter { overflow-wrap: anywhere; }
+</style>

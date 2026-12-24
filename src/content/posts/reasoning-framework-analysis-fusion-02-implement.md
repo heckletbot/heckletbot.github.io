@@ -53,5 +53,3 @@ CV：**`GetTensorC` 进 UB 时 `baseM * baseN * sizeof(dtype)` ≤ UB**。切太
 Host 用 `MultiCoreMatmulTiling`，buffer 用 `GetCoreMemSize`，`SetBufferSpace(-1,-1,-1)` 表示吃满硬件，禁止写死 256KB。Workspace = 用户块 + `GetLibApiWorkSpaceSize()`。变体用 `TILING_KEY_IS`（策略×dtype）。Tiling 函数可用 `ContextBuilder` 单独测。
 
 Vector 计算优先连续 API（`Add(dst,src,count)`）；带 mask 的多维 API 会挡住编译器自动融合，Launch 又碎回去。
-
-下一篇：[接到 vllm-ascend](/posts/reasoning-framework-analysis-fusion-03-integrate/)。

@@ -68,5 +68,3 @@ listed: false
 3. 流量是短还是长、目标是吞吐还是时延。
 4. 现在的并行和 PD 切法是什么，基线数字是多少。
 5. 然后才进入请求路径和 Profiling。
-
-下一篇：[请求路径](/posts/reasoning-framework-analysis-process-03-request-path/)。

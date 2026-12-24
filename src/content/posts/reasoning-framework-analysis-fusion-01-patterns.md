@@ -73,5 +73,3 @@ Serving 里还常见：AllGather 与 unpad、pad 与 AllReduce、matmul 与 redu
 | AllReduce 后立刻 RMSNorm / GEMM | #5 #13 |
 | Matmul 的 Vector 利用率接近 0 | #11 |
 | MoE 专家 int8 路径 | #8 #9 #10 |
-
-下一篇：[实现与 tiling](/posts/reasoning-framework-analysis-fusion-02-implement/)。

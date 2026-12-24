@@ -1,4 +1,6 @@
 import { defineConfig } from 'astro/config';
+import { chapters } from './src/data/series.mjs';
+import { rehypeChapters } from './scripts/rehype-chapters.mjs';
 import sitemap from '@astrojs/sitemap';
 import remarkMath from 'remark-math';
 import rehypeKatex from 'rehype-katex';
@@ -32,12 +34,13 @@ export default defineConfig({
   integrations: [
     sitemap({
       filter: (page) =>
+        !chapters.has(new URL(page).pathname.split('/')[2]) &&
         !page.includes('/404') && !page.includes('/about') && !page.includes('/resume'),
     }),
   ],
   markdown: {
     remarkPlugins: [[remarkMath, { singleDollarTextMath: true }], remarkMermaid],
-    rehypePlugins: [rehypeKatex],
+    rehypePlugins: [rehypeKatex, rehypeChapters],
     shikiConfig: {
       themes: {
         light: 'github-light',

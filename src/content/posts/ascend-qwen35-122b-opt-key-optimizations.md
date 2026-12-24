@@ -1,6 +1,6 @@
 ---
 title: "五项关键优化"
-description: "细稿：先 P 后 D → 11-layerwise-cpcd.md；KV batch sync → 12-kv-batch-sync.md；APC → 07-fine-grained-apc.md；Inductor → 08-prefill-inductor.md；MTP → 1"
+description: "首 token 调度、KV 同步、前缀复用、图编译与投机解码的优化效果。"
 date: 2026-08-26
 tags:
   - 昇腾
@@ -15,8 +15,6 @@ listed: false
 | 3 | [细粒度 APC](#3-细粒度-apc) | Hybrid 页对齐下的前缀命中粒度 | TTFT ↓ 10ms+（TP4，前缀命中 1k） |
 | 4 | [Prefill Inductor 图级编译优化](#4-prefill-inductor-图级编译优化) | Prefill 编译路径 | 不定长并发 TTFT ↓ 10ms+ |
 | 5 | [MTP 零气泡](#5-mtp-零气泡) | Decode 投机解码同步气泡 | 气泡 5ms+→\~1ms，TPOT ↓ 1ms+ |
-
-细稿：先 P 后 D → [11-layerwise-cpcd.md](/posts/ascend-qwen35-122b-opt-11-layerwise-cpcd/)；KV batch sync → [12-kv-batch-sync.md](/posts/ascend-qwen35-122b-opt-12-kv-batch-sync/)；APC → [07-fine-grained-apc.md](/posts/ascend-qwen35-122b-opt-07-fine-grained-apc/)；Inductor → [08-prefill-inductor.md](/posts/ascend-qwen35-122b-opt-08-prefill-inductor/)；MTP → [14-mtp-zero-bubble.md](/posts/ascend-qwen35-122b-opt-14-mtp-zero-bubble/)。
 
 ---
 
@@ -96,7 +94,7 @@ Prefill 侧加 KV buffer：
 
 和先 P 后 D 正交：那条改谁先跑、首 token 从谁出；这条改每层 sync 次数。
 
-`Event.synchronize` 等的是**本卡这层 KV 写完**（RDMA 可以读了），不是对端收到。开源对照：vllm-ascend `mooncake_layerwise_connector.py` 已经是「计算只 `Event.record`、发送线程再 `synchronize` + `batch_transfer_sync_write`」，但 batch 单位仍是一层。`VLLM_CLOUD_KV_BATCH_SIZE` 开源搜不到。见 [12-kv-batch-sync.md](/posts/ascend-qwen35-122b-opt-12-kv-batch-sync/)。
+`Event.synchronize` 等的是**本卡这层 KV 写完**（RDMA 可以读了），不是对端收到。开源对照：vllm-ascend `mooncake_layerwise_connector.py` 已经是「计算只 `Event.record`、发送线程再 `synchronize` + `batch_transfer_sync_write`」，但 batch 单位仍是一层。`VLLM_CLOUD_KV_BATCH_SIZE` 开源搜不到。见 [KV Cache 批量传输](/posts/ascend-qwen35-122b-opt-12-kv-batch-sync/)。
 
 ---
 
@@ -144,7 +142,7 @@ N=2：block 2048→1024，最小可共享前缀减半。实现上是多分配「
 
 Inductor 是 `torch.compile` 默认的图编译后端：Dynamo 收成 FX 图之后，在图上做融合、调度、lowering。不是 ACLGraph 那种把已下发算子录下来回放。GPU 上常出 Triton kernel；这里用 `torch_npu._inductor`，走 NPU 原生算子。叫「图级编译优化」，不叫「入图」——后者容易听成录进回放图。优化在编译期做完，运行期只跑产物。
 
-动态 shape 捕获是 Dynamo 的事：会变的维收成符号 `s0`，不焊死本次 token 数；Inductor 编一次，运行时再代入。固定 shape 是 ACLGraph 回放的要求；Inductor 是 codegen，结构固定、长度当参数。不要求每个 NPU 算子另做动态版——自己生成的 kernel 自带 `s0`，库算子大多本来就吃运行时 dim。融合少下发、动态 shape 当参数，是两件正交的事。关掉 Triton 改调 NPU 原算子时，消冗余和 buffer reuse 还在，逐点融合那档 host 收益会薄。细稿：[08-prefill-inductor.md](/posts/ascend-qwen35-122b-opt-08-prefill-inductor/)。
+动态 shape 捕获是 Dynamo 的事：会变的维收成符号 `s0`，不焊死本次 token 数；Inductor 编一次，运行时再代入。固定 shape 是 ACLGraph 回放的要求；Inductor 是 codegen，结构固定、长度当参数。不要求每个 NPU 算子另做动态版——自己生成的 kernel 自带 `s0`，库算子大多本来就吃运行时 dim。融合少下发、动态 shape 当参数，是两件正交的事。关掉 Triton 改调 NPU 原算子时，消冗余和 buffer reuse 还在，逐点融合那档 host 收益会薄。细稿：[Prefill Inductor 图级编译优化](/posts/ascend-qwen35-122b-opt-08-prefill-inductor/)。
 
 Prefill 动态 shape 从几十到几十万，静态图编译产物复用不上。
 
@@ -176,7 +174,7 @@ Prefill（主模型 + MTP）改 `torch.compile` + `torch_npu._inductor`，管线
 
 ## 5. MTP 零气泡
 
-社区主干 [vllm#32951](https://github.com/vllm-project/vllm/pull/32951)，昇腾移植 [vllm-ascend#7640](https://github.com/vllm-project/vllm-ascend/pull/7640)。带代码和流程图的社区实现见 [14-mtp-zero-bubble.md](/posts/ascend-qwen35-122b-opt-14-mtp-zero-bubble/)。
+社区主干 [vllm#32951](https://github.com/vllm-project/vllm/pull/32951)，昇腾移植 [vllm-ascend#7640](https://github.com/vllm-project/vllm-ascend/pull/7640)。带代码和流程图的社区实现见 [MTP 零气泡的实现](/posts/ascend-qwen35-122b-opt-14-mtp-zero-bubble/)。
 
 ### 问题怎么识别
 

@@ -51,7 +51,7 @@ M834 80h400000v40h-400000z"></path></svg></span></span></span><span class="vlist
 <p>对 SWA，留下窗口尾部就可以恢复，这和它的计算方式一致。</p>
 <p>对 GDN，若 P 只把最后一个 token 对应的状态传给 D，前面那些按 <code>block_size</code> 对齐的检查点没有一起留下，D 侧就登记不出可供后续请求命中的中间边界。复用时，共同恢复边界会被 GDN 这一组拉短，full attention 即使看起来命中了，也还得重算。Qwen 这类 full attention 加 GDN 的混合模型，混部给 D 发请求时，会出现“看似命中、实际还得重算”的情况。</p>
 <p>这也可以从 D 侧的角色理解：按设计，D 侧常常用完就丢，不必承担跨请求命中。D 侧 <code>cache_blocks</code> 是较近的版本才加上的。序列不够长、性能还有余地时，没有先把 D 侧的中间检查点做成可复用前缀。</p>
-<p>Hybrid 页对齐还会把 APC 的最小命中长度抬高。Qwen3.5 在 TP4 上 <code>block_size</code> 可以到 2048，前缀要攒满这么长才可能命中。这个问题和上面的 PD 尾部传递是两件事。页对齐的改法见 <a href="/posts/ascend-qwen35-122b-opt-07-fine-grained-apc/">细粒度 APC</a>。</p> </div> </article>  </main> <footer class="site-footer">© 2026 caocheng</footer> </div> <script>
+<p>Hybrid 页对齐还会把 APC 的最小命中长度抬高。Qwen3.5 在 TP4 上 <code>block_size</code> 可以到 2048，前缀要攒满这么长才可能命中。这个问题和上面的 PD 尾部传递是两件事。页对齐的改法见 <a href="/posts/ascend-qwen35-122b-opt/#07-fine-grained-apc">细粒度 APC</a>。</p> </div> </article>  </main> <footer class="site-footer">© 2026 caocheng</footer> </div> <script>
       (function () {
         var button = document.getElementById('theme-toggle');
         if (!button) return;

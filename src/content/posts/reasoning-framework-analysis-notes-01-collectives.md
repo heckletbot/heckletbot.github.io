@@ -52,7 +52,7 @@ Rank2: a2          Rank2: sum[2]        Rank2: 完整 sum
 
 通信量按「每个 Rank 最终要拿到的结果」来比：ReduceScatter 之后每个 Rank 只留 $1/N$，所以约为 AllReduce 的 $1/N$。AllToAll 在 MoE 里常常是不等长的 AllToAllV：每个 Rank 按路由结果发出不同数量的 token [1][2]。
 
-推理里这些原语传的是激活、token 和 KV。更细的对照见 [parallelism-learning/01-collectives.md](/posts/parallelism-learning-01-collectives/)。下一篇：[并行策略](/posts/reasoning-framework-analysis-notes-02-parallel-strategies/)。
+推理里这些原语传的是激活、token 和 KV。更细的对照见 [集合通信算子](/posts/parallelism-learning-01-collectives/)。
 
 ## 参考文献
 

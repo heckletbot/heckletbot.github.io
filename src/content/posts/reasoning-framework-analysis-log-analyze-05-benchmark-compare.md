@@ -65,5 +65,3 @@ python compare_benchmark.py ... --threshold 0.03
 - **无收益**：回退本轮代码（`checkout` / `stash`），报告里写清失败方向，下一轮别重复同一假设。
 
 和日志分析的衔接：本轮报告里的「还差的指标」就是下一轮的调优方向（例如 TTFT 好了、TPOT 没动 → 下一轮不要再拧 Host 下载）。
-
-下一篇可回到 [日志关键字](/posts/reasoning-framework-analysis-log-analyze-01-metrics-keywords/) 选方向，或 [口头讲稿](/posts/reasoning-framework-analysis-log-analyze-04-speak/)。

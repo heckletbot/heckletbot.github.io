@@ -62,5 +62,3 @@ flowchart LR
 - 显存占用与是否碎片、OOM
 - 显存带宽是否打满
 - 集合通信耗时是否露在关键路径
-
-下一篇：[Bound 诊断](/posts/reasoning-framework-analysis-process-04-diagnose/)。

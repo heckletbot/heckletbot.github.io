@@ -55,5 +55,3 @@ listed: false
 - 「TTFT 高是排队，不是 Prefill Kernel」→ 降并发或改调度后再看 TTFT 分解。
 - 「Decode 是 KV 带宽」→ 改 KV block / 量化 KV，看带宽和 TPOT。
 - 「TP=8 时通信占比过高」→ 试更小 TP 或更好 overlap，看通信时间。
-
-下一篇：[优化杠杆](/posts/reasoning-framework-analysis-process-05-levers/)。

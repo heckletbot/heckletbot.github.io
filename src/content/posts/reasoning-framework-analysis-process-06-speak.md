@@ -32,10 +32,10 @@ Profiler 从上往下：框架有没有组成有效 batch、设备有没有 Idle
 ## 5 分钟（按层次展开）
 
 1. **为什么系统看**：batch、TP、融合会互相改 Shape、显存和通信，单点经验换模型就失效。
-2. **观察清单**：模型 / 硬件软件 / 负载 SLO / Serving 切法，见 [02-observe.md](/posts/reasoning-framework-analysis-process-02-observe/)。
-3. **路径**：Client → Router → Scheduler → Prefill/Decode → 采样；PD 多一跳 KV。见 [03-request-path.md](/posts/reasoning-framework-analysis-process-03-request-path/)。
-4. **诊断**：四层 Profiling 对五种 Bound。见 [04-diagnose.md](/posts/reasoning-framework-analysis-process-04-diagnose/)。
-5. **动手**：参数、框架、融合、并行。见 [05-levers.md](/posts/reasoning-framework-analysis-process-05-levers/)。扫表用 [checklist.md](/posts/reasoning-framework-analysis-checklist/)。
+2. **观察清单**：模型 / 硬件软件 / 负载 SLO / Serving 切法，见 [模型、硬件与负载](/posts/reasoning-framework-analysis-process-02-observe/)。
+3. **路径**：Client → Router → Scheduler → Prefill/Decode → 采样；PD 多一跳 KV。见 [一次请求的路径](/posts/reasoning-framework-analysis-process-03-request-path/)。
+4. **诊断**：四层 Profiling 对五种 Bound。见 [分层诊断与瓶颈判断](/posts/reasoning-framework-analysis-process-04-diagnose/)。
+5. **动手**：参数、框架、融合、并行。见 [如何选择优化手段](/posts/reasoning-framework-analysis-process-05-levers/)。扫表用 [新模型优化对照清单](/posts/reasoning-framework-analysis-checklist/)。
 
 ---
 
@@ -46,6 +46,6 @@ Profiler 从上往下：框架有没有组成有效 batch、设备有没有 Idle
 3. 什么现象让你优先改 KV / Prefix Cache，而不是加大 TP？
 4. 为什么融合之后还要再看 Device Idle？
 5. 给你一个 MoE 长上下文、时延 SLO，你第一轮压测和第一轮 Profiler 看哪些图？
-6. 判成 Memory Bound 或 Launch 过碎之后，融合算子怎么讲？见 [fusion/05-speak.md](/posts/reasoning-framework-analysis-fusion-05-speak/)。
+6. 判成 Memory Bound 或 Launch 过碎之后，融合算子怎么讲？见 [口头讲稿：融合决策](/posts/reasoning-framework-analysis-fusion-05-speak/)。
 
 答完再往对应文档里填自己的案例（不要写客户名和未公开指标）。

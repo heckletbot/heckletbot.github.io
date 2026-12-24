@@ -400,7 +400,7 @@ class GPUModelRunner:
 
 ## 补充
 
-训练里的 DP 每步都要 AllReduce 梯度；推理里的稠密 DP 前向不通信，请求在入口分流。MoE 开 EP 之后，DP rank 才进入同一个专家通信组，空闲 rank 要陪跑 dummy batch [4]。进程、选路和 dummy 的逐步稿见 [parallelism-learning/02-strategies.md](/posts/parallelism-learning-02-strategies/)。
+训练里的 DP 每步都要 AllReduce 梯度；推理里的稠密 DP 前向不通信，请求在入口分流。MoE 开 EP 之后，DP rank 才进入同一个专家通信组，空闲 rank 要陪跑 dummy batch [4]。进程、选路和 dummy 的逐步稿见 [六种并行策略](/posts/parallelism-learning-02-strategies/)。
 
 原文把「行切分」对到 `ColumnParallelLinear`，「列切分」对到 `RowParallelLinear`。vLLM 的类名按权重怎么切：`ColumnParallelLinear` 切输出维，每卡留下输出分片；`RowParallelLinear` 切输入维，每卡得到部分和再 AllReduce。Attention 和 MLP 两张表与这个类名一致。列并行接行并行时，中间可以不通信，这是 MLP 常用的接法 [2]。
 
@@ -408,9 +408,9 @@ GQA 时 $N_{kv}$ 小于 TP 数，KV 头会在组内复制，表里的 $N_{kv,\ma
 
 EP 的三套实现是同一语义的不同后端。vLLM 默认 `allgather_reducescatter`；DeepEP 的 HT 面向 Prefill 吞吐，LL 面向 Decode 低延迟。昇腾 omni 路径上，Prefill 可以显式 AllToAll，Decode 走 `dispatch_v2` / `combine_v2`。
 
-SP 和 CP 的通信模式见昇腾系列第三篇：Attention 侧按序列切，常见 AllGather K/V 或 ring Send/Recv；Megatron 式 SP 把 TP 的 AllReduce 改写成 ReduceScatter + AllGather [3]。推理里的落地见 [parallelism-learning/02-strategies.md](/posts/parallelism-learning-02-strategies/) 的 SP、CP 两节。
+SP 和 CP 的通信模式见昇腾系列第三篇：Attention 侧按序列切，常见 AllGather K/V 或 ring Send/Recv；Megatron 式 SP 把 TP 的 AllReduce 改写成 ReduceScatter + AllGather [3]。推理里的落地见 [六种并行策略](/posts/parallelism-learning-02-strategies/) 的 SP、CP 两节。
 
-下一篇：[推理优化现场](/posts/reasoning-framework-analysis-notes-03-optimization-practice/)。
+
 
 ## 参考文献
 

@@ -54,5 +54,3 @@ VF 自动融合要求：循环变量 `uint16_t`、从 0 步长 1、体内无 if�
 soc 整数大致：200–205 310P，220–225 910B，250–255 910C，260 950。310P 不要开 BF16 融合 pass。
 
 迁移时最容易说漏的：int4 Cube 先转 int8；次正规 `LnConfig`；删 `SetLoadDataBoundary`；bank 冲突按新结构重配 padding。
-
-下一篇：[口头讲稿](/posts/reasoning-framework-analysis-fusion-05-speak/)。

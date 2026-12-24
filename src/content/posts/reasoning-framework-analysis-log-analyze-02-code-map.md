@@ -32,5 +32,3 @@ NPU 环境噪音（不是算法问题，但日志会误导）：
 - `npu-smi` 仍占显存但 `/proc/<pid>` 没了 → 驱动残留，考虑对该卡 `device-reset`（先确认卡上没有别的服务）。  
 - Decode 报 free memory 不足 → 先看 HBM 是否被残留抬高。  
 - RouteServer 健康检查 500 → 先看 P/D 端口还在不在，RS 是否在 P/D 重启后没拉起来。
-
-下一篇：[预处理案例](/posts/reasoning-framework-analysis-log-analyze-03-case-preprocess/)。

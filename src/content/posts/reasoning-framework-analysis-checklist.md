@@ -213,7 +213,7 @@ listed: false
 
 ### 14. 图编译 / 已有融合 pass
 
-**做什么：** 先查仓库里已有 pass 开了没、门控过不过，再写新 kernel。清单见 [fusion/03-integrate.md](/posts/reasoning-framework-analysis-fusion-03-integrate/)。
+**做什么：** 先查仓库里已有 pass 开了没、门控过不过，再写新 kernel。清单见 [接入 vLLM-Ascend](/posts/reasoning-framework-analysis-fusion-03-integrate/)。
 
 | Pass | 门控（不过就等于没上） |
 |------|------------------------|

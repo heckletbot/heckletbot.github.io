@@ -12,12 +12,6 @@ listed: true
 
 读完应能自己画一张图：每种策略切的是权重、激活、KV 还是请求；对应哪几个集合通信；在 vLLM 启动参数和源码里落在哪。
 
-| 阶段 | 文档 |
-|------|------|
-| 集合通信 | [01-collectives.md](/posts/parallelism-learning-01-collectives/) |
-| 切分策略 | [02-strategies.md](/posts/parallelism-learning-02-strategies/) |
-| vLLM 落地与效果 | [03-vllm.md](/posts/parallelism-learning-03-vllm/) |
-
 一句话对照：
 
 | 策略 | 切什么 | 每张卡上的模型 | 主通信 |
@@ -31,9 +25,9 @@ listed: true
 
 选策略的粗规则：单卡装得下就别切；单机装不下先量化再 TP；大 MoE 用 DP Attention + EP；长上下文 decode 显存不够再开 DCP。PP 通信轻但 decode 空泡重，量化后基本不用，只留给没 NVLink 或仍然装不下的超大稠密模型。
 
-## 自我验证
+<details id="自我验证">
+<summary>自我验证 · 8 个问题</summary>
 
-不看正文，口头回答。卡壳回到对应文档。
 
 1. AllReduce 和 ReduceScatter + AllGather 是什么关系？通信量差在哪？
 2. ColumnParallel 和 RowParallel 哪个输入完整、哪个要 AllReduce？MLP 里 gate/up 和 down 各用哪个？
@@ -43,3 +37,5 @@ listed: true
 6. vLLM 的 SP 改的是权重还是通信图？它和 AsyncTP 谁依赖谁？
 7. MLA 模型 `-tp 8` 为什么会 8 倍复制 KV？`-dcp 8` 增不增加 GPU？
 8. 从 `vllm serve` 到第一层 AllReduce，进程组和线性层分别在哪两个文件里建出来？
+
+</details>

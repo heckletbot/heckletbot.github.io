@@ -48,5 +48,3 @@ listed: false
 这一类优化 **TTFT / E2E 应明显下降**；QPS、tok/s 小幅抖动（几个百分点）往往是噪声，不要因为吞吐没涨就回退。吞吐没动、首 token 快了，说明瓶颈本来就不在 decode Kernel。
 
 PD 分离：只改 Prefill 预处理 → 只清 Prefill 卡和端口，Decode 可不动。RouteServer 在 P 重启后若 500，把 RS 再拉起来。
-
-下一篇：[口头讲稿](/posts/reasoning-framework-analysis-log-analyze-04-speak/)。

@@ -1,6 +1,6 @@
 ---
 title: "昇腾 Qwen3.5-122B 优化方案"
-description: "记录 Qwen3.5-122B 在昇腾上的五项关键优化，以及各项对应的细稿。"
+description: "记录 Qwen3.5-122B 在昇腾上的五项关键优化，从首 token 延迟到投机解码的同步开销。"
 date: 2026-08-26
 tags:
   - 昇腾
@@ -8,14 +8,6 @@ tags:
 draft: false
 listed: true
 ---
-五项关键优化单独成文；其余特性只记在 [00-overview.md](/posts/ascend-qwen35-122b-opt-00-overview/)。
+Qwen3.5-122B 在昇腾上的调优主要围绕两个问题展开。首个 token 要等多久？进入 Decode 后，每生成一个 token 又要等多久？
 
-主文：[key-optimizations.md](/posts/ascend-qwen35-122b-opt-key-optimizations/)
-
-| # | 优化 | 收益 | 细稿 |
-|---|------|------|------|
-| 1 | 先 P 后 D 调度 | 单并发 TTFT ↓ 70ms+；纯文本再降 20ms+ | [11-layerwise-cpcd.md](/posts/ascend-qwen35-122b-opt-11-layerwise-cpcd/) |
-| 2 | KV batch sync | TTFT 606→531ms（↓75ms） | [12-kv-batch-sync.md](/posts/ascend-qwen35-122b-opt-12-kv-batch-sync/) |
-| 3 | 细粒度 APC | TTFT ↓ 10ms+（TP4，前缀命中 1k） | [07-fine-grained-apc.md](/posts/ascend-qwen35-122b-opt-07-fine-grained-apc/) |
-| 4 | Prefill Inductor 图级编译优化 | 不定长并发 TTFT ↓ 10ms+ | [08-prefill-inductor.md](/posts/ascend-qwen35-122b-opt-08-prefill-inductor/) |
-| 5 | MTP 零气泡 | 同步气泡 5ms+→\~1ms，TPOT ↓ 1ms+ | [14-mtp-zero-bubble.md](/posts/ascend-qwen35-122b-opt-14-mtp-zero-bubble/) |
+先看部署和整体结果，再拆解调度、KV 传输、前缀复用、图编译和投机解码五项优化。表中优化前后分别采用定长和不定长负载，解读收益时需要考虑这一差异。

@@ -29,11 +29,11 @@ listed: false
 
 ## 5 分钟展开
 
-1. 何时融 / 不融，三层分别解决什么。见 [README](/posts/reasoning-framework-analysis-fusion/)。  
-2. 按 Bound 点名 2～3 个模式和 vllm-ascend 入口。见 [01-patterns.md](/posts/reasoning-framework-analysis-fusion-01-patterns/)。  
-3. tiling 硬约束和 CV 数据流。见 [02-implement.md](/posts/reasoning-framework-analysis-fusion-02-implement/)。  
-4. A/B/C 接入。见 [03-integrate.md](/posts/reasoning-framework-analysis-fusion-03-integrate/)。  
-5. 用哪几张 csv 验收；2201→3510 清单。见 [04-profile-arch.md](/posts/reasoning-framework-analysis-fusion-04-profile-arch/)。
+1. 何时融 / 不融，三层分别解决什么。见 [何时考虑融合](/posts/reasoning-framework-analysis-fusion/)。
+2. 按 Bound 点名 2～3 个模式和 vllm-ascend 入口。见 [按瓶颈选择融合模式](/posts/reasoning-framework-analysis-fusion-01-patterns/)。
+3. tiling 硬约束和 CV 数据流。见 [编程模型、片上层次与 tiling](/posts/reasoning-framework-analysis-fusion-02-implement/)。
+4. A/B/C 接入。见 [接入 vLLM-Ascend](/posts/reasoning-framework-analysis-fusion-03-integrate/)。
+5. 用哪几张 csv 验收；2201→3510 清单。见 [Profiling 验证与架构差异](/posts/reasoning-framework-analysis-fusion-04-profile-arch/)。
 
 ---
 

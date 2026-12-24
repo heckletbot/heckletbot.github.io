@@ -7,6 +7,8 @@ tags:
 draft: false
 listed: false
 ---
+<span id="fusion--文档"></span>
+
 这是「优化杠杆」里**图和 Kernel** 的展开，不是另一套分析顺序。仍先判 Bound，再决定融不融、融哪一层。
 
 七段工作流：识别机会 → 设计数据流/tiling → 选 SIMD/CV/SIMT → 写 kernel → 跨架构 → 接到 vllm-ascend → msprof 再迭代。
@@ -41,17 +43,3 @@ flowchart TD
 - **CV**（`__mix__(1,2)`，解耦架构）：Cube → L0C → UB → Vector，少一次 GM 往返  
 
 **不要融**：Cube 已饱和；融合让 tiling 更难却没有访存收益；两段需要不同并行切法。
-
----
-
-## 文档
-
-| 部分 | 要能说清什么 |
-|------|----------------|
-| [01-patterns.md](/posts/reasoning-framework-analysis-fusion-01-patterns/) | 13 种模式对上哪种 Bound、vllm-ascend 里叫什么 |
-| [02-implement.md](/posts/reasoning-framework-analysis-fusion-02-implement/) | 编程模型、片上层次、tiling 硬约束 |
-| [03-integrate.md](/posts/reasoning-framework-analysis-fusion-03-integrate/) | 路径 A/B/C、既有 pass 门控、新增 10 步 |
-| [04-profile-arch.md](/posts/reasoning-framework-analysis-fusion-04-profile-arch/) | 用哪些 csv 证明融成功；2201→3510 换了什么通路 |
-| [05-speak.md](/posts/reasoning-framework-analysis-fusion-05-speak/) | 五分钟讲「新模型要不要做融合」 |
-
-回到上层分析：[优化杠杆](/posts/reasoning-framework-analysis-process-05-levers/)。
