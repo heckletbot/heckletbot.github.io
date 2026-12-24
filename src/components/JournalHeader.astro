@@ -1,0 +1,54 @@
+---
+import { site } from '../data/site';
+
+const archive = Astro.url.pathname === '/archive/';
+---
+<header>
+  <a href="/" class="id" aria-label={site.author + ' 的博客首页'}>
+    <svg viewBox="0 0 36 36" aria-hidden="true">
+      <path d="M18 2v32M2 18h32M6.7 6.7l22.6 22.6M6.7 29.3L29.3 6.7" stroke-linecap="but" />
+    </svg>
+    {site.author}
+  </a>
+  <nav aria-label="站内导航">
+    <a href="/" aria-current={!archive ? 'page' : undefined}>
+      文章
+    </a>
+    <a href="/archive/" aria-current={archive ? 'page' : undefined}>
+      归档
+    </a>
+    {site.showAbout && <a href="/about/">关于</a>}
+    {site.showResume && <a href="/resume/">简历</a>}
+    <div class="tools">
+      <button
+        id="search"
+        hidden
+        class="icon"
+        title="搜索文章 (/)"
+        aria-label="搜索文章"
+        aria-controls="searchbar"
+        aria-expanded="false"
+      >
+        <svg viewBox="0 0 24 24" aria-hidden="true">
+          <circle cx="10.5" cy="10.5" r="7.5" />
+          <path d="m16 16 5 5" />
+        </svg>
+      </button>
+      <button
+        id="theme-toggle"
+        class="icon"
+        title="切换深浅模式"
+        aria-label="深色模式"
+        aria-pressed="false"
+      >
+        <svg class="moon" viewBox="0 0 24 24" aria-hidden="true">
+          <path d="M21 14A9.3 9.3 0 0 1 10 3a9.35 9.35 0 1 0 11 11Z" />
+        </svg>
+        <svg class="sun" viewBox="0 0 24 24" aria-hidden="true">
+          <circle cx="12" cy="12" r="4" />
+          <path d="M12 1v3m0 16v3M1 12h3m16 0h3M4 4l2 2m12 12 2 2M4 20l2-2M18 6l2-2" />
+        </svg>
+      </button>
+    </div>
+  </nav>
+</header>
